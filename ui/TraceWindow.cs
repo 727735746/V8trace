@@ -29,6 +29,7 @@ namespace V8Trace {
         readonly NumericUpDown bodyMiB = Number("BodyBudgetInput", 16, 1, 1024);
         readonly NumericUpDown writeBufferMiB = Number("WriteBufferInput", 8, 1, 256);
         readonly NumericUpDown writeBatchKiB = Number("WriteBatchInput", 1024, 4, 4096);
+        readonly NumericUpDown nativeWindow = Number("NativeWindowSecondsInput", 0, 0, 30);
         readonly NumericUpDown objectDepth = Number("ObjectDepthInput", 2, 1, 8);
         readonly NumericUpDown objectNodes = Number("ObjectNodesInput", 64, 1, 4096);
         readonly NumericUpDown objectProperties = Number("ObjectPropertiesInput", 256, 1, 65536);
@@ -222,6 +223,7 @@ namespace V8Trace {
             Row(settings, new Label { Text = @"相对路径基于 V8Trace.exe 所在目录；默认使用 .\chromium 与 .\logs，换目录后自动跟随。", ForeColor = Color.FromArgb(100, 112, 125) }, 36);
             Field(settings, "采集时长（秒）", duration);
             Row(settings, recordingControl, 30); Row(settings, startPaused, 30);
+            Field(settings, "自动分段窗口（秒，0=关闭；随停随开时按窗口切分，防止环缓冲写满丢 chunk）", nativeWindow);
             Row(settings, new Label { Text = "暂停只停止记录，不暂停网页；可反复恢复，暂停时间不计入采集时长。非 CDP 需新版定制 Chromium。恢复不补录暂停期间日志。", ForeColor = Color.FromArgb(100, 112, 125) }, 66);
             recordingControl.CheckedChanged += (sender, args) => { startPaused.Enabled = !busy && recordingControl.Checked; if (!recordingControl.Checked) startPaused.Checked = false; };
             Row(settings, new Label { Text = "选择采集项目", ForeColor = accent, Font = new Font(Font, FontStyle.Bold), TextAlign = ContentAlignment.BottomLeft }, 36);
@@ -583,7 +585,7 @@ namespace V8Trace {
                     { "headless", headless.Checked }, { "rawCdp", raw.Checked }, { "transport", activeTransport }, { "recordingControl", recordingControl.Checked }, { "startPaused", startPaused.Checked },
                     { "jsCallValues", jsCallValues.Checked }, { "writeBufferBytes", (long)writeBufferMiB.Value * 1048576 }, { "writeBatchBytes", (long)writeBatchKiB.Value * 1024 },
                     { "objectDepth", (int)objectDepth.Value }, { "objectNodes", (int)objectNodes.Value }, { "objectProperties", (int)objectProperties.Value },
-                    { "maxEvents", (int)maxEvents.Value }, { "maxBytes", (long)maxMiB.Value * 1024 * 1024 }, { "maxBodyBytes", (long)bodyMiB.Value * 1024 * 1024 } };
+                    { "maxEvents", (int)maxEvents.Value }, { "maxBytes", (long)maxMiB.Value * 1024 * 1024 }, { "maxBodyBytes", (long)bodyMiB.Value * 1024 * 1024 }, { "nativeWindowSeconds", (int)nativeWindow.Value } };
                 options["chunkSpool"] = chunkSpool.Checked; options["streamTCP"] = streamTCP.Checked;
                 options["vmpProbeFile"] = String.IsNullOrWhiteSpace(vmpProbeFile.Text) ? "" : ResolveLocalPath(vmpProbeFile.Text);
                 options["vmpDepth"] = (int)vmpDepth.Value; options["vmpNodes"] = (int)vmpNodes.Value; options["vmpProperties"] = (int)vmpProperties.Value; options["vmpTypedArrayBytes"] = (long)vmpTypedMiB.Value * 1048576; options["vmpMaxActive"] = (int)vmpMaxActive.Value;

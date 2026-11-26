@@ -43,6 +43,7 @@ public static class StorageThemeTests {
 
             var logs = Path.Combine(root, "managed"); var audit = Path.Combine(root, "audit", "events.jsonl"); var install = Path.Combine(root, "installation");
             Directory.CreateDirectory(install);
+            Write(Path.Combine(root, "CMakeLists.txt"), "fixture");
             var storage = new LogStorage(install, audit);
             Write(Path.Combine(logs, "first", "trace.jsonl"), "one\ntwo\n"); Write(Path.Combine(logs, "second", "summary.json"), "{}");
             var active = Write(Path.Combine(logs, "active", "trace.jsonl"), "active");

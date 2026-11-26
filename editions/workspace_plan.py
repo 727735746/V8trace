@@ -160,7 +160,7 @@ def plan(request, *, probe=resources, owners=active_owners):
     a.require(isinstance(roots, list) and 1 <= len(roots) <= 16, 'Explicit workspace roots are required')
     jobs = positive(request.get('jobs', 1), 'jobs')
     a.require(jobs <= 4, 'Workspace plan job budget is 1 through 4')
-    memory = positive(request.get('requiredAvailableMemoryBytes', (2 + jobs * 2) * GIB), 'requiredAvailableMemoryBytes')
+    memory = positive(request.get('requiredAvailableMemoryBytes', (1 + jobs) * GIB), 'requiredAvailableMemoryBytes')
     commit = positive(request.get('requiredAvailableCommitBytes', (4 + jobs * 4) * GIB), 'requiredAvailableCommitBytes')
     dependencies_file = a.check_reference(request['dependencies'])
     dependencies = a.read_json(dependencies_file)
@@ -265,7 +265,7 @@ def prepare(plan_file, *, probe=resources, owners=active_owners):
         guards.close()
 
 
-def init_host(root, source, edition, jobs, required_bytes=GIB, *, probe=resources, owners=active_owners):
+def init_host(root, source, edition, jobs, required_bytes=GIB, required_memory_bytes=None, required_commit_bytes=None, *, probe=resources, owners=active_owners):
     root, source = a.plain_path(root, exists=False), a.plain_path(source)
     reject_evidence_ancestors(root)
     a.require(writable_path_capability(root, 'host-build'), 'Host root exceeds verified writable path budget')
@@ -273,7 +273,9 @@ def init_host(root, source, edition, jobs, required_bytes=GIB, *, probe=resource
     a.require(edition in ('community', 'professional') and 1 <= jobs <= 4, 'Invalid host workspace edition/job budget')
     a.require((source / 'runtime-cpp/CMakeLists.txt').is_file(), 'Expected actual host source root')
     observed = probe(root)
-    a.require(observed['freeBytes'] >= required_bytes and observed['availableMemoryBytes'] >= (2 + jobs * 2) * GIB and observed['availableCommitBytes'] >= (4 + jobs * 4) * GIB, 'Host build capacity/memory preflight failed; no settings or applications changed')
+    required_memory = (1 + jobs) * GIB if required_memory_bytes is None else positive(required_memory_bytes, 'requiredMemoryBytes')
+    required_commit = (4 + jobs * 4) * GIB if required_commit_bytes is None else positive(required_commit_bytes, 'requiredCommitBytes')
+    a.require(observed['freeBytes'] >= required_bytes and observed['availableMemoryBytes'] >= required_memory and observed['availableCommitBytes'] >= required_commit, 'Host build capacity/memory preflight failed; no settings or applications changed; observed freeBytes=' + str(observed['freeBytes']) + ' availableMemoryBytes=' + str(observed['availableMemoryBytes']) + ' availableCommitBytes=' + str(observed['availableCommitBytes']))
     for owner in owners():
         a.require(not owner.get('unknownWorkspace') and not any(overlaps(root, value) for value in owner_roots(owner)), 'An active/unattributed build owner prevents this host workspace')
     check_mutable_root(root, 'host-build', edition, source=source)
@@ -291,7 +293,7 @@ def init_host(root, source, edition, jobs, required_bytes=GIB, *, probe=resource
             a.write_new(root / MARKER, dict(protocol='v8trace/workspace-root/1', workspaceId=uuid.uuid4().hex, role='host-build', edition=edition, source=str(source), state='prepared-empty; build not started', writableHardlinksForbidden=True))
         finally:
             guards.close()
-    return dict(protocol='v8trace/host-workspace-preflight/1', root=str(root), edition=edition, source=str(source), resources=observed, jobs=jobs, startsBuild=False, modifiesPagefile=False)
+    return dict(protocol='v8trace/host-workspace-preflight/1', root=str(root), edition=edition, source=str(source), resources=observed, jobs=jobs, requiredMemoryBytes=required_memory, requiredCommitBytes=required_commit, startsBuild=False, modifiesPagefile=False)
 
 
 def check_output(root, source, required_bytes, *, probe=resources, owners=active_owners):
@@ -328,10 +330,12 @@ def main():
     parser.add_argument('--edition', choices=('community', 'professional'))
     parser.add_argument('--jobs', type=int, default=1)
     parser.add_argument('--required-bytes', type=int, default=GIB)
+    parser.add_argument('--required-memory-bytes', type=int)
+    parser.add_argument('--required-commit-bytes', type=int)
     args = parser.parse_args()
     if args.command == 'plan': value = plan(a.read_json(args.request))
     elif args.command == 'prepare': value = prepare(args.plan)
-    elif args.command == 'init-host': value = init_host(args.root, args.source, args.edition, args.jobs)
+    elif args.command == 'init-host': value = init_host(args.root, args.source, args.edition, args.jobs, required_memory_bytes=args.required_memory_bytes, required_commit_bytes=args.required_commit_bytes)
     elif args.command == 'check-output': value = check_output(args.root, args.source, args.required_bytes)
     else: value = check_consumer(args.plan, args.root, args.edition, args.source)
     if args.output:

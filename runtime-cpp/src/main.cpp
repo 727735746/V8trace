@@ -45,6 +45,11 @@ void send(const Json& value) {
   }
   std::cout<<dump(value)<<'\n';std::cout.flush();
 }
+void summary_line(const Json& summary) {
+  Json line{{"type", "summary"}, {"captureId", field(summary, "captureId")}, {"captureConclusion", field(summary, "captureConclusion")}, {"integrityConclusion", field(summary, "integrityConclusion")}, {"conclusionReason", field(summary, "conclusionReason")}, {"stopReason", field(summary, "stopReason")}, {"eventCount", field(summary, "eventCount")}, {"recordedBytes", field(summary, "recordedBytes")}, {"criticalGapCount", field(summary, "criticalGapCount")}, {"totalGapCount", field(summary, "totalGapCount")}, {"noticeCount", field(summary, "noticeCount")}, {"runtimeLog", utf8(file_output_path)}};
+  if (summary.contains("error")) line["error"] = summary.at("error");
+  std::lock_guard lock(output_mutex); std::cout << dump(line) << '\n'; std::cout.flush();
+}
 void interrupt(int) { interrupted = true; }
 void send_identity(Json value) { value["edition"] = edition_info(); send(value); }
 Json preview(const Json& event) { return event_preview(event); }
@@ -131,7 +136,7 @@ int runtime_main(int argc, char** argv) {
   auto arguments = platform_arguments(argc, argv); std::signal(SIGINT, interrupt); std::signal(SIGTERM, interrupt);
   Json flags = Json::object(); std::string command = arguments.size() > 1 ? arguments[1] : "help";
   file_output_only=command=="capture"||command=="import";
-  if(file_output_only)file_output_path=fs::absolute("v8trace-runtime.jsonl");
+  if(file_output_only)file_output_path=fs::absolute(fs::path("logs") / "v8trace-runtime.jsonl");
   for (size_t i = 2; i < arguments.size(); ++i) { if (!arguments[i].starts_with("--")) throw std::runtime_error("Expected --option"); auto key = arguments[i].substr(2); if (key == "once") flags[key] = true; else { if (++i >= arguments.size()) throw std::runtime_error("Missing option value"); flags[key] = arguments[i]; } }
   auto root = executable_path().parent_path().parent_path(); auto assets = flags.contains("assets") ? path(str(flags, "assets")) : root / "app" / "v8-trace";
   if (command == "--version" || command == "version") { send_identity({{"runtime", "cpp"}, {"version", V8TRACE_VERSION}, {"platform", platform_name()}, {"tcpProtocol", "v8trace/tcp/1"}}); return 0; }
@@ -151,15 +156,20 @@ int runtime_main(int argc, char** argv) {
     auto options = configuration_options(load_configuration(path(str(flags, "config")))); if (flags.contains("output")) options["output"] = flags.at("output");
     capture_output_path(options);
     if (command == "plan") { auto normalized = validate_options(options, assets); send(normalized); return 0; }
-    if (command == "capture") { auto summary = capture(options, assets, interrupted, send); send(summary); if (str(summary, "captureConclusion") == "failed") return 2; if (flags.contains("tcp-host")) { Json tcp_options{{"host", flags.at("tcp-host")}, {"port", flags.contains("tcp-port") ? Json(decimal(str(flags, "tcp-port"))) : Json(17880)}}; if (flags.contains("token-file")) tcp_options["tokenFile"] = flags.at("token-file"); auto receipt = tcp_send(path(str(options, "output")), tcp_options, send, &interrupted); write_json(path(str(options, "output")) / "tcp-transfer.json", receipt); send(receipt); } return 0; }
+    if (command == "capture") { auto summary = capture(options, assets, interrupted, send); send(summary); summary_line(summary); if (str(summary, "captureConclusion") == "failed") return 2; if (flags.contains("tcp-host")) { Json tcp_options{{"host", flags.at("tcp-host")}, {"port", flags.contains("tcp-port") ? Json(decimal(str(flags, "tcp-port"))) : Json(17880)}}; if (flags.contains("token-file")) tcp_options["tokenFile"] = flags.at("token-file"); auto receipt = tcp_send(path(str(options, "output")), tcp_options, send, &interrupted); write_json(path(str(options, "output")) / "tcp-transfer.json", receipt); send(receipt); } return 0; }
+    // import rebuilds the event store from the native trace; it has no second
+    // writer to feed, so a capture chunk-spool configuration is ignored instead
+    // of aborting with "Chunk spool must be a new separate directory".
+    const bool import_spool_ignored = command == "import" && field(options, "chunkSpool", false) == true;
+    if (import_spool_ignored) { options["chunkSpool"] = false; options.erase("streamSpoolPath"); }
     auto o = validate_options(options, assets, false); auto source = fs::canonical(path(str(flags, "trace"))); if(!fs::is_regular_file(source))throw std::runtime_error("Import trace must be a regular file"); auto output = path(str(o, "output")); fs::create_directories(output.parent_path()); Store store(output, o); auto raw = store.filename("native-output/trace.json"); fs::copy_file(source, raw);
-    store.json("capture-options.json", {{"schemaVersion",1},{"protocol","v8trace/capture-options/1"},{"options",o}});
-    Trace trace(raw); if (!trace.has_array) throw std::runtime_error("Trace has no traceEvents"); auto stats = diagnostics(trace.properties);
+    store.json("capture-options.json", {{"schemaVersion",1},{"protocol","v8trace/capture-options/1"},{"options",o},{"importSpoolIgnored",import_spool_ignored},{"importSpoolPolicy","import rebuilds events from the native trace and never duplicates the capture chunk spool"}});
+    const char* progress_env = std::getenv("V8TRACE_DECODE_PROGRESS"); const bool progress_enabled = progress_env != nullptr && *progress_env != '\0' && std::string(progress_env) != "0"; auto decode_progress = [progress_enabled](uint64_t decoded_events, uint64_t consumed_bytes, uint64_t elapsed_ms) { if (progress_enabled) { std::cerr << "{\"type\":\"decode-progress\",\"events\":" << decoded_events << ",\"bytes\":" << consumed_bytes << ",\"elapsedMs\":" << elapsed_ms << "}\n"; } }; Trace trace(raw, "traceEvents", detail_decode_budget_bytes(o), o.value("decodeTimeout", 0ULL), decode_progress, o.value("maxDetailEvents", 0ULL)); if (!trace.has_array) throw std::runtime_error("Trace has no traceEvents"); auto stats = diagnostics(trace.properties);
     if (field(stats, "finalFlushSucceeded") != true) store.gap("native-trace-flush-not-verified", stats);
     for (auto& loss : stats.at("losses")) store.gap("native-trace-data-loss", loss);
-    for (const auto& counter : stats.at("globalCounters")) store.gap("native-trace-service-global-counter", counter, false);
-    store.json("native-decoder.json", {{"runtime", "cpp"}, {"eventCount", trace.event_count}, {"ordering", trace.sort_statistics}, {"streaming", true}, {"externalSortMemoryBytes", 8388608}});
-    import_trace(trace, store, o); if (o.at("correlations") == true) correlate(store); auto summary = store.finalize({{"backend", "chromium-native"}, {"transport", "native"}, {"runtime", "cpp"}, {"captureConclusion", "imported"}, {"sourceTraceSha256", file_sha256(raw)}, {"selectedCategories", o.at("categories")}}); send(summary); return 0;
+    record_global_counters(store, stats);
+    store.json("native-decoder.json", {{"runtime", "cpp"}, {"eventCount", trace.event_count}, {"ordering", trace.sort_statistics}, {"streaming", true}, {"externalSortMemoryBytes", 67108864}, {"sortRunBytes", 67108864}, {"mergeFanIn", 16}, {"rawLinePassthrough", true}});
+    import_trace(trace, store, o); if (o.at("correlations") == true) correlate(store); auto summary = store.finalize({{"backend", "chromium-native"}, {"transport", "native"}, {"runtime", "cpp"}, {"captureConclusion", "imported"}, {"sourceTraceSha256", file_sha256(raw)}, {"selectedCategories", o.at("categories")}, {"importSpoolIgnored", import_spool_ignored}}); send(summary); summary_line(summary); return 0;
   }
   if (command == "inspect") { send(inspect_capture(path(str(flags, "capture")))); return 0; }
   if (command == "share-preview" || command == "share-copy") { auto settings=load_json(path(str(flags,"settings")),65536);auto source=path(str(flags,"source"));send(command=="share-preview"?preview_share_copy(source,settings,{},&interrupted):create_share_copy(source,path(str(flags,"output")),settings,str(flags,"binding"),{},&interrupted));return 0; }

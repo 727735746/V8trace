@@ -37,6 +37,31 @@ class RecordingClock {
 
 Json merge_recording_traces(const std::vector<fs::path>& files, const fs::path& output,
                             uint64_t maximum_bytes, const std::string& array_key = "traceEvents");
-Json capture_native_recording(const Json& options, Store& store, Process& process,
+// Shared title predicates. capture.cpp and recording_native.cpp delegate to
+// these so the unit-tested behavior and the production gates cannot drift.
+bool pointer_title_is_challenge(std::string_view title);
+bool pointer_title_is_placeholder(std::string_view title);
+// A title proves release only when it is a real page title (not a launcher
+// placeholder), differs from baseline and click title, and a challenge was
+// observed or a click landed.
+bool pointer_title_is_release(std::string_view title, std::string_view baseline,
+                              std::string_view click_title, bool challenge_seen, bool clicked);
+struct NativeTraceAwaitResult {
+  fs::path file;
+  bool adopted_temporary = false;
+  std::string adopted_from;
+  uint64_t bytes = 0;
+  // Candidates observed but not adopted are left on disk untouched; their
+  // names are reported so a 654 MB Chrome UUID .tmp can be found afterwards.
+  std::vector<std::string> ignored_candidates;
+};
+// Wait for a finalized native trace. Chrome sometimes keeps the only data in a
+// sibling <uuid>.tmp (measured 654,809,764 B after 112 s) that never becomes
+// trace.json; once the tail is `}` and the size holds across two samples the
+// temporary is renamed to the expected final name. Throws when nothing
+// finalizes before the deadline; a temporary that keeps growing extends the
+// deadline, capped at 30 minutes from entry.
+NativeTraceAwaitResult await_native_trace_file(const fs::path& file, uint64_t timeout_ms,
+                                               const std::function<void(uint64_t)>& on_poll = {});Json capture_native_recording(const Json& options, Store& store, Process& process,
                               std::atomic_bool& stop, RecordingControl& control, const Sink& progress);
 }

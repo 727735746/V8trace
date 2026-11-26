@@ -68,9 +68,73 @@ int main(){
     bad=fixture(false);edit(bad,"redirect-body-start",[](Json& r){r["parentRequestId"]="other";});check(run(bad,"conflicting-links").at("criticalGapCount")>0,"redirect callback cannot override conflicting native parent identity");
     bad=fixture(false);edit(bad,"body-chunk",[](Json& r){r["offset"]="1";});check(run(bad,"offset-gap").at("criticalGapCount")>0,"body prefix offset gap never hidden by parent attachment");
     bad=fixture(true);auto last=bad.at(bad.size()-2);auto record=parse(str(last.at("args"),"record"));record["producerSeq"]=std::to_string(bad.size()+1);last["args"]["record"]=dump(record);last["ts"]=100+bad.size();bad.push_back(last);check(run(bad,"duplicate-complete").at("criticalGapCount")>0,"duplicate request completion rejected");
+    options["url"]="https://background.fixture.test/page";
     bad=fixture(true);bad.erase(bad.end()-2);check(run(bad,"open-parent").at("criticalGapCount")>0,"genuinely open request at flush stays partial");
+    options["url"]="https://target.fixture.test/page";
+    auto open_drain=[&](unsigned open_parents,bool drain_complete){
+      Json rows=Json::array();
+      auto add=[&](const char* kind,Json record){record.update({{"schema","v8trace/browser/1"},{"producer","chromium"},{"producerSeq",std::to_string(rows.size()+1)},{"channel","http"},{"kind",kind}});rows.push_back({{"name","V8TraceBrowser"},{"cat","disabled-by-default-v8.http"},{"pid",71},{"tid",4},{"ts",100+rows.size()},{"args",{{"record",dump(record)}}}});};
+      for(unsigned i=0;i<open_parents;++i){
+        const std::string id="n"+std::to_string(i+1);
+        add("request",{{"requestId",id},{"layer","network"},{"url",url},{"method","GET"},{"headers",Json::object()},{"requestBodyPresent",false}});
+        add("request-headers",{{"requestId",id},{"headers",{{"Sec-Fetch-Dest","empty"},{"Sec-Fetch-Mode","no-cors"},{"Sec-Fetch-Site","none"}}}});
+      }
+      Json response{{"status",302},{"statusText","Found"},{"url",url},{"bodyRepresentation","encoded-network-bytes"},{"headers",{{"content-type","application/octet-stream"},{"location","https://background.fixture.test/final"}}}};
+      add("redirect-body-start",{{"requestId","d1"},{"bodyProtocol","v8trace/redirect-body/1"},{"url",url},{"bodyRepresentation","encoded-network-bytes"},{"response",response}});
+      add("body-chunk",{{"requestId","d1"},{"direction","response"},{"offset","0"},{"bytes",prefix.size()},{"base64",base64(prefix)}});
+      add("response-body-end",{{"requestId","d1"},{"bodyProtocol","v8trace/redirect-body/1"},{"complete",drain_complete},{"bytes",std::to_string(prefix.size())},{"errorCode",drain_complete?0:-3},{"reason",drain_complete?"eof":"cancelled"}});
+      return rows;
+    };
+    summary=run(open_drain(1,true),"drain-complete-parent-open");
+    check(summary.at("criticalGapCount")==0,"complete drain with one same-URL open parent is not a critical gap");
+    Json downgraded;lines(root/"drain-complete-parent-open/gaps.jsonl",[&](const Json& row){if(str(row,"reason")=="http-redirect-body-parent-open-at-flush")downgraded=row;});
+    check(downgraded.is_object(),"open-parent drain downgrade gap emitted");
+    check(downgraded.at("critical")==false&&str(downgraded.at("details"),"parentRequestId")=="71/n1"&&downgraded.at("details").at("parentObservedEvents")==2,"drain downgrade carries the exact open parent identity and observed event count");
+    check(downgraded.at("details").at("drainBytes").get<uint64_t>()==prefix.size()&&downgraded.at("details").at("parentOpenAtStopScope")=="background","drain downgrade records complete bytes and background parent scope");
+    summary=run(open_drain(2,true),"drain-ambiguous-open-parents");
+    check(summary.at("criticalGapCount")>0,"two same-URL open parents never guess a redirect parent");
+    summary=run(open_drain(1,false),"drain-incomplete-parent-open");
+    check(summary.at("criticalGapCount")>0,"incomplete drain is never downgraded by an open parent");
+    auto open_request=[&](const std::string& request_url,Json headers,const std::string& name){
+      Json rows=Json::array();Json record{{"schema","v8trace/browser/1"},{"producer","chromium"},{"producerSeq","1"},{"channel","http"},{"kind","request"},{"requestId","open1"},{"layer","network"},{"url",request_url},{"method","GET"},{"headers",headers},{"requestBodyPresent",false}};
+      rows.push_back({{"name","V8TraceBrowser"},{"cat","disabled-by-default-v8.http"},{"pid",71},{"tid",4},{"ts",100},{"args",{{"record",dump(record)}}}});
+      return run(rows,name);
+    };
+    summary=open_request("https://accounts.google.com/ListAccounts",{{"Sec-Fetch-Dest","empty"},{"Sec-Fetch-Mode","no-cors"},{"Sec-Fetch-Site","none"}},"cross-origin-background");
+    check(summary.at("criticalGapCount")==0,"cross-origin background request open at stop is not a target gap");
+    Json bound;lines(root/"cross-origin-background/notices.jsonl",[&](const Json& row){if(str(row,"reason")=="http-request-open-at-flush")bound=row;});
+    check(!bound.is_null()&&bound.at("details").at("openAtStopScope")=="background"&&bound.at("details").at("openAtStopReason")=="cross-origin","cross-origin open boundary is reported as a background notice");
+    check(summary.at("totalGapCount")==0&&summary.at("noticeCount")>=1,"background boundary observations never raise the gap count");
+    check(bound.at("details").at("targetOrigin")=="https://target.fixture.test"&&bound.at("details").at("requestOrigin")=="https://accounts.google.com"&&bound.at("details").at("criticalForTargetDocument")==false,"open gap records both origins and never claims a target-document loss");
+    summary=open_request("https://target.fixture.test/page",{{"Sec-Fetch-Dest","document"},{"Sec-Fetch-Mode","navigate"},{"Sec-Fetch-Site","same-origin"}},"same-origin-navigation");
+    check(summary.at("criticalGapCount")>0,"same-origin main document open at stop stays critical");
+    bound=Json();lines(root/"same-origin-navigation/gaps.jsonl",[&](const Json& row){if(str(row,"reason")=="http-request-open-at-flush")bound=row;});
+    check(bound.at("critical")==true&&bound.at("details").at("openAtStopScope")=="target"&&bound.at("details").at("openAtStopReason")=="navigation-destination","navigation destination keeps target scope and criticality");
+    summary=open_request("https://target.fixture.test/assets/app.js",{{"Sec-Fetch-Dest","script"},{"Sec-Fetch-Mode","no-cors"},{"Sec-Fetch-Site","same-origin"}},"same-origin-script");
+    check(summary.at("criticalGapCount")==0,"same-origin non-navigation request open at stop is background");
+    bound=Json();lines(root/"same-origin-script/notices.jsonl",[&](const Json& row){if(str(row,"reason")=="http-request-open-at-flush")bound=row;});
+    check(!bound.is_null()&&bound.at("details").at("openAtStopScope")=="background"&&bound.at("details").at("openAtStopReason")=="non-navigation-destination","non-navigation destination is downgraded to a notice without cross-origin evidence");
+    check(summary.at("totalGapCount")==0,"non-target subresource boundary observations never raise the gap count");
+    Json upload_rows=Json::array();
+    Json upload_record{{"schema","v8trace/browser/1"},{"producer","chromium"},{"producerSeq","1"},{"channel","http"},{"kind","request"},{"requestId","post1"},{"layer","network"},{"url","https://chromewebstore.googleapis.com/upload"},{"method","POST"},{"headers",{{"Sec-Fetch-Dest","empty"},{"Sec-Fetch-Mode","no-cors"},{"Sec-Fetch-Site","none"}}},{"requestBodyPresent",true},{"uploadStreamId","stream-1"}};
+    upload_rows.push_back({{"name","V8TraceBrowser"},{"cat","disabled-by-default-v8.http"},{"pid",71},{"tid",4},{"ts",100},{"args",{{"record",dump(upload_record)}}}});
+    summary=run(upload_rows,"cross-origin-upload-not-finalized");
+    check(summary.at("criticalGapCount")==0,"cross-origin unanswered upload stays non-critical");
+    bound=Json();lines(root/"cross-origin-upload-not-finalized/notices.jsonl",[&](const Json& row){if(str(row,"reason")=="http-upload-not-finalized")bound=row;});
+    check(!bound.is_null()&&bound.at("details").at("openAtStopScope")=="background"&&bound.at("details").at("criticalForTargetDocument")==false,"upload-not-finalized uses the same background scope decision");
+    check(summary.at("totalGapCount")==0,"cross-origin unanswered upload never raises the gap count");
+    options.erase("url");
     options["browserIdentity"]={{"httpWireHeadersProtocol","v8trace/http-wire-headers/1"}};
     check(run(wire_fixture(),"wire-http1").at("criticalGapCount")==0,"actual wire header fields retained without pre-send overwrite");
+    {
+      const auto counted=run(wire_fixture(),"wire-count-semantics");
+      Json channels=parse(read_file(root/"wire-count-semantics/browser-channels-summary.json"));
+      check(counted.at("counts").at("http")==channels.at("counts").at("http"),"capture summary http count equals the imported channel summary");
+      check(channels.at("compositeRecordCounts").at("http.request-complete")==channels.at("requests"),"every composite request-complete record is accounted for");
+      uint64_t total=0;for(auto it=channels.at("counts").begin();it!=channels.at("counts").end();++it)total+=it.value().get<uint64_t>();
+      check(channels.at("storeEventTotal")==total,"store event total equals the sum of per-category counts");
+      check(channels.at("importedChannelRecordCounts").at("http")==channels.at("counts").at("http").get<uint64_t>()-channels.at("requests").get<uint64_t>(),"raw http rows are separated from composite records");
+    }
     lines(root/"wire-http1/catalog/resources.jsonl",[&](const Json& row){resource=row;});
     check(resource.at("request").at("headers").at("Host")=="wire.fixture.test"&&resource.at("request").at("headers").at("Content-Length")=="0","transport-added headers are observed, never inferred");
     check(resource.at("request").at("headersConclusion")=="observed-wire"&&resource.at("request").at("requestLine")=="GET /wire HTTP/1.1\r\n","socket boundary and exact non-multiplexed request line explicit");
@@ -91,6 +155,29 @@ int main(){
     lines(root/"wire-cache/catalog/resources.jsonl",[&](const Json& row){resource=row;});
     check(resource.at("request").at("headersConclusion")=="cached-without-network"&&resource.at("wireHeaderAttempts").empty(),"cache evidence is distinct from observed wire headers");
     check(run(wire_fixture(false,0,false,true),"wire-failed-before-observation").at("criticalGapCount")==0,"observed request failure does not invent missing wire fields");
+    {
+      Json channels=parse(read_file(root/"wire-failed-before-observation/browser-channels-summary.json"));
+      check(channels.at("failedRequestCount")==1,"observed failed request is counted in the channel summary");
+      check(channels.at("failureReasons").at("ERR_FAILED")==1,"native net error is classified by name");
+      check(channels.at("failedRequests").at(0).at("classification")=="network-failure-observed-not-a-capture-gap"&&channels.at("failedRequests").at(0).at("errorName")=="ERR_FAILED","observed failure is reported as evidence, never as a capture gap");
+      check(channels.at("failedRequests").at(0).at("success")==false&&channels.at("failedRequests").at(0).at("errorName")!="OK","failed request entry never claims success or an OK error name");
+      Json failed_resource;lines(root/"wire-failed-before-observation/catalog/resources.jsonl",[&](const Json& row){if(str(row,"requestId")=="71/wire1")failed_resource=row;});
+      check(failed_resource.at("failure").at("errorName")=="ERR_FAILED"&&failed_resource.at("failure").at("classification")=="network-failure-observed-not-a-capture-gap","resource record names the observed failure");
+      check(failed_resource.at("conclusionReason")=="network-failure-observed"&&failed_resource.at("conclusion")=="failed","failure conclusion is distinguished from incomplete evidence");
+      check(failed_resource.at("captureBoundary").at("failureObserved")==true&&failed_resource.at("captureBoundary").at("completionObserved")==true&&failed_resource.at("captureBoundary").at("errorCode")==-2,"capture boundary keeps the failure observation and the raw native error code");
+    }
+    {
+      auto no_code=wire_fixture(false,0,false,true);edit(no_code,"complete",[](Json& r){r.erase("errorCode");});
+      check(run(no_code,"wire-failure-without-error-code").at("criticalGapCount")==0,"failure lacking a native error code imports as observed failure");
+      Json channels=parse(read_file(root/"wire-failure-without-error-code/browser-channels-summary.json"));
+      check(channels.at("failedRequestCount")==1,"failure lacking errorCode is still counted once");
+      for(const auto& failed:channels.at("failedRequests"))check(str(failed,"errorName")!="OK","failed request never mislabels a missing error code as OK");
+      const auto& entry=channels.at("failedRequests").at(0);
+      check(entry.at("success")==false&&entry.at("errorCode").is_null()&&entry.at("errorName")=="NO_ERROR_CODE","missing native error code never turns into an OK success name");
+      check(channels.at("failureReasons").at("NO_ERROR_CODE")==1,"missing error code is classified separately from success");
+      Json failed_resource;lines(root/"wire-failure-without-error-code/catalog/resources.jsonl",[&](const Json& row){if(str(row,"requestId")=="71/wire1")failed_resource=row;});
+      check(failed_resource.at("failure").at("success")==false&&failed_resource.at("failure").at("errorName")=="NO_ERROR_CODE","resource failure mirrors the channel classification");
+    }
     bad=wire_fixture(false,0);check(run(bad,"wire-unobserved-success").at("criticalGapCount")>0,"successful network transfer requires observed socket-boundary headers");
     lines(root/"wire-unobserved-success/catalog/resources.jsonl",[&](const Json& row){resource=row;});
     check(resource.at("body").is_object()&&read_file(root/"wire-unobserved-success"/str(resource.at("body"),"path"))=="hello","header gap preserves independently verified body bytes");

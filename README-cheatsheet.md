@@ -2,7 +2,7 @@
 
 作者：Alcohol · 文档基准：2026-10-23 · C++ 内核 2.0.0 · 场景目录 2026-10-23.2
 
-参考 RuyiTrace `README-cheatsheet.md` 的“按目标选开关 → 分类查参数 → 读输出 → 验收”结构，内容按本项目当前源码重新核对。这里不是 RuyiTrace 开关的兼容层：`MOZ_DOM_*` 环境变量不适用于 V8 Trace。
+本文按“按目标选开关 → 分类查参数 → 读输出 → 验收”组织，内容按本项目当前源码重新核对。
 
 从头操作见 [操作手册](操作手册.md)；技术细节见 [C++ 内核说明](runtime-cpp/README.md)、[JSCall 分层说明](native/JSCall优化说明.md)、[JSVMP 与缓冲说明](runtime-cpp/JSVMP与缓冲说明.md)。
 
@@ -34,7 +34,7 @@
 - **参数与选项在开始采集前确定**。运行中只支持暂停、恢复、停止；不支持临时改通道或过滤规则。
 - **CPU 调用采样 ≠ 逐次 JSCall；性能事件 ≠ Native 参数；Ignition Opcode ≠ 网站 JSVMP 字节码。**
 - 调用过滤只约束 **JSCall / Native**，不约束 Env Hook、HTTP、源码、Opcode、WASM。
-- 脚本过滤是**区分大小写的整串 glob**，每行一条，支持 `*`、`?`；不是 RuyiTrace 的逗号/分号子串列表，也没有 `web`、`iframe` 语义 token。
+- 脚本过滤是**区分大小写的整串 glob**，每行一条，支持 `*`、`?`。
 - 暂停停止记录，**网页继续执行**；恢复不补录暂停期间日志，也不恢复普通 JIT 性能。
 - UI 只显示最近 1000 条预览；预览省略、详情显示截断不等于磁盘日志丢失。
 - `complete` 只表示软件在当前范围内未发现关键缺口；不表示全站覆盖、补环境成功或服务端业务成功。
@@ -112,7 +112,7 @@
 
 当前选定成员包括 Navigator / WorkerNavigator 部分属性、Screen 尺寸、Document / Element 部分查询和属性操作、Canvas 部分 API、Storage 方法、XHR 方法、Crypto / SubtleCrypto 部分方法、`document.cookie`、`fetch`、定时器、`queueMicrotask`、`atob` / `btoa`、`Math.random`。以 `installed` / `install-failed` 及真实调用为准。
 
-它不是“所有 DOM/BOM 属性都已覆盖”：例如任意不存在属性探测、全部接口库存、IndexedDB 全量读写值、闭包变量全集、每个 WebSocket 帧和 API 返回值覆盖，都没有与 RuyiTrace 同名同义的独立 UI 开关。不要由参考手册反推本软件已经支持。
+它不是“所有 DOM/BOM 属性都已覆盖”：任意不存在属性探测、全部接口库存、IndexedDB 全量读写值、闭包变量全集、每个 WebSocket 帧和 API 返回值覆盖，都没有对应的独立 UI 开关。
 
 ## 4. JSCall 与 Native 的细分类
 
@@ -243,7 +243,7 @@ Zstd 无损压缩、4 MiB 分块、块 / 文件 / 最终提交 SHA-256 校验、
 | `cdp.jsonl`、`tcp-transfer.json` | 分别为可选原始 CDP 消息、已完成传输回执 |
 | `browser-profile/`、`native-control/` | 本次 profile、原生启停控制文件；不是分析结果，运行时勿删改 |
 
-`events` 目录内的 `native.jsonl` 等是完整相对路径的省写，例如 `events/native.jsonl`。不要按 RuyiTrace 的 `jscall/*.bin` 格式读取这里的规范化 JSONL，也不使用其 Firefox 解码器。
+`events` 目录内的 `native.jsonl` 等是完整相对路径的省写，例如 `events/native.jsonl`。这里的规范化日志是 JSONL，按每行一条 JSON 读取。
 
 ### 最少验收清单
 

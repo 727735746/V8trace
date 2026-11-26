@@ -16,7 +16,7 @@
   "sourceLicense": "Apache-2.0",
   "author": "Alcohol",
   "cleanPatchApplicationVerified": true,
-  "nativeBuildValidated": true,
+  "nativeBuildValidated": false,
   "files": [
     {
       "path": "base/trace_event/v8trace-browser-record.h",

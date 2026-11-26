@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <new>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -158,6 +159,11 @@ Plan scan(const fs::path& source, const Json& settings, Directories& directories
         require_share(input.bytes == file.report.at("sourceBytes").get<uint64_t>() && input.hash(cancel) == str(file.report, "sourceSha256"), "Sharing source changed during preview");
         auto examples = plan.examples;
         try { file.report.update(process(input, file.relative, plan.settings, plan.examples, nullptr, cancel)); }
+        // Out-of-memory is a runtime resource failure, not a content verdict. Letting the
+        // generic catch below turn it into "omitted" silently changes the preview binding
+        // between the first scan and the post-copy verification scan (observed under CTest
+        // memory pressure: the 62s run failed while 35-38s standalone runs passed).
+        catch (const std::bad_alloc&) { throw; }
         catch (const std::exception& error) { check_cancel(cancel); plan.examples = std::move(examples); file.report.update({{"disposition", "omitted"}, {"reason", std::string("JSON coverage: ") + error.what()}, {"fieldCounts", Json::object()}, {"records", 0}}); }
         for (auto it = file.report["fieldCounts"].begin(); it != file.report["fieldCounts"].end(); ++it) plan.counts[it.key()] = field(plan.counts, it.key(), 0).get<uint64_t>() + it.value().get<uint64_t>();
         ++processed_files; if (progress && (processed_files == 1 || processed_files % 64 == 0 || processed_files == plan.files.size())) progress({{"files", processed_files}, {"source", utf8(file.relative)}});
@@ -224,7 +230,14 @@ Json create_share_copy(const fs::path& source, const fs::path& destination, cons
             files.push_back(item); if (progress && (files.size() == 1 || files.size() % 64 == 0 || files.size() == plan.files.size())) progress({{"copiedFiles", files.size()}, {"source", utf8(file.relative)}});
         }
         check_cancel(cancel); auto final = scan(source, settings, directories, {}, cancel);
-        require_share(final.binding == plan.binding, "Sharing source inventory changed during copy; partial destination retained");
+        if (final.binding != plan.binding) {
+            std::string detail = final.files.size() == plan.files.size() ? "same entry count; report payload differs" : ("entry count " + std::to_string(plan.files.size()) + " -> " + std::to_string(final.files.size()));
+            for (size_t at = 0; at < plan.files.size() && at < final.files.size(); ++at) {
+                if (dump(plan.files[at].report) != dump(final.files[at].report)) { detail = "first difference at " + utf8(plan.files[at].relative) + ": " + str(plan.files[at].report, "disposition") + " -> " + str(final.files[at].report, "disposition"); break; }
+            }
+            const std::string message = "Sharing source inventory changed during copy; partial destination retained (" + detail + ")";
+            require_share(false, message.c_str());
+        }
         auto manifest = report(plan); manifest["protocol"] = "v8trace/sharing-copy/1"; manifest["state"] = "complete-derived-copy"; manifest["createdAt"] = now(); manifest["output"] = utf8(output); manifest["sourceSnapshotVerified"] = true; manifest["files"] = std::move(files);
         std::string manifest_hash;
         { Output file(output / "share.manifest.json"); file.write(dump(manifest, 2) + "\n"); file.finish(); manifest_hash = file_sha256(io_path(file.file)); }

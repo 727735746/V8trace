@@ -1,6 +1,10 @@
 #include "v8trace/core.h"
+#include <algorithm>
+#include <chrono>
 #include <array>
+#include <cstring>
 #include <iomanip>
+#include <cmath>
 #include <random>
 #include <sstream>
 #include <thread>
@@ -240,6 +244,28 @@ std::string platform_name() {
   return "linux";
 #endif
 }
+Json platform_memory_status() {
+#ifdef _WIN32
+  MEMORYSTATUSEX status{}; status.dwLength = sizeof(status);
+  if (!GlobalMemoryStatusEx(&status)) return {{"supported", false}, {"error", "GlobalMemoryStatusEx failed: " + std::to_string(GetLastError())}};
+  return {{"supported", true}, {"totalPhys", status.ullTotalPhys}, {"availPhys", status.ullAvailPhys},
+          {"totalPageFile", status.ullTotalPageFile}, {"availPageFile", status.ullAvailPageFile},
+          {"memoryLoad", status.dwMemoryLoad}};
+#else
+  return {{"supported", false}, {"reason", "platform memory query implemented for Windows only"}};
+#endif
+}
+Json platform_disk_free(const fs::path& directory) {
+#ifdef _WIN32
+  ULARGE_INTEGER available{}, total{}, free{};
+  if (!GetDiskFreeSpaceExW(directory.c_str(), &available, &total, &free))
+    return {{"supported", false}, {"error", "GetDiskFreeSpaceExW failed: " + std::to_string(GetLastError())}};
+  return {{"supported", true}, {"availBytes", available.QuadPart}, {"totalBytes", total.QuadPart}, {"freeBytes", free.QuadPart}};
+#else
+  (void)directory;
+  return {{"supported", false}, {"reason", "platform disk query implemented for Windows only"}};
+#endif
+}
 void prepare_permissions(const fs::path& executable) {
 #ifdef _WIN32
   PSID sid = nullptr; if (!ConvertStringSidToSidW(L"S-1-15-2-2", &sid)) throw std::runtime_error("LPAC SID lookup failed");
@@ -265,6 +291,869 @@ void prepare_permissions(const fs::path& executable) {
   if (updated) LocalFree(updated); if (security) LocalFree(security); LocalFree(sid); if (result) throw std::runtime_error("Browser LPAC ACL initialization failed: " + std::to_string(result));
 #else
   if (::access(executable.c_str(), X_OK)) throw std::runtime_error("Browser executable lacks execute permission");
+#endif
+}
+#ifdef _WIN32
+namespace {
+struct PointerTarget {
+  HWND window = nullptr;
+  DWORD pid = 0;
+  int width = 0, height = 0, screen_x = 0, screen_y = 0;
+  std::string klass, title;
+};
+BOOL CALLBACK pointer_window_callback(HWND window, LPARAM parameter) {
+  auto* target = reinterpret_cast<PointerTarget*>(parameter);
+  DWORD owner = 0; GetWindowThreadProcessId(window, &owner);
+  if (owner != target->pid || !IsWindowVisible(window) || GetWindow(window, GW_OWNER) != nullptr) return TRUE;
+  wchar_t klass[128]{};
+  if (!GetClassNameW(window, klass, 128)) return TRUE;
+  if (std::wstring(klass).rfind(L"Chrome_WidgetWin_", 0) != 0) return TRUE;
+  RECT client{}; if (!GetClientRect(window, &client)) return TRUE;
+  const int width = int(client.right - client.left), height = int(client.bottom - client.top);
+  if (width < 200 || height < 120) return TRUE;
+  if (target->window && width * height <= target->width * target->height) return TRUE;
+  POINT origin{0, 0}; if (!ClientToScreen(window, &origin)) return TRUE;
+  target->window = window; target->width = width; target->height = height;
+  target->screen_x = int(origin.x); target->screen_y = int(origin.y);
+  target->klass = utf8(fs::path(klass));
+  wchar_t title[512]{}; GetWindowTextW(window, title, 512); target->title = utf8(fs::path(title));
+  return TRUE;
+}
+PointerTarget pointer_find(DWORD pid) {
+  PointerTarget target; target.pid = pid; EnumWindows(pointer_window_callback, LPARAM(&target)); return target;
+}
+bool pointer_dwm_flush() {
+  static HMODULE module = LoadLibraryW(L"dwmapi.dll");
+  if (!module) return false;
+  using Flush = HRESULT(WINAPI*)();
+  static auto flush = reinterpret_cast<Flush>(GetProcAddress(module, "DwmFlush"));
+  return flush && flush() == S_OK;
+}
+bool pointer_foreground_is(HWND window) { return GetForegroundWindow() == window; }
+// Windows only lets a process take the foreground when its input queue is attached to the
+// thread that currently owns it. Attach *this* thread to both queues, take focus, detach.
+bool pointer_activate_once(HWND window) {
+  if (pointer_foreground_is(window)) return true;
+  const DWORD self_thread = GetCurrentThreadId();
+  const HWND foreground_window = GetForegroundWindow();
+  const DWORD foreground_thread = foreground_window ? GetWindowThreadProcessId(foreground_window, nullptr) : 0;
+  const DWORD target_thread = GetWindowThreadProcessId(window, nullptr);
+  const bool attached_foreground = foreground_thread != 0 && foreground_thread != self_thread
+      && AttachThreadInput(self_thread, foreground_thread, TRUE) != 0;
+  const bool attached_target = target_thread != 0 && target_thread != self_thread
+      && AttachThreadInput(self_thread, target_thread, TRUE) != 0;
+  AllowSetForegroundWindow(ASFW_ANY);
+  ShowWindow(window, SW_RESTORE);
+  SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+  SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+  BringWindowToTop(window);
+  SetForegroundWindow(window);
+  SetFocus(window);
+  pointer_dwm_flush();
+  if (attached_target) AttachThreadInput(self_thread, target_thread, FALSE);
+  if (attached_foreground) AttachThreadInput(self_thread, foreground_thread, FALSE);
+  return pointer_foreground_is(window);
+}
+bool pointer_activate(HWND window, bool& foreground) {
+  ShowWindow(window, SW_RESTORE);
+  const auto wait = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    if (pointer_activate_once(window)) { foreground = true; return true; }
+    wait(60);
+  }
+  { // Legacy activation path exposed by user32.
+    using SwitchToThisWindowFn = void(WINAPI*)(HWND, BOOL);
+    static auto switch_to = reinterpret_cast<SwitchToThisWindowFn>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SwitchToThisWindow"));
+    if (switch_to) { switch_to(window, TRUE); wait(120); if (pointer_foreground_is(window)) { foreground = true; return true; } }
+  }
+  { // Break the foreground lock with a benign Alt keypress, then retry.
+    INPUT inputs[2]{};
+    inputs[0].type = INPUT_KEYBOARD; inputs[0].ki.wVk = VK_MENU;
+    inputs[1].type = INPUT_KEYBOARD; inputs[1].ki.wVk = VK_MENU; inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, inputs, sizeof(INPUT));
+    wait(120);
+    if (pointer_activate_once(window)) { foreground = true; return true; }
+  }
+  foreground = pointer_foreground_is(window);
+  return foreground;
+}
+bool pointer_focus_guard(HWND window, int budget_ms, bool& foreground) {
+  const auto began = std::chrono::steady_clock::now();
+  for (;;) {
+    if (pointer_activate_once(window)) { foreground = true; return true; }
+    const auto spent = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+    if (spent >= budget_ms) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  }
+  foreground = pointer_foreground_is(window);
+  return foreground;
+}
+#ifndef PW_RENDERFULLCONTENT
+#define PW_RENDERFULLCONTENT 0x00000002
+#endif
+double pointer_nonwhite_ratio(const void* pixels, size_t pixel_count) {
+  const auto* bytes = static_cast<const uint8_t*>(pixels);
+  size_t nonwhite = 0;
+  for (size_t i = 0; i < pixel_count; ++i) {
+    const uint8_t blue = bytes[i * 4], green = bytes[i * 4 + 1], red = bytes[i * 4 + 2];
+    if (blue < 248 || green < 248 || red < 248) ++nonwhite;
+  }
+  return pixel_count ? double(nonwhite) / double(pixel_count) : 0.0;
+}
+double pointer_content_nonwhite_ratio(const void* pixels, int width, int height) {
+  if (width <= 4 || height <= 4) return 0.0;
+  const auto* bytes = static_cast<const uint8_t*>(pixels);
+  const int x0 = width / 50, x1 = width - width / 50;
+  const int y0 = height / 50, y1 = height - height / 50;
+  size_t nonwhite = 0, total = 0;
+  for (int y = y0; y < y1; ++y) {
+    for (int x = x0; x < x1; ++x) {
+      const size_t i = (size_t(y) * size_t(width) + size_t(x)) * 4;
+      ++total;
+      if (bytes[i] < 248 || bytes[i + 1] < 248 || bytes[i + 2] < 248) ++nonwhite;
+    }
+  }
+  return total ? double(nonwhite) / double(total) : 0.0;
+}
+bool pointer_frame_blank(const void* pixels, size_t pixel_count, double& non_blank_ratio) {
+  const auto* bytes = static_cast<const uint8_t*>(pixels);
+  if (pixel_count == 0) { non_blank_ratio = 0.0; return true; }
+  const uint8_t blue0 = bytes[0], green0 = bytes[1], red0 = bytes[2];
+  size_t different = 0;
+  for (size_t i = 1; i < pixel_count; ++i) {
+    if (bytes[i * 4] != blue0 || bytes[i * 4 + 1] != green0 || bytes[i * 4 + 2] != red0) ++different;
+  }
+  non_blank_ratio = double(different) / double(pixel_count);
+  const bool magenta = red0 >= 248 && blue0 >= 248 && green0 <= 12;
+  const bool dark = blue0 < 16 && green0 < 16 && red0 < 16;
+  return (dark && (different == 0 || non_blank_ratio < 0.002)) || (magenta && different == 0);
+}
+// Measured 2026-11-25 on the b87 GPU matrix: --in-process-gpu without
+// --disable-gpu-compositing leaves the window on a GPU surface that GDI cannot
+// read back. PrintWindow comes back stale and both BitBlt paths return one
+// dithered fill of a single colour (+-1 noise). That frame is neither dark nor
+// magenta, so the blank test misses it, and its inner content ratio is 1.0, so
+// the luminance test accepts it: the widget is invisible to the detector while
+// the evidence claims a healthy frame. Colour diversity separates the two.
+void pointer_frame_flatness(const void* pixels, size_t pixel_count, double& dominant_ratio, int& distinct_buckets, bool& flat) {
+  dominant_ratio = 0.0; distinct_buckets = 0; flat = false;
+  if (pixel_count == 0) { flat = true; return; }
+  const auto* bytes = static_cast<const uint8_t*>(pixels);
+  size_t buckets[512] = {0};
+  for (size_t i = 0; i < pixel_count; ++i) {
+    const unsigned index = (unsigned(bytes[i * 4 + 2]) >> 5)
+        | ((unsigned(bytes[i * 4 + 1]) >> 5) << 3)
+        | ((unsigned(bytes[i * 4]) >> 5) << 6);
+    ++buckets[index];
+  }
+  size_t top = 0; int used = 0;
+  for (size_t count : buckets) { if (count) { ++used; if (count > top) top = count; } }
+  dominant_ratio = double(top) / double(pixel_count);
+  distinct_buckets = used;
+  flat = used <= 2 || (dominant_ratio >= 0.995 && used <= 8);
+}
+bool pointer_send_mouse(DWORD flags, LONG dx = 0, LONG dy = 0) {
+  INPUT input{};
+  input.type = INPUT_MOUSE;
+  input.mi.dx = dx; input.mi.dy = dy;
+  input.mi.dwFlags = flags;
+  return SendInput(1, &input, sizeof(INPUT)) == 1;
+}
+// The managed-challenge interstitial renders no Turnstile widget at all, so
+// waiting on the same document never converges. Reload restarts the challenge
+// on a fresh document without touching the profile or the tracing session.
+bool pointer_send_key(WORD vk, bool up) {
+  INPUT input{};
+  input.type = INPUT_KEYBOARD;
+  input.ki.wVk = vk;
+  if (up) input.ki.dwFlags = KEYEVENTF_KEYUP;
+  return SendInput(1, &input, sizeof(INPUT)) == 1;
+}
+bool pointer_send_reload() {
+  const bool down = pointer_send_key(VK_F5, false);
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  const bool up = pointer_send_key(VK_F5, true);
+  return down && up;
+}
+// Clicking the caption activates a background window without touching page content.
+bool pointer_activation_click(HWND window) {
+  RECT frame{};
+  if (!GetWindowRect(window, &frame)) return false;
+  const int x = (frame.left + frame.right) / 2;
+  const int y = frame.top + 8;
+  SetCursorPos(x, y);
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  const bool down = pointer_send_mouse(MOUSEEVENTF_LEFTDOWN);
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  const bool up = pointer_send_mouse(MOUSEEVENTF_LEFTUP);
+  return down && up;
+}
+bool pointer_move_absolute(int screen_x, int screen_y) {
+  const int origin_x = GetSystemMetrics(SM_XVIRTUALSCREEN), origin_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+  const int span_x = GetSystemMetrics(SM_CXVIRTUALSCREEN), span_y = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+  if (span_x <= 1 || span_y <= 1) return false;
+  const LONG dx = LONG(std::lround(double(screen_x - origin_x) * 65535.0 / double(span_x - 1)));
+  const LONG dy = LONG(std::lround(double(screen_y - origin_y) * 65535.0 / double(span_y - 1)));
+  return pointer_send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, dx, dy);
+}
+uint64_t pointer_frame_hash(const void* pixels, size_t count) {
+  const auto* bytes = static_cast<const uint8_t*>(pixels);
+  uint64_t hash = 1469598103934665603ULL;
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t* pixel = bytes + i * 4;
+    hash = (hash ^ pixel[0]) * 1099511628211ULL;
+    hash = (hash ^ pixel[1]) * 1099511628211ULL;
+    hash = (hash ^ pixel[2]) * 1099511628211ULL;
+  }
+  return hash;
+}
+std::string pointer_hash_hex(uint64_t hash) {
+  std::ostringstream out; out << std::hex << std::setfill('0') << std::setw(16) << hash; return out.str();
+}
+bool pointer_bmp(HDC source, int x, int y, int width, int height, DWORD rop, const fs::path& output, std::string& error, double& nonwhite, double& nonblank, double& content, bool& blank, bool& flat, double& dominant, int& distinct, uint64_t& hash) {
+  BITMAPINFO info{};
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = width; info.bmiHeader.biHeight = -height; info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
+  void* pixels = nullptr;
+  HBITMAP bitmap = CreateDIBSection(source, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+  if (!bitmap || !pixels) { error = "CreateDIBSection failed: " + std::to_string(GetLastError()); return false; }
+  HDC memory = CreateCompatibleDC(source); HGDIOBJ previous = SelectObject(memory, bitmap);
+  const BOOL copied = BitBlt(memory, 0, 0, width, height, source, x, y, rop);
+  const DWORD code = GetLastError();
+  SelectObject(memory, previous); DeleteDC(memory);
+  if (!copied) { DeleteObject(bitmap); error = "BitBlt failed: " + std::to_string(code); return false; }
+  const size_t pixel_count = size_t(width) * size_t(height);
+  nonwhite = pointer_nonwhite_ratio(pixels, pixel_count);
+  content = pointer_content_nonwhite_ratio(pixels, width, height);
+  blank = pointer_frame_blank(pixels, pixel_count, nonblank);
+  pointer_frame_flatness(pixels, pixel_count, dominant, distinct, flat);
+  hash = pointer_frame_hash(pixels, pixel_count);
+  const size_t length = size_t(width) * size_t(height) * 4;
+  std::string bytes(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + length, '\0');
+  auto* file = reinterpret_cast<BITMAPFILEHEADER*>(bytes.data());
+  file->bfType = 0x4D42; file->bfSize = DWORD(bytes.size()); file->bfOffBits = DWORD(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER));
+  std::memcpy(bytes.data() + sizeof(BITMAPFILEHEADER), &info.bmiHeader, sizeof(BITMAPINFOHEADER));
+  std::memcpy(bytes.data() + sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER), pixels, length);
+  DeleteObject(bitmap);
+  write_file(output, bytes);
+  return true;
+}
+bool pointer_print_window(HWND window, int width, int height, const fs::path& output, std::string& error, double& nonwhite, double& nonblank, double& content, bool& blank, bool& flat, double& dominant, int& distinct, uint64_t& hash) {
+  RECT frame{}; if (!GetWindowRect(window, &frame)) { error = "GetWindowRect failed: " + std::to_string(GetLastError()); return false; }
+  POINT client{0, 0}; if (!ClientToScreen(window, &client)) { error = "ClientToScreen failed: " + std::to_string(GetLastError()); return false; }
+  const int frame_width = int(frame.right - frame.left), frame_height = int(frame.bottom - frame.top);
+  const int offset_x = client.x - int(frame.left), offset_y = client.y - int(frame.top);
+  if (frame_width <= 0 || frame_height <= 0) { error = "invalid window rect"; return false; }
+  BITMAPINFO info{};
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = frame_width; info.bmiHeader.biHeight = -frame_height; info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
+  void* pixels = nullptr;
+  HDC screen = GetDC(nullptr);
+  HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+  if (!bitmap || !pixels) { if (screen) ReleaseDC(nullptr, screen); error = "CreateDIBSection failed: " + std::to_string(GetLastError()); return false; }
+  HDC memory = CreateCompatibleDC(screen); HGDIOBJ previous = SelectObject(memory, bitmap);
+  const BOOL printed = PrintWindow(window, memory, PW_RENDERFULLCONTENT);
+  const DWORD code = GetLastError();
+  SelectObject(memory, previous); DeleteDC(memory); if (screen) ReleaseDC(nullptr, screen);
+  if (!printed) { DeleteObject(bitmap); error = "PrintWindow failed: " + std::to_string(code); return false; }
+  const size_t length = size_t(width) * size_t(height) * 4;
+  std::string bytes(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + length, '\0');
+  auto* file = reinterpret_cast<BITMAPFILEHEADER*>(bytes.data());
+  file->bfType = 0x4D42; file->bfSize = DWORD(bytes.size()); file->bfOffBits = DWORD(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER));
+  BITMAPINFOHEADER header = info.bmiHeader; header.biWidth = width; header.biHeight = -height;
+  std::memcpy(bytes.data() + sizeof(BITMAPFILEHEADER), &header, sizeof(BITMAPINFOHEADER));
+  const auto* source_bytes = static_cast<const uint8_t*>(pixels);
+  auto* target_bytes = reinterpret_cast<uint8_t*>(bytes.data() + sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER));
+  for (int row = 0; row < height; ++row) {
+    const int source_row = offset_y + row; if (source_row < 0 || source_row >= frame_height) continue;
+    for (int column = 0; column < width; ++column) {
+      const int source_column = offset_x + column; if (source_column < 0 || source_column >= frame_width) continue;
+      const size_t source_index = (size_t(source_row) * size_t(frame_width) + size_t(source_column)) * 4;
+      std::memcpy(target_bytes + (size_t(row) * size_t(width) + size_t(column)) * 4, source_bytes + source_index, 4);
+    }
+  }
+  const size_t pixel_count = size_t(width) * size_t(height);
+  nonwhite = pointer_nonwhite_ratio(target_bytes, pixel_count);
+  content = pointer_content_nonwhite_ratio(target_bytes, width, height);
+  blank = pointer_frame_blank(target_bytes, pixel_count, nonblank);
+  pointer_frame_flatness(target_bytes, pixel_count, dominant, distinct, flat);
+  hash = pointer_frame_hash(target_bytes, pixel_count);
+  DeleteObject(bitmap);
+  write_file(output, bytes);
+  return true;
+}
+}
+#endif
+static bool pointer_dpi_ready() {
+  static const bool ready = []() {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+      using SetContext = BOOL(WINAPI*)(HANDLE);
+      auto set_context = reinterpret_cast<SetContext>(GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+      if (set_context && set_context(reinterpret_cast<HANDLE>(static_cast<INT_PTR>(-4)))) return true;
+    }
+    return SetProcessDPIAware() != FALSE;
+  }();
+  return ready;
+}
+bool pointer_grab_bgra(HWND window, int width, int height, std::vector<uint8_t>& pixels) {
+  if (width <= 0 || height <= 0) return false;
+  HDC screen = GetDC(nullptr);
+  if (!screen) return false;
+  HDC memory = CreateCompatibleDC(screen);
+  if (!memory) { ReleaseDC(nullptr, screen); return false; }
+  BITMAPINFO info{};
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = width; info.bmiHeader.biHeight = -height; info.bmiHeader.biPlanes = 1;
+  info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
+  void* bits = nullptr;
+  HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+  bool ok = bitmap != nullptr && bits != nullptr;
+  HGDIOBJ previous = nullptr;
+  if (ok) { previous = SelectObject(memory, bitmap); ok = PrintWindow(window, memory, 2) != FALSE; }
+  if (ok) { const auto* begin = static_cast<const uint8_t*>(bits); pixels.assign(begin, begin + size_t(width) * size_t(height) * 4); }
+  if (previous) SelectObject(memory, previous);
+  if (bitmap) DeleteObject(bitmap);
+  DeleteDC(memory);
+  ReleaseDC(nullptr, screen);
+  return ok;
+}
+bool pointer_grab_bgra_from(HDC source, int x, int y, int width, int height, DWORD rop, std::vector<uint8_t>& pixels) {
+  HDC memory = CreateCompatibleDC(source);
+  if (!memory) return false;
+  BITMAPINFO info{};
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = width; info.bmiHeader.biHeight = -height; info.bmiHeader.biPlanes = 1;
+  info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
+  void* bits = nullptr;
+  HBITMAP bitmap = CreateDIBSection(source, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+  bool ok = bitmap != nullptr && bits != nullptr;
+  HGDIOBJ previous = nullptr;
+  if (ok) { previous = SelectObject(memory, bitmap); ok = BitBlt(memory, 0, 0, width, height, source, x, y, rop) != FALSE; }
+  if (ok) { const auto* begin = static_cast<const uint8_t*>(bits); pixels.assign(begin, begin + size_t(width) * size_t(height) * 4); }
+  if (previous) SelectObject(memory, previous);
+  if (bitmap) DeleteObject(bitmap);
+  DeleteDC(memory);
+  return ok;
+}
+// The detector and the success probe both used PrintWindow alone. On a
+// GPU-composited window PrintWindow returns a stale frame, so the checkbox was
+// reported missing while the page was on screen. Walk the same PrintWindow ->
+// window DC -> screen chain the evidence path uses, and reject frames whose
+// colour diversity collapses to a single fill (see pointer_frame_flatness).
+bool pointer_grab_bgra_layered(HWND window, int width, int height, int screen_x, int screen_y,
+                               std::vector<uint8_t>& pixels, std::string& method, bool& flat_seen) {
+  flat_seen = false;
+  if (width <= 0 || height <= 0) return false;
+  const size_t count = size_t(width) * size_t(height);
+  const auto usable = [&](const std::vector<uint8_t>& frame) {
+    if (frame.size() < count * 4) return false;
+    double dominant = 0.0; int distinct = 0; bool flat = false;
+    pointer_frame_flatness(frame.data(), count, dominant, distinct, flat);
+    if (flat) { flat_seen = true; return false; }
+    return pointer_nonwhite_ratio(frame.data(), count) > 0.001;
+  };
+  if (pointer_grab_bgra(window, width, height, pixels) && usable(pixels)) { method = "printwindow-renderfullcontent"; return true; }
+  HDC window_dc = GetDC(window);
+  if (window_dc) {
+    const bool ok = pointer_grab_bgra_from(window_dc, 0, 0, width, height, DWORD(SRCCOPY), pixels);
+    ReleaseDC(window, window_dc);
+    if (ok && usable(pixels)) { method = "window-dc-bitblt"; return true; }
+  }
+  HDC screen = GetDC(nullptr);
+  if (screen) {
+    const bool ok = pointer_grab_bgra_from(screen, screen_x, screen_y, width, height, DWORD(SRCCOPY | CAPTUREBLT), pixels);
+    ReleaseDC(nullptr, screen);
+    if (ok && usable(pixels)) { method = "screen-bitblt-captureblt"; return true; }
+  }
+  return false;
+}
+// Locates the Turnstile checkbox by its square outline inside the captured frame.
+// The real widget is a hollow square with a 1-2 px stroke and chamfered corners,
+// which defeats exact-corner sampling: the corner pixels read as background and an
+// inset probe lands past a 2 px stroke. Every test below therefore runs through a
+// summed-area table of the dark mask, so it tolerates chamfers, anti-aliasing and
+// per-row stroke offsets while keeping each probe O(1). Several glyph apertures in
+// the challenge text also read as small squares, so candidates are ranked by edge
+// continuity, isolation from surrounding ink, and fit to the widget's real size.
+struct PointerCheckbox {
+  bool found = false; int x = 0, y = 0, size = 0;
+  double score = 0.0, isolation = 0.0, left_clear = 0.0, confidence = 0.0; int candidates = 0;
+};
+PointerCheckbox pointer_detect_checkbox(const std::vector<uint8_t>& pixels, int width, int height) {
+  PointerCheckbox box;
+  if (width < 64 || height < 64 || pixels.size() < size_t(width) * size_t(height) * 4) return box;
+
+  // Summed area table of the dark mask: dark = all three channels below 130.
+  const int stride = width + 1;
+  std::vector<uint32_t> sat(size_t(stride) * size_t(height + 1), 0u);
+  for (int y = 0; y < height; ++y) {
+    const uint8_t* p = pixels.data() + size_t(y) * size_t(width) * 4;
+    const uint32_t* prev = sat.data() + size_t(y) * size_t(stride);
+    uint32_t* cur = sat.data() + size_t(y + 1) * size_t(stride);
+    uint32_t run = 0;
+    for (int x = 0; x < width; ++x, p += 4) {
+      if (p[0] < 130 && p[1] < 130 && p[2] < 130) ++run;
+      cur[x + 1] = prev[x + 1] + run;
+    }
+  }
+  const auto clip_box = [&](int x, int y, int w, int h, int& x0, int& y0, int& x1, int& y1) {
+    if (w <= 0 || h <= 0) return false;
+    x0 = x < 0 ? 0 : x; y0 = y < 0 ? 0 : y;
+    x1 = x + w > width ? width : x + w; y1 = y + h > height ? height : y + h;
+    return x1 > x0 && y1 > y0;
+  };
+  const auto dark_in = [&](int x, int y, int w, int h) -> uint32_t {
+    int x0, y0, x1, y1;
+    if (!clip_box(x, y, w, h, x0, y0, x1, y1)) return 0u;
+    return sat[size_t(y1) * size_t(stride) + size_t(x1)] - sat[size_t(y0) * size_t(stride) + size_t(x1)]
+         - sat[size_t(y1) * size_t(stride) + size_t(x0)] + sat[size_t(y0) * size_t(stride) + size_t(x0)];
+  };
+  const auto area_in = [&](int x, int y, int w, int h) -> uint32_t {
+    int x0, y0, x1, y1;
+    if (!clip_box(x, y, w, h, x0, y0, x1, y1)) return 0u;
+    return uint32_t(x1 - x0) * uint32_t(y1 - y0);
+  };
+  const auto coverage = [&](int x, int y, int w, int h) -> double {
+    const uint32_t total = area_in(x, y, w, h);
+    return total == 0 ? 0.0 : double(dark_in(x, y, w, h)) / double(total);
+  };
+
+  struct Candidate { int x, y, size; double continuity, isolation, left_clear, confidence; };
+  std::vector<Candidate> pool;
+  const int first_y = std::max(72, height / 12);
+  const int last_y = std::min(height - 2, int(double(height) * 0.85));
+  const int last_x = std::min(width - 2, int(double(width) * 0.6));
+  // Two rendered scales exist. The classic Turnstile square is 24 px wide with a
+  // 2 px stroke. The managed-challenge interstitial that nopecha.com served on
+  // 2026-11-25 draws a compact outline: 8x8 outer at page scale, 1 px grey-125
+  // stroke, pure white interior on a 248 field. A band that starts at 18 skips
+  // the compact variant entirely, so it gets its own inset arithmetic and its own
+  // strictness gates while the 24 px path keeps its original numbers.
+  for (int size = 8; size <= 32; ++size) {
+    // Glyph counters ('o', 'e', 'a') land at 13-17 px at the default page zoom.
+    // They clear the corner, edge and thin-stroke probes and score just under the
+    // acceptance floor, which is exactly how the nopecha.com run of 2026-11-25
+    // spent all three scheduled clicks on paragraph text: 13 px at (184,340),
+    // confidence 0.640, while the Turnstile card was still unrendered. Neither
+    // rendered widget scale lives in this band, so it is skipped before any
+    // probe runs instead of being scored and ranked against the real square.
+    if (size >= 13 && size <= 17) continue;
+    const bool compact = size <= 12;
+    const int inset = compact ? 2 : std::max(3, size / 8);
+    const int span = size - 2 * inset;
+    if (span < (compact ? 4 : 6)) continue;
+    const int edge_off = size - 1;
+    for (int y = first_y; y + edge_off < last_y; ++y) {
+      for (int x = 4; x + edge_off < last_x; ++x) {
+        // Chamfered corners: accept ink anywhere inside a 5x5 window per corner.
+        if (dark_in(x - 2, y - 2, 5, 5) < 2) continue;
+        if (dark_in(x + edge_off - 2, y - 2, 5, 5) < 2) continue;
+        if (dark_in(x - 2, y + edge_off - 2, 5, 5) < 2) continue;
+        if (dark_in(x + edge_off - 2, y + edge_off - 2, 5, 5) < 2) continue;
+        // Each edge must have one almost fully inked line within 4 px of the
+        // nominal outline: a thin stroke lands on one line, a glyph stem bleeds
+        // across several lines but never stays unbroken over the whole span.
+        double top = 0.0, bottom = 0.0, left = 0.0, right = 0.0;
+        for (int d = 0; d <= 3; ++d) {
+          top = std::max(top, coverage(x + inset, y + d, span, 1));
+          bottom = std::max(bottom, coverage(x + inset, y + edge_off - d, span, 1));
+          left = std::max(left, coverage(x + d, y + inset, 1, span));
+          right = std::max(right, coverage(x + edge_off - d, y + inset, 1, span));
+        }
+        if (top < 0.85 || bottom < 0.85 || left < 0.85 || right < 0.85) continue;
+        // Hollow interior: a checkbox stays blank until it is ticked.
+        const int inner = compact ? inset : inset + 1;
+        const int inner_w = size - 2 * inner;
+        if (inner_w < 4) continue;
+        if (dark_in(x + inner, y + inner, inner_w, inner_w) > 0.45 * double(area_in(x + inner, y + inner, inner_w, inner_w))) continue;
+        // Thin stroke: below the top-edge midpoint the ink must stop within 4 px.
+        const int mid_x = x + size / 2;
+        int stroke = 0;
+        for (int d = 0; d < 4; ++d) if (dark_in(mid_x, y + d, 1, 1) > 0) ++stroke;
+        if (stroke > 3) continue;
+        const double continuity = (top + bottom + left + right) / 4.0;
+        // Ring band just outside the outline: a standalone checkbox sits on an
+        // empty field, while a glyph aperture is wrapped by the strokes that form
+        // the letter around it.
+        const int ring = std::max(2, size / 8);
+        uint32_t ring_total = 0, ring_dark = 0, left_total = 0, left_dark = 0;
+        for (int ry = y - ring; ry <= y + edge_off + ring; ++ry) {
+          if (ry < 0 || ry >= height) continue;
+          if (ry >= y && ry <= y + edge_off) {
+            const uint32_t l = dark_in(x - ring, ry, ring, 1);
+            ring_total += uint32_t(2 * ring);
+            ring_dark += l + dark_in(x + edge_off + 1, ry, ring, 1);
+            left_total += uint32_t(ring); left_dark += l;
+          } else {
+            const int ring_w = edge_off + 1 + 2 * ring;
+            const uint32_t l = dark_in(x - ring, ry, ring, 1);
+            ring_total += uint32_t(ring_w);
+            ring_dark += dark_in(x - ring, ry, ring_w, 1);
+            left_total += uint32_t(ring); left_dark += l;
+          }
+        }
+        const double isolation = ring_total > 0 ? 1.0 - double(ring_dark) / double(ring_total) : 0.0;
+        // A real Turnstile checkbox sits alone at the left edge of its widget card:
+        // the 24 px band to its left is empty, while a glyph aperture inside a word
+        // always has neighbouring strokes there. The spinner page's "nopecha.com"
+        // heading used to win the ranking and swallow a click attempt, so reject
+        // any candidate whose left approach is inked.
+        const int clear_w = 24;
+        const int clear_inner = clear_w - ring;
+        const uint32_t clear_area = area_in(x - clear_w, y + inset, clear_inner, span);
+        const uint32_t clear_dark = dark_in(x - clear_w, y + inset, clear_inner, span);
+        const double left_clear = clear_area > 0 ? 1.0 - double(clear_dark) / double(clear_area) : 0.0;
+        const double left_isolation = left_total > 0 ? 1.0 - double(left_dark) / double(left_total) : 0.0;
+        if (left_clear < 0.90 || left_isolation < 0.80) continue;
+        // At 8-12 px a lowercase aperture ('o', 'e', 'a') is the same size as the
+        // compact widget, so shape alone cannot separate them. The compact outline
+        // is only trusted when its ring is untouched and the 24 px approach on its
+        // left is completely blank; the measured nopecha widget scores 1.0 on all
+        // three, while the nearest text aperture scores 0.69 ring isolation.
+        if (compact && (continuity < 0.95 || isolation < 0.97 || left_clear < 0.98)) continue;
+        const double offset = double(size - 24) / 5.0;
+        const double big_fit = std::exp(-offset * offset);
+        const double small_offset = double(size - 9) / 2.0;
+        const double size_fit = compact ? std::max(big_fit, std::exp(-small_offset * small_offset)) : big_fit;
+        const double confidence = 0.25 * continuity + 0.25 * isolation + 0.35 * size_fit + 0.15 * left_clear;
+        pool.push_back({x + size / 2, y + size / 2, size, continuity, isolation, left_clear, confidence});
+      }
+    }
+  }
+  box.candidates = int(pool.size());
+  if (pool.empty()) return box;
+  std::stable_sort(pool.begin(), pool.end(), [width](const Candidate& a, const Candidate& b) {
+    const double ca = std::round(a.confidence * 1000.0) / 1000.0;
+    const double cb = std::round(b.confidence * 1000.0) / 1000.0;
+    if (ca != cb) return ca > cb;
+    const double ia = std::round(a.isolation * 1000.0) / 1000.0;
+    const double ib = std::round(b.isolation * 1000.0) / 1000.0;
+    if (ia != ib) return ia > ib;
+    if (a.size != b.size) return a.size > b.size;
+    return std::abs(a.x - width / 2) < std::abs(b.x - width / 2);
+  });
+  const Candidate& best = pool.front();
+  if (best.confidence < 0.62) return box;
+  box.found = true; box.x = best.x; box.y = best.y; box.size = best.size;
+  box.score = best.continuity; box.isolation = best.isolation; box.confidence = best.confidence;
+  box.left_clear = best.left_clear;
+  return box;
+}
+
+// The released Turnstile state replaces the hollow square with a filled green
+// disc that carries a white check. Some demo pages keep an identical document
+// title before and after the challenge, so release has to be read from pixels:
+// find 4-connected green components, keep square-ish ones inside the widget
+// size band, then prefer the one that sits where the checkbox used to be.
+static bool pointer_last_checkbox_valid = false;
+static int pointer_last_checkbox_x = 0;
+static int pointer_last_checkbox_y = 0;
+struct PointerSuccess {
+  bool found = false; bool usedHint = false;
+  int x = 0, y = 0, width = 0, height = 0, pixels = 0, clusters = 0;
+  double fill = 0.0, confidence = 0.0;
+};
+PointerSuccess pointer_detect_success(const std::vector<uint8_t>& pixels, int width, int height,
+                                      bool hint_valid, int hint_x, int hint_y) {
+  PointerSuccess best;
+  if (width < 64 || height < 64 || pixels.size() < size_t(width) * size_t(height) * 4) return best;
+  const auto green_at = [&](int x, int y) {
+    const uint8_t* p = pixels.data() + (size_t(y) * size_t(width) + size_t(x)) * 4;
+    const int b = p[0], g = p[1], r = p[2];
+    return g >= 120 && g > r + 30 && g > b + 25;
+  };
+  struct Hit { int cx, cy, w, h, pixels; double fill, confidence; };
+  std::vector<Hit> hits;
+  std::vector<uint8_t> visited(size_t(width) * size_t(height), 0);
+  std::vector<int> stack;
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const size_t index = size_t(y) * size_t(width) + size_t(x);
+      if (visited[index] || !green_at(x, y)) continue;
+      stack.assign(1, int(index));
+      visited[index] = 1;
+      int count = 0, min_x = x, max_x = x, min_y = y, max_y = y;
+      while (!stack.empty() && count <= 40000) {
+        const int current = stack.back(); stack.pop_back();
+        const int cx = current % width, cy = current / width;
+        ++count;
+        if (cx < min_x) min_x = cx; if (cx > max_x) max_x = cx;
+        if (cy < min_y) min_y = cy; if (cy > max_y) max_y = cy;
+        const int nx[4] = {cx - 1, cx + 1, cx, cx};
+        const int ny[4] = {cy, cy, cy - 1, cy + 1};
+        for (int i = 0; i < 4; ++i) {
+          if (nx[i] < 0 || ny[i] < 0 || nx[i] >= width || ny[i] >= height) continue;
+          const size_t next = size_t(ny[i]) * size_t(width) + size_t(nx[i]);
+          if (visited[next] || !green_at(nx[i], ny[i])) continue;
+          visited[next] = 1; stack.push_back(int(next));
+        }
+      }
+      const int cx_all = (min_x + max_x) / 2, cy_all = (min_y + max_y) / 2;
+      // The compact widget's release mark is a 7-10 px green disc drawn where the
+      // 8x8 hollow square used to sit, so a fixed 60 px / 16 px bbox gate would
+      // discard it. Small clusters are only accepted when they land on the
+      // checkbox this run actually clicked; unanchored green stays untrusted.
+      const bool compact_anchor = hint_valid && std::abs(cx_all - hint_x) <= 16 && std::abs(cy_all - hint_y) <= 16;
+      if (count < (compact_anchor ? 20 : 60)) continue;
+      ++best.clusters;
+      const int w = max_x - min_x + 1, h = max_y - min_y + 1;
+      const int bbox_min = compact_anchor ? 7 : 16;
+      if (w < bbox_min || h < bbox_min || w > 88 || h > 88) continue;
+      const double aspect = double(w) / double(h);
+      if (aspect < 0.6 || aspect > 1.7) continue;
+      const double fill = double(count) / double(w) / double(h);
+      if (fill < 0.28 || fill > 1.0) continue;
+      const double size_fit_big = std::exp(-std::pow((double(w) - 30.0) / 10.0, 2.0));
+      const double size_fit_compact = std::exp(-std::pow((double(w) - 9.0) / 2.0, 2.0));
+      const double size_fit = compact_anchor ? std::max(size_fit_big, size_fit_compact) : size_fit_big;
+      hits.push_back({(min_x + max_x) / 2, (min_y + max_y) / 2, w, h, count, fill, 0.55 * size_fit + 0.45 * fill});
+    }
+  }
+  if (hits.empty()) return best;
+  std::vector<Hit> hinted;
+  if (hint_valid) {
+    for (const auto& hit : hits) {
+      if (std::abs(hit.cx - hint_x) <= 110 && std::abs(hit.cy - hint_y) <= 110) hinted.push_back(hit);
+    }
+  }
+  // b87: the released Turnstile disc only exists where the hollow checkbox was.
+  // Without a checkbox anchor this same green-square test matches page chrome:
+  // peet.ws b86 matched a 30x30 block at x=56 on the left page edge and reported
+  // resolved=true with clicks=0. An unanchored frame is not release evidence.
+  if (!hint_valid || hinted.empty()) return best;
+  const std::vector<Hit>& pool = hinted;
+  best.usedHint = true;
+  for (const auto& hit : pool) {
+    if (!best.found || hit.confidence > best.confidence) {
+      best.found = true; best.x = hit.cx; best.y = hit.cy; best.width = hit.w; best.height = hit.h;
+      best.pixels = hit.pixels; best.fill = hit.fill; best.confidence = hit.confidence;
+    }
+  }
+  if (best.confidence < 0.5) best.found = false;
+  return best;
+}
+
+Json pointer_control(uint64_t process_id, std::string_view action, int x, int y, const fs::path& output) {
+  Json result{{"action", std::string(action)}, {"processId", process_id}, {"ok", false}};
+#ifndef _WIN32
+  (void)x; (void)y; (void)output;
+  result["error"] = "pointer control requires Windows";
+  return result;
+#else
+  auto target = pointer_find(DWORD(process_id));
+  if (!target.window) { result["error"] = "pointer-window-not-found"; return result; }
+  result["window"] = {{"handle", uint64_t(reinterpret_cast<uintptr_t>(target.window))}, {"className", target.klass}, {"title", target.title},
+      {"clientWidth", target.width}, {"clientHeight", target.height}, {"screenX", target.screen_x}, {"screenY", target.screen_y}};
+  result["dpiAwareness"] = pointer_dpi_ready();
+  if (action == "probe") { result["ok"] = true; return result; }
+  if (action == "success-probe") {
+    // b87: PrintWindow reads the window without focus. b86 called
+    // pointer_activate() on every deep probe (roughly every 1.5 s) and stole the
+    // foreground, which is the most likely cause of the operator's broken
+    // request bursts after a capture. Keep this probe passive.
+    std::vector<uint8_t> pixels; std::string grab_method; bool grab_flat = false;
+    PointerSuccess mark;
+    for (int round = 0; round < 3 && !mark.found; ++round) {
+      pointer_dwm_flush();
+      pixels.clear();
+      if (pointer_grab_bgra_layered(target.window, target.width, target.height, target.screen_x, target.screen_y, pixels, grab_method, grab_flat)) {
+        result["grabMethod"] = grab_method;
+        mark = pointer_detect_success(pixels, target.width, target.height, pointer_last_checkbox_valid, pointer_last_checkbox_x, pointer_last_checkbox_y);
+      }
+      if (grab_flat) result["grabFlat"] = true;
+      if (!mark.found) std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    }
+    result["detected"] = {{"found", mark.found}, {"x", mark.x}, {"y", mark.y}, {"width", mark.width}, {"height", mark.height}, {"pixels", mark.pixels}, {"fill", mark.fill}, {"confidence", mark.confidence}, {"clusters", mark.clusters}, {"usedCheckboxHint", mark.usedHint}, {"method", "frame-green-disc-floodfill"}, {"thresholds", {{"green", 120}, {"greenOverRed", 30}, {"greenOverBlue", 25}, {"minPixels", 60}, {"bboxMin", 16}, {"bboxMax", 88}, {"bboxMinCompact", 7}, {"minPixelsCompact", 20}}}};
+    result["foreground"] = false;
+    result["activation"] = "skipped-printwindow-passive";
+    result["ok"] = mark.found;
+    if (!mark.found) result["error"] = "pointer-success-mark-not-found";
+    return result;
+  }
+  bool foreground = false; pointer_activate(target.window, foreground);
+  result["foreground"] = foreground;
+  result["activation"] = {{"attemptsEachMethod", {{"setforeground-window-pos", 5}, {"attached-focus", 1}, {"switch-to-this-window", 1}, {"alt-key-unlock", 1}}}, {"foregroundWindowAfterAttempt", uint64_t(reinterpret_cast<uintptr_t>(GetForegroundWindow()))}};
+  if (action == "screenshot" || action == "frame") {
+    pointer_dwm_flush();
+    static uint64_t last_frame_hash = 0;
+    static bool last_frame_valid = false;
+    static int stale_streak = 0;
+    std::string method, error, effective; double nonwhite = 0.0, accepted_nonblank = 0.0, accepted_content = 0.0; bool ok = false;
+    bool saw_stale = false, saw_blank = false, saw_flat = false; uint64_t frame_hash = 0;
+    double last_nonblank = 0.0, last_dominant = 0.0; bool last_blank = false, last_flat = false; int blank_shots = 0, flat_shots = 0, rounds = 0;
+    Json attempts = Json::array();
+    const bool force_frame = action == "frame";
+    const auto fresh = [&](uint64_t hash) { if (force_frame) return true; return !(last_frame_valid && hash != 0 && hash == last_frame_hash); };
+    const auto record = [&](const char* name, bool captured, bool stale, bool blank, bool flat, bool accepted, double ratio, double nonblank_ratio, double content_ratio, double dominant_ratio, int distinct_buckets, uint64_t hash, const std::string& candidate_error) {
+      attempts.push_back({{"method", name}, {"captured", captured}, {"stale", stale}, {"blank", blank}, {"flat", flat}, {"accepted", accepted},
+                          {"nonWhiteRatio", ratio}, {"nonBlankRatio", nonblank_ratio}, {"contentNonWhiteRatio", content_ratio},
+                          {"dominantBucketRatio", dominant_ratio}, {"distinctColorBuckets", distinct_buckets}, {"frameHash", pointer_hash_hex(hash)}, {"error", candidate_error}});
+    };
+    const auto keep = [&](const char* name, const fs::path& candidate, bool captured, bool stale, bool blank, bool flat,
+                          double candidate_nonwhite, double candidate_nonblank, double candidate_content,
+                          double candidate_dominant, int candidate_distinct, uint64_t candidate_hash,
+                          const std::string& candidate_error) -> bool {
+      last_nonblank = candidate_nonblank; last_blank = blank; last_dominant = candidate_dominant; last_flat = flat;
+      if (blank) { saw_blank = true; ++blank_shots; }
+      if (flat) { saw_flat = true; ++flat_shots; }
+      bool used = false;
+      const double accept_floor = force_frame ? 0.0005 : 0.002;
+      const bool content_ok = candidate_content >= accept_floor;
+      const bool painted_ok = candidate_nonblank >= 0.5 && candidate_nonwhite > 0.001;
+      if (captured && !stale && !blank && !flat && (content_ok || painted_ok)) {
+        std::error_code copy_error; fs::copy_file(candidate, output, fs::copy_options::overwrite_existing, copy_error);
+        if (!copy_error) { ok = true; nonwhite = candidate_nonwhite; accepted_nonblank = candidate_nonblank; accepted_content = candidate_content;
+                           method = name; effective = method; frame_hash = candidate_hash; used = true; }
+        else if (error.empty()) error = std::string(name) + "-copy-failed";
+      }
+      record(name, captured, stale, blank, flat, used, candidate_nonwhite, candidate_nonblank, candidate_content, candidate_dominant, candidate_distinct, candidate_hash, candidate_error);
+      if (stale) { saw_stale = true; if (error.empty()) error = std::string(name) + "-frame-stale"; }
+      else if (blank) { if (error.empty()) error = std::string(name) + "-frame-blank"; }
+      else if (flat) { if (error.empty()) error = std::string(name) + "-frame-flat"; }
+      else if (!used && error.empty()) error = candidate_error;
+      std::error_code remove_error; fs::remove(candidate, remove_error);
+      return used;
+    };
+    while (!ok && rounds < 5) {
+      if (rounds > 0) {
+        bool retry_foreground = false; pointer_activate(target.window, retry_foreground);
+        if (retry_foreground) result["foreground"] = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        pointer_dwm_flush();
+      }
+      ++rounds;
+      if (!force_frame) {
+        fs::path candidate = output; candidate += ".printwindow.bmp";
+        std::string candidate_error; double candidate_nonwhite = 0.0, candidate_nonblank = 0.0, candidate_content = 0.0, candidate_dominant = 0.0; bool candidate_blank = false, candidate_flat = false; int candidate_distinct = 0; uint64_t candidate_hash = 0;
+        const bool captured = pointer_print_window(target.window, target.width, target.height, candidate, candidate_error, candidate_nonwhite, candidate_nonblank, candidate_content, candidate_blank, candidate_flat, candidate_dominant, candidate_distinct, candidate_hash);
+        keep("printwindow-renderfullcontent", candidate, captured, captured && !fresh(candidate_hash), candidate_blank, candidate_flat, candidate_nonwhite, candidate_nonblank, candidate_content, candidate_dominant, candidate_distinct, candidate_hash, candidate_error);
+      }
+      if (!ok && !force_frame) {
+        fs::path candidate = output; candidate += ".windowdc.bmp";
+        HDC window_dc = GetDC(target.window);
+        std::string candidate_error; double candidate_nonwhite = 0.0, candidate_nonblank = 0.0, candidate_content = 0.0, candidate_dominant = 0.0; bool candidate_blank = false, candidate_flat = false; int candidate_distinct = 0; uint64_t candidate_hash = 0;
+        const bool captured = window_dc != nullptr && pointer_bmp(window_dc, 0, 0, target.width, target.height, DWORD(SRCCOPY), candidate, candidate_error, candidate_nonwhite, candidate_nonblank, candidate_content, candidate_blank, candidate_flat, candidate_dominant, candidate_distinct, candidate_hash);
+        keep("window-dc-bitblt", candidate, captured, captured && !fresh(candidate_hash), candidate_blank, candidate_flat, candidate_nonwhite, candidate_nonblank, candidate_content, candidate_dominant, candidate_distinct, candidate_hash, candidate_error);
+        if (window_dc) ReleaseDC(target.window, window_dc);
+      }
+      if (!ok) {
+        for (int variant = 0; variant < 2 && !ok; ++variant) {
+          fs::path candidate = output; candidate += (variant == 0 ? ".screen.bmp" : ".screen-nocaptureblt.bmp");
+          HDC screen = GetDC(nullptr);
+          std::string candidate_error; double candidate_nonwhite = 0.0, candidate_nonblank = 0.0, candidate_content = 0.0, candidate_dominant = 0.0; bool candidate_blank = false, candidate_flat = false; int candidate_distinct = 0; uint64_t candidate_hash = 0;
+          const DWORD rop = variant == 0 ? DWORD(SRCCOPY | CAPTUREBLT) : DWORD(SRCCOPY);
+          const bool captured = screen != nullptr && pointer_bmp(screen, target.screen_x, target.screen_y, target.width, target.height, rop, candidate, candidate_error, candidate_nonwhite, candidate_nonblank, candidate_content, candidate_blank, candidate_flat, candidate_dominant, candidate_distinct, candidate_hash);
+          keep(variant == 0 ? "screen-bitblt-captureblt" : "screen-bitblt-srccopy", candidate, captured, captured && !fresh(candidate_hash), candidate_blank, candidate_flat, candidate_nonwhite, candidate_nonblank, candidate_content, candidate_dominant, candidate_distinct, candidate_hash, candidate_error);
+          if (screen) ReleaseDC(nullptr, screen);
+        }
+      }
+    }
+    const bool frame_stale = saw_stale;
+    if (ok) { last_frame_hash = frame_hash; last_frame_valid = true; }
+    stale_streak = frame_stale ? stale_streak + 1 : 0;
+    result["ok"] = ok; result["method"] = method; result["captureMethodEffective"] = effective;
+    result["frameStale"] = frame_stale; result["staleStreak"] = stale_streak; result["frameHash"] = pointer_hash_hex(frame_hash);
+    result["frameBlank"] = last_blank; result["frameBlankShots"] = blank_shots; result["frameFlat"] = last_flat; result["frameFlatShots"] = flat_shots; result["dominantBucketRatio"] = last_dominant; result["captureRounds"] = rounds;
+    result["captureAttempts"] = attempts;
+    result["file"] = utf8(output); result["nonWhiteRatio"] = nonwhite; result["nonBlankRatio"] = accepted_nonblank; result["contentNonWhiteRatio"] = accepted_content;
+    result["lastNonBlankRatio"] = last_nonblank;
+    std::error_code exists_error; result["filePreserved"] = !ok && fs::exists(output, exists_error);
+    if (!ok) result["error"] = error.empty() ? "screenshot-failed" : error;
+    return result;
+  }
+  if (action == "reload") {
+    bool focused = pointer_foreground_is(target.window);
+    result["foregroundAtReload"] = focused;
+    if (!focused) pointer_focus_guard(target.window, 3000, focused);
+    result["foreground"] = focused;
+    if (!focused) { result["error"] = "pointer-reload-window-not-foreground"; return result; }
+    const bool sent = pointer_send_reload();
+    result["sender"] = "SendInput"; result["key"] = "VK_F5";
+    result["ok"] = sent;
+    if (!sent) result["error"] = "pointer-reload-input-failed";
+    return result;
+  }
+  if (action == "click-auto") {
+    PointerCheckbox box;
+    bool auto_flat = false; std::string auto_method;
+    for (int round = 0; round < 4 && !box.found; ++round) {
+      std::vector<uint8_t> pixels; std::string grab_method; bool grab_flat = false; pointer_dwm_flush();
+      if (pointer_grab_bgra_layered(target.window, target.width, target.height, target.screen_x, target.screen_y, pixels, grab_method, grab_flat)) {
+        auto_method = grab_method;
+        box = pointer_detect_checkbox(pixels, target.width, target.height);
+      }
+      if (grab_flat) auto_flat = true;
+      if (!box.found) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    result["grabMethod"] = auto_method;
+    result["grabFlat"] = auto_flat;
+    // Click gate. The detector floor (0.62) only says "this outline is a shape
+    // candidate". A rendered Turnstile square scores 0.98-1.0 at 18-32 px, while
+    // a text glyph that survives the band skip scores 0.62-0.75; the compact
+    // 8-12 px band keeps its own strict continuity/isolation/left-clear gates.
+    // Anything under the floor is reported as not-found, so the caller holds the
+    // document and polls again instead of spending a scheduled click on text.
+    const bool raw_found = box.found;
+    const bool band_ok = box.size <= 12 || box.size >= 18;
+    const double click_floor = box.size <= 12 ? 0.65 : 0.85;
+    const bool clickable = raw_found && band_ok && box.confidence >= click_floor;
+    if (raw_found && !clickable) { box.found = false; result["rejected"] = "low-confidence-outline"; }
+    result["detected"] = {{"found", box.found}, {"rawFound", raw_found}, {"x", box.x}, {"y", box.y}, {"size", box.size}, {"score", box.score}, {"isolation", box.isolation}, {"leftClear", box.left_clear}, {"confidence", box.confidence}, {"candidates", box.candidates}, {"method", "frame-square-sat-isolated"}, {"sizeBand", box.size <= 12 ? "compact" : (box.size >= 18 ? "standard" : "glyph-skipped")}, {"skipBand", Json::array({13, 17})}, {"clickFloor", click_floor}, {"clickable", clickable}};
+    if (!box.found) { result["ok"] = false; result["error"] = auto_flat ? "pointer-auto-checkbox-frame-flat" : "pointer-auto-checkbox-not-found"; return result; }
+    pointer_last_checkbox_valid = true; pointer_last_checkbox_x = box.x; pointer_last_checkbox_y = box.y;
+    result["auto"] = true; action = "click"; x = box.x; y = box.y;
+  }
+  if (action == "click" || action == "move") {
+    if (x < 0 || y < 0 || x >= target.width || y >= target.height) { result["error"] = "pointer-click-outside-window"; return result; }
+    const int screen_x = target.screen_x + x, screen_y = target.screen_y + y;
+    result["target"] = {{"clientX", x}, {"clientY", y}};
+    result["screenTarget"] = {{"x", screen_x}, {"y", screen_y}};
+    result["sender"] = "SendInput";
+    { // Re-take the foreground immediately before injecting; the desktop may steal it mid-run.
+      bool focused = pointer_foreground_is(target.window);
+      result["foregroundAtClick"] = focused;
+      if (!focused) pointer_focus_guard(target.window, 3000, focused);
+      result["focusGuardMs"] = 3000;
+      if (!focused) {
+        const bool activation_click = pointer_activation_click(target.window);
+        std::this_thread::sleep_for(std::chrono::milliseconds(220));
+        focused = pointer_foreground_is(target.window);
+        result["activationClick"] = {{"sent", activation_click}, {"foregroundAfter", focused}};
+      }
+      result["foreground"] = focused;
+      result["clickWhileBackground"] = !focused;
+      if (!focused) result["foregroundWindow"] = uint64_t(reinterpret_cast<uintptr_t>(GetForegroundWindow()));
+    }
+    const int start_x = std::max(0, screen_x - 120), start_y = std::max(0, screen_y - 80);
+    SetCursorPos(start_x, start_y);
+    std::this_thread::sleep_for(std::chrono::milliseconds(90));
+    uint64_t move_events = 0;
+    for (int step = 1; step <= 3; ++step) {
+      const int step_x = start_x + (screen_x - start_x) * step / 3;
+      const int step_y = start_y + (screen_y - start_y) * step / 3;
+      if (pointer_move_absolute(step_x, step_y)) ++move_events;
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    result["moveEvents"] = move_events;
+    if (action == "move") {
+      const bool moved = move_events == 3;
+      result["ok"] = moved;
+      if (!moved) result["error"] = "SendInput move delivered " + std::to_string(move_events) + " of 3 events";
+      return result;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    result["hoverMs"] = 150;
+    const bool down = pointer_send_mouse(MOUSEEVENTF_LEFTDOWN);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const bool up = pointer_send_mouse(MOUSEEVENTF_LEFTUP);
+    result["ok"] = down && up;
+    result["click"] = {{"clientX", x}, {"clientY", y}, {"screenX", screen_x}, {"screenY", screen_y}, {"down", down}, {"up", up}};
+    if (!result["ok"].get<bool>()) result["error"] = std::string("SendInput click failed: down=") + (down ? "true" : "false") + " up=" + (up ? "true" : "false");
+    return result;
+  }
+  result["error"] = "unknown pointer action: " + std::string(action);
+  return result;
 #endif
 }
 }

@@ -47,7 +47,7 @@ std::string decode_body(std::string data, const std::string& encodings, uint64_t
   return data;
 }
 struct Sequence {
-  uint64_t prefix = 0; std::set<uint64_t> pending;
+  uint64_t prefix = 0; std::set<uint64_t> pending; std::map<uint64_t, uint64_t> windows;
   bool insert(uint64_t n) { if (n <= prefix || pending.contains(n)) return false; if (n == prefix + 1) { prefix = n; while (pending.erase(prefix + 1)) ++prefix; } else pending.insert(n); return true; }
 };
 struct Request {
@@ -60,6 +60,8 @@ struct Request {
   uint64_t request_bytes = 0, response_bytes = 0, source_bytes = 0;
   bool request_budget = false, response_budget = false, source_budget = false;
   fs::path request_file, response_file, source_file;
+  Json trace_gaps = Json::array();
+  uint64_t trace_gap_bytes = 0;
 };
 class BodySpool {
  public:
@@ -71,22 +73,114 @@ class BodySpool {
   fs::path root; std::map<std::string, std::ofstream> handles;
 };
 }
-void import_browser(Trace& trace, Store& store, const Json& o) {
+std::string net_error_name(int64_t code) {
+  switch (code) {
+    case 0: return "OK";
+    case -2: return "ERR_FAILED";
+    case -3: return "ERR_ABORTED";
+    case -6: return "ERR_FILE_NOT_FOUND";
+    case -7: return "ERR_TIMED_OUT";
+    case -9: return "ERR_UNEXPECTED";
+    case -21: return "ERR_NETWORK_CHANGED";
+    case -100: return "ERR_CONNECTION_CLOSED";
+    case -101: return "ERR_CONNECTION_RESET";
+    case -102: return "ERR_CONNECTION_REFUSED";
+    case -103: return "ERR_CONNECTION_ABORTED";
+    case -104: return "ERR_CONNECTION_FAILED";
+    case -105: return "ERR_NAME_NOT_RESOLVED";
+    case -106: return "ERR_INTERNET_DISCONNECTED";
+    case -107: return "ERR_SSL_PROTOCOL_ERROR";
+    case -109: return "ERR_ADDRESS_UNREACHABLE";
+    case -118: return "ERR_CONNECTION_TIMED_OUT";
+    case -130: return "ERR_PROXY_CONNECTION_FAILED";
+    case -137: return "ERR_NAME_RESOLUTION_FAILED";
+    case -324: return "ERR_EMPTY_RESPONSE";
+    case -337: return "ERR_HTTP2_PROTOCOL_ERROR";
+    case -354: return "ERR_INCOMPLETE_CHUNKED_ENCODING";
+    case -379: return "ERR_HTTP_RESPONSE_CODE_FAILURE";
+    default: return std::string();
+  }
+}
+void import_browser(Trace& trace, Store& store, const Json& o, const Json* native_diagnostics) {
   const bool cdp = str(o, "transport") == "cdp"; std::set<std::string> enabled; Json counts = Json::object();
-  for (auto [key, channel] : std::vector<std::pair<std::string, std::string>>{{"hooks", "env"}, {"http", "http"}, {"scripts", "script"}, {"consoleEvents", "console"}, {"exceptionEvents", "exception"}}) if (field(o, key, false) == true && (!cdp || (channel == "http" && field(o, "redirectBodies", false) == true))) { enabled.insert(channel); counts[channel] = 0; }
+  // A native env probe is selected by its own flags, not by hooks. Include the
+  // env browser channel whenever either path is on; CDP still only carries http.
+  for (auto [key, channel] : std::vector<std::pair<std::string, std::string>>{{"hooks", "env"}, {"http", "http"}, {"scripts", "script"}, {"consoleEvents", "console"}, {"exceptionEvents", "exception"}}) if ((field(o, key, false) == true || (channel == "env" && env_selected(o))) && (!cdp || (channel == "http" && field(o, "redirectBodies", false) == true))) { enabled.insert(channel); counts[channel] = 0; }
   if (enabled.empty()) return;
-  std::map<std::string, Sequence> sequences, realm_sequences; std::map<std::string, std::pair<bool, bool>> realms;
+  uint64_t browser_records = 0, disabled_channel_records = 0, cdp_filtered_records = 0, causality_records = 0, failed_requests = 0;
+  std::map<std::string, uint64_t> native_channel_records;
+  Json failed_request_list = Json::array(), failure_reasons = Json::object();
+  std::map<std::string, Sequence> sequences, realm_sequences; std::map<std::string, std::string> last_isolate; std::map<std::string, std::pair<bool, bool>> realms;
   std::map<std::string, Request> requests; std::map<std::string, std::vector<std::string>> uploads; std::set<std::string> scripts, object_observers; uint64_t invalid = 0;
   BodySpool spool(store); auto maximum = o.at("maxBodyBytes").get<uint64_t>();
-  auto bad = [&](Request& value, const std::string& reason, Json details = Json::object()) { value.errors.push_back(reason); details["requestId"] = value.key; store.gap(reason, std::move(details)); };
+  bool native_trace_loss = false; if (native_diagnostics) { const auto losses = field(*native_diagnostics, "losses"); native_trace_loss = losses.is_array() && !losses.empty(); }
+  auto bad = [&](Request& value, const std::string& reason, Json details = Json::object(), bool critical = true) { value.errors.push_back(reason); details["requestId"] = value.key; store.gap(reason, std::move(details), critical); };
+  auto origin_of = [](std::string value) -> std::string {
+    value = lower(trim(std::move(value)));
+    auto scheme = value.find("://");
+    if (scheme == std::string::npos) return "";
+    auto start = scheme + 3;
+    auto end = value.find_first_of("/?#", start);
+    auto origin = value.substr(0, end == std::string::npos ? value.size() : end);
+    for (const auto* opaque : {"chrome://", "chrome-extension://", "devtools://", "data:", "about:", "blob:", "filesystem:"}) if (origin.starts_with(opaque)) return "";
+    return origin;
+  };
+  auto open_scope = [&](const Request& value) -> Json {
+    Json result = Json::object();
+    const auto target = origin_of(str(o, "url"));
+    const auto request_url = str(value.request, "url");
+    const auto request_origin = origin_of(request_url);
+    const auto headers = !value.actual_headers.is_null() ? value.actual_headers : field(value.request, "headers");
+    const auto dest = lower(header(headers, "sec-fetch-dest"));
+    const auto mode = lower(header(headers, "sec-fetch-mode"));
+    const auto site = lower(header(headers, "sec-fetch-site"));
+    const bool navigation = dest == "document" || dest == "iframe" || dest == "frame" || dest == "embed" || dest == "object";
+    const bool cross_origin = !target.empty() && !request_origin.empty() && target != request_origin;
+    const bool cross_origin_navigation = navigation && cross_origin;
+    const bool background_dest = !dest.empty() && !navigation;
+    result["targetOrigin"] = target;
+    result["requestOrigin"] = request_origin;
+    result["secFetchDest"] = dest;
+    result["secFetchMode"] = mode;
+    result["secFetchSite"] = site;
+    result["method"] = str(value.request, "method");
+    result["url"] = request_url;
+    const bool bare_same_origin_resource = !navigation && !cross_origin && !background_dest && dest.empty() && mode.empty() && site.empty() && str(value.request, "layer") == "resource";
+    result["openAtStopScope"] = cross_origin_navigation ? "background" : navigation ? "target" : cross_origin ? "background" : background_dest ? "background" : bare_same_origin_resource ? "subresource" : "target";
+    result["openAtStopReason"] = cross_origin_navigation ? "cross-origin-navigation" : navigation ? "navigation-destination" : cross_origin ? "cross-origin" : background_dest ? "non-navigation-destination" : bare_same_origin_resource ? "same-origin-subresource-unclassified" : "unclassified";
+    return result;
+  };
+  auto open_gap = [&](Request& value, const Json& boundary, const std::string& reason, Json details) {
+    value.errors.push_back(reason);
+    details["requestId"] = value.key;
+    const bool target_document = str(boundary, "openAtStopScope") == "target" && str(boundary, "openAtStopReason") != "same-origin-subresource-unclassified";
+    for (const auto* key : {"openAtStopScope", "openAtStopReason", "targetOrigin", "requestOrigin", "secFetchDest", "secFetchMode", "secFetchSite", "url", "method", "layer", "requestOpenAtStop"}) details[key] = field(boundary, key);
+    details["criticalForTargetDocument"] = target_document;
+    if (!target_document) {
+      details["classification"] = str(boundary, "openAtStopScope") == "background" ? "background-request-open-at-flush" : "same-origin-subresource-open-at-flush";
+      store.notice(reason, std::move(details));
+      return;
+    }
+    store.gap(reason, std::move(details), true);
+  };
   trace.each("browser", [&](const Json& row) {
     auto record = row.at("record"), event = row.at("event");
+    ++browser_records;
+    auto channel = str(record, "channel"), kind = str(record, "kind");
+    ++native_channel_records[channel];
+    if (channel == "causality") { ++causality_records; return; }
     try {
-      auto channel = str(record, "channel"), kind = str(record, "kind"); if (channel=="causality" || (cdp && channel != "http")) return;
-      need(str(record, "schema") == "v8trace/browser/1" && enabled.contains(channel) && str(event, "cat").find("disabled-by-default-v8." + channel) != std::string::npos && (str(record, "producer") == "v8" || str(record, "producer") == "chromium") && safe_uint(field(event, "pid")) && safe_uint(field(event, "tid")) && field(event, "ts").is_number(), "Invalid native browser record");
+      need(str(record, "schema") == "v8trace/browser/1" && str(event, "cat").find("disabled-by-default-v8." + channel) != std::string::npos && (str(record, "producer") == "v8" || str(record, "producer") == "chromium") && safe_uint(field(event, "pid")) && safe_uint(field(event, "tid")) && field(event, "ts").is_number(), "Invalid native browser record");
+      if (cdp && channel != "http") { ++cdp_filtered_records; return; }
+      if (!enabled.contains(channel)) { ++disabled_channel_records; return; }
       auto sequence = decimal(str(record, "producerSeq")); need(sequence > 0, "Invalid browser sequence");
-      auto owner = text(event.at("pid")) + '/' + text(event.at("tid")); auto key = owner + '/' + str(record, "producer") + '/' + channel;
+      auto owner = text(event.at("pid")) + '/' + text(event.at("tid")); auto base_key = owner + '/' + str(record, "producer") + '/' + channel;
+      const auto isolate = str(record, "isolateId");
+      auto key = base_key; if (!isolate.empty()) key += "/isolate:" + isolate;
+      auto& previous_isolate = last_isolate[base_key];
+      if (!isolate.empty() && previous_isolate != isolate) { if (!previous_isolate.empty()) store.notice("browser-producer-isolate-epoch", {{"key", base_key}, {"isolateId", isolate}, {"previousIsolateId", previous_isolate}}); previous_isolate = isolate; }
       if (!sequences[key].insert(sequence)) store.gap("browser-duplicate-sequence", {{"key", key}, {"sequence", str(record, "producerSeq")}});
+      if (safe_uint(field(event, "v8traceWindow"))) sequences[key].windows[sequence] = field(event, "v8traceWindow").get<uint64_t>();
       Json scope{{"processId", event.at("pid")}, {"threadId", event.at("tid")}, {"traceTimestampMicroseconds", event.at("ts")}, {"contextId", field(record, "contextId")}, {"isolateId", field(record, "isolateId")}, {"isolateAddress", field(record, "isolateAddress")}, {"realmId", field(record, "realmId")}, {"fidelity", "native-" + channel}, {"scopeConclusion", "native-scope-only"}};
       if (field(o, "objectSnapshots", false) == true && (channel == "console" || channel == "exception")) { auto config = field(record, "objectObservation"); need(str(config, "schema") == "v8trace/objects/1" && field(config, "enabled") == true && field(config, "depth") == o.at("objectDepth") && field(config, "nodes") == o.at("objectNodes") && field(config, "properties") == o.at("objectProperties") && field(config, "invokesGetters") == false && field(config, "invokesProxyTraps") == false, "Browser object observation config mismatch"); object_observers.insert(owner + '/' + channel); }
       if (channel == "console" && safe_uint(field(record, "typeCode"))) { static const std::vector<std::string> names{"log", "debug", "info", "error", "warn", "dir", "dirxml", "table", "trace", "startGroup", "startGroupCollapsed", "endGroup", "clear", "assert", "timeEnd", "count"}; auto code = record.at("typeCode").get<uint64_t>(); record["apiType"] = code < names.size() ? names[size_t(code)] : "unknown-" + std::to_string(code); }
@@ -147,6 +241,17 @@ void import_browser(Trace& trace, Store& store, const Json& o) {
           need(!value.source_start.is_null() && str(record, "bodyProtocol") == "v8trace/request-source/1" && field(record, "complete").is_boolean(), "Invalid request source end"); decimal(str(record, "bytes"));
           if (!value.source_end.is_null()) bad(value, "http-request-source-duplicate-end");
           value.source_end = record;
+        } else if (kind == "body-chunk-gap") {
+          auto direction = str(record, "direction"); need(direction == "request" || direction == "response" || direction == "request-source", "Invalid gap direction");
+          auto begin = decimal(str(record, "offset")); auto lost = decimal(str(record, "lostBytes")); need(lost > 0, "Empty body gap");
+          auto& count = direction == "request-source" ? value.source_bytes : direction == "request" ? value.request_bytes : value.response_bytes;
+          if (begin != count) bad(value, "http-body-offset-gap", {{"direction", direction}, {"expected", count}, {"actual", begin}, {"via", "body-chunk-gap"}});
+          need(begin <= UINT64_MAX - lost, "HTTP gap length overflow");
+          count = begin + lost;
+          value.trace_gap_bytes += lost;
+          value.trace_gaps.push_back({{"direction", direction}, {"begin", begin}, {"bytes", lost}, {"layer", str(record, "layer")}});
+          auto& budget = direction == "request-source" ? value.source_budget : direction == "request" ? value.request_budget : value.response_budget;
+          if (count > maximum) { if (!budget) bad(value, "http-body-budget", {{"direction", direction}, {"limit", maximum}}); budget = true; }
         } else if (kind == "body-chunk") {
           auto direction = str(record, "direction"); need(direction == "request" || direction == "response" || direction == "request-source", "Invalid body direction");
           if (direction == "request-source") need(field(value.source_start, "allBytes") == true, "Request source chunks lack a bytes-only manifest"); auto bytes = unbase64(str(record, "base64")); auto offset = decimal(str(record, "offset")); need(safe_uint(field(record, "bytes")) && bytes.size() == record.at("bytes").get<uint64_t>(), "Body byte count mismatch");
@@ -163,7 +268,32 @@ void import_browser(Trace& trace, Store& store, const Json& o) {
     } catch (const std::exception& e) { ++invalid; store.gap("browser-normalization-error", {{"channel", field(record, "channel")}, {"kind", field(record, "kind")}, {"error", e.what()}}); }
   });
   spool.flush();
-  for (auto& [key, state] : sequences) { uint64_t expected = state.prefix + 1; for (auto n : state.pending) { if (n != expected) store.gap("browser-producer-gap", {{"key", key}, {"expected", std::to_string(expected)}, {"actual", std::to_string(n)}}); expected = n + 1; } }
+  Json auto_segment_windows = Json::array();
+  try { auto windows_file = store.filename("recording-windows.json"); if (fs::exists(windows_file)) auto_segment_windows = field(load_json(windows_file), "autoSegmentWindows", Json::array()); } catch (const std::exception&) {}
+  uint64_t derived_gaps = 0;
+  for (auto& [key, state] : sequences) {
+    uint64_t expected = state.prefix + 1;
+    for (auto n : state.pending) {
+      if (n != expected) {
+        Json details{{"key", key}, {"expected", std::to_string(expected)}, {"actual", std::to_string(n)}};
+        if (n > expected) details["missingCount"] = n - expected;
+        const uint64_t from_window = state.windows.count(expected - 1) ? state.windows.at(expected - 1) : 0;
+        const uint64_t to_window = state.windows.count(n) ? state.windows.at(n) : 0;
+        if (from_window && to_window) { details["fromWindow"] = from_window; details["toWindow"] = to_window; }
+        if (native_trace_loss) { details["derivedFromNativeTraceLoss"] = true; details["classification"] = "sequence-hole-consequence-of-native-trace-loss"; ++derived_gaps; store.gap("browser-producer-gap", std::move(details), false); }
+        else if (n == expected + 1 && from_window != 0 && to_window == from_window + 1 && auto_segment_windows.is_array() && !auto_segment_windows.empty()) {
+          details["classification"] = "auto-segment-pause-window";
+          details["cause"] = "auto-segment-pause";
+          details["gapAtAutoSegmentBoundary"] = true;
+          details["autoSegmentWindows"] = auto_segment_windows;
+          ++derived_gaps;
+          store.gap("browser-producer-gap", std::move(details), false);
+        }
+        else store.gap("browser-producer-gap", std::move(details));
+      }
+      expected = n + 1;
+    }
+  }
   for (auto& [key, value] : requests) if (!value.reuse.is_null() && !value.response_bytes) {
     std::vector<Request*> candidates; for (auto& [other_key, other] : requests) if (field(other.scope, "processId") == field(value.scope, "processId") && str(other.request, "layer") == "resource" && field(other.request, "resourceIdentifier") == field(value.reuse, "sourceIdentifier") && field(other.completion, "success") == true) candidates.push_back(&other);
     if (candidates.size() == 1) { auto& original = *candidates[0]; value.response_file = original.response_file; value.response_bytes = original.response_bytes; value.response_budget = original.response_budget; if (field(original.completion, "pipe") == true) value.response_end = original.response_end; if (value.completion.is_null()) value.completion = Json::object(); value.completion["bytes"] = std::to_string(original.response_bytes); value.completion["pipe"] = field(original.completion, "pipe"); }
@@ -212,23 +342,88 @@ void import_browser(Trace& trace, Store& store, const Json& o) {
       bad(value, "http-redirect-parent-not-observed", {{"parentRequestId", parent_key}});
     else attach(parent->second, key, false);
   }
-  auto body = [&](Request& value, bool request, const Json& end, int64_t expected = -1) -> std::optional<std::string> {
+  auto errors_excluding_peer_gaps = [](const Request& value) {
+    for (const auto& error : value.errors) if (error != "http-body-offset-gap" && error != "http-native-tee-pause-gap") return false;
+    return true;
+  };
+  auto tee_pause_explains_body = [&](const Request& value, const std::string& reject) {
+    if (!value.trace_gap_bytes) return false;
+    if (reject != "stored-file-size-mismatch" && reject != "end-bytes-mismatch") return false;
+    return errors_excluding_peer_gaps(value);
+  };
+  auto body = [&](Request& value, bool request, const Json& end, int64_t expected = -1, std::string* why = nullptr) -> std::optional<std::string> {
+    auto note = [&](const char* reason) { if (why) *why = reason; };
     auto bytes = request ? value.request_bytes : value.response_bytes; auto budget = request ? value.request_budget : value.response_budget; auto file = request ? value.request_file : value.response_file;
-    if (budget || !value.errors.empty() || end.is_null() || field(end, "complete") == false) return std::nullopt;
-    if ((end.contains("bytes") && decimal(str(end, "bytes")) != bytes) || (expected >= 0 && uint64_t(expected) != bytes)) return std::nullopt;
-    auto data = file.empty() ? std::string{} : read_file(file, maximum); if (data.size() != bytes) return std::nullopt; return data;
+    if (budget) { note("body-budget-exceeded"); return std::nullopt; }
+    if (!errors_excluding_peer_gaps(value)) { note("prior-request-errors"); return std::nullopt; }
+    if (end.is_null()) { note("no-response-end"); return std::nullopt; }
+    if (field(end, "complete") == false) { note("end-incomplete"); return std::nullopt; }
+    if (end.contains("bytes") && decimal(str(end, "bytes")) != bytes) { note("end-bytes-mismatch"); return std::nullopt; }
+    if (expected >= 0 && uint64_t(expected) != bytes) { note("expected-bytes-mismatch"); return std::nullopt; }
+    auto data = file.empty() ? std::string{} : read_file(file, maximum); if (data.size() != bytes) { note("stored-file-size-mismatch"); return std::nullopt; }
+    note("ok"); return data;
   };
   uint64_t request_count = 0;
   for (auto& [key, value] : requests) {
-    if (!value.redirect_drain.is_null() && !attached.contains(key)) bad(value, "http-redirect-body-unattached", {{"url", field(value.redirect_drain, "url")}});
+    if (!value.redirect_drain.is_null() && !attached.contains(key)) {
+      // An unlinked drain is only a loss when its own bytes or end are missing. When the drain
+      // completed and exactly one same-URL network request was still open at the stop boundary,
+      // the drain belongs to that hop: the parent never reported completion because the capture
+      // stopped, not because the redirect body went missing.
+      const auto drain_url = str(value.redirect_drain, "url");
+      const auto process_id = text(field(value.scope, "processId"));
+      Request* parent = nullptr;
+      size_t open_parents = 0;
+      for (auto& [other_key, other] : requests) {
+        if (other_key == key || text(field(other.scope, "processId")) != process_id) continue;
+        if (str(other.request, "layer") != "network" || !other.completion.is_null() || !other.redirect.is_null()) continue;
+        if (str(other.request, "url") != drain_url) continue;
+        parent = &other; ++open_parents;
+      }
+      const bool drain_complete = field(value.response_end, "complete") == true;
+      const bool drain_eof = field(value.response_end, "errorCode") == 0 && str(value.response_end, "reason") == "eof";
+      bool bytes_match = false;
+      try { bytes_match = field(value.response_end, "bytes").is_string() && decimal(str(value.response_end, "bytes")) == value.response_bytes; } catch (...) { bytes_match = false; }
+      if (open_parents == 1 && drain_complete && drain_eof && bytes_match && !value.response_budget) {
+        uint64_t observed = 0;
+        for (const Json* slot : {&parent->request, &parent->actual_headers, &parent->response, &parent->wire_headers, &parent->completion}) if (!slot->is_null()) ++observed;
+        // The downgrade states the parent stop scope as a scalar so a gap consumer never
+        // has to re-derive it from a nested object; the full scope observation stays next
+        // to it under its own key.
+        Json parent_scope = open_scope(*parent);
+        Json details{{"url", drain_url}, {"requestId", key}, {"parentRequestId", parent->key}, {"parentObservedEvents", observed},
+            {"drainBytes", value.response_bytes}, {"drainEndReason", str(value.response_end, "reason")},
+            {"parentOpenAtStopScope", str(parent_scope, "openAtStopScope")}, {"parentOpenAtStop", parent_scope},
+            {"attachment", "url-unique-open-parent-at-flush"}, {"classification", "redirect-body-complete-parent-open-at-flush"},
+            {"criticalReason", "none: drain body and end are complete; the same-URL network request was still open when the capture stopped"}};
+        store.gap("http-redirect-body-parent-open-at-flush", std::move(details), false);
+      } else {
+        Json details{{"url", drain_url}, {"parentObserved", open_parents > 0}, {"openParentCandidates", open_parents},
+            {"drainComplete", drain_complete}, {"drainEndReason", str(value.response_end, "reason")}, {"drainBytes", value.response_bytes}};
+        if (open_parents == 1) details["parentRequestId"] = parent->key;
+        bad(value, "http-redirect-body-unattached", std::move(details));
+      }
+    }
     if (value.request.is_null()) continue; ++request_count;
     try {
       auto& request = value.request; auto& response = value.response; auto& completion = value.completion;
+      Json capture_boundary = open_scope(value); capture_boundary["requestOpenAtStop"] = completion.is_null(); capture_boundary["responseObserved"] = !response.is_null(); capture_boundary["capturedResponseBytes"] = value.response_bytes;
+      capture_boundary["layer"] = field(request, "layer"); capture_boundary["completionObserved"] = !completion.is_null();
+      if (!completion.is_null()) { for (const auto* boundary_name : {"success", "errorCode", "errorText", "networkAccessed", "wasCached", "termination"}) capture_boundary[boundary_name] = field(completion, boundary_name); }
+      Json failure = Json(nullptr);
+      if (field(completion, "success") == false) {
+        ++failed_requests;
+        auto code_value = field(completion, "errorCode"); int64_t code = code_value.is_number_integer() ? code_value.get<int64_t>() : 0;
+        const bool named = code_value.is_number_integer() && code != 0; auto name = named ? net_error_name(code) : std::string{};
+        if (name.empty()) name = named ? "UNCLASSIFIED_NET_ERROR" : "NO_ERROR_CODE";        failure = {{"requestId", value.key}, {"url", field(request, "url")}, {"method", field(request, "method")}, {"layer", field(request, "layer")}, {"success", false}, {"errorCode", code_value}, {"errorName", name}, {"errorText", field(completion, "errorText")}, {"termination", field(completion, "termination")}, {"networkAccessed", field(completion, "networkAccessed")}, {"wasCached", field(completion, "wasCached")}, {"openAtStopScope", str(capture_boundary, "openAtStopScope")}, {"targetDocument", str(capture_boundary, "openAtStopScope") == "target"}, {"classification", "network-failure-observed-not-a-capture-gap"}};
+        failure_reasons[name] = failure_reasons.value(name, 0ULL) + 1; failed_request_list.push_back(failure);
+        capture_boundary["failureObserved"] = true; capture_boundary["failure"] = failure;
+      } else capture_boundary["failureObserved"] = false;
       std::optional<std::string> source_post; std::string source_conclusion = "not-observed";
       if (!value.source_start.is_null()) {
         if (field(value.source_start, "allBytes") != true) source_conclusion = "unsupported-source-elements";
         else {
-          if (field(value.source_end, "complete") == true && !value.source_budget && value.errors.empty() && decimal(str(value.source_end, "bytes")) == value.source_bytes && decimal(str(value.source_start, "expectedBytes")) == value.source_bytes) {
+          if (field(value.source_end, "complete") == true && !value.source_budget && errors_excluding_peer_gaps(value) && decimal(str(value.source_end, "bytes")) == value.source_bytes && decimal(str(value.source_start, "expectedBytes")) == value.source_bytes) {
             auto bytes = value.source_file.empty() ? std::string{} : read_file(value.source_file, maximum);
             if (bytes.size() == value.source_bytes) source_post = std::move(bytes);
           }
@@ -238,19 +433,44 @@ void import_browser(Trace& trace, Store& store, const Json& o) {
       }
       std::optional<std::string> post; bool post_complete = true;
       if (str(request, "layer") == "network") {
-        auto upload_id = str(request, "uploadStreamId"); if (!upload_id.empty()) { value.upload_attempts = Json::array(); Request* last = nullptr; auto candidates = uploads[text(field(value.scope, "processId")) + '/' + upload_id]; for (auto& upload_key : candidates) { auto& upload = requests.at(upload_key); if (upload.started && value.started && *upload.started >= *value.started && (!value.finished || *upload.started <= *value.finished)) { value.upload_attempts.push_back({{"requestId", upload.key}, {"complete", field(upload.request_end, "complete")}, {"bytes", upload.request_bytes}}); if (field(upload.request_end, "complete") == true) last = &upload; } } if (last) post = body(*last, true, last->request_end); post_complete = post.has_value(); if (!post_complete) bad(value, "http-upload-not-finalized"); }
+        auto upload_id = str(request, "uploadStreamId"); if (!upload_id.empty()) { value.upload_attempts = Json::array(); Request* last = nullptr; auto candidates = uploads[text(field(value.scope, "processId")) + '/' + upload_id]; for (auto& upload_key : candidates) { auto& upload = requests.at(upload_key); if (upload.started && value.started && *upload.started >= *value.started && (!value.finished || *upload.started <= *value.finished)) { value.upload_attempts.push_back({{"requestId", upload.key}, {"complete", field(upload.request_end, "complete")}, {"bytes", upload.request_bytes}}); if (field(upload.request_end, "complete") == true) last = &upload; } } if (last) post = body(*last, true, last->request_end); post_complete = post.has_value(); if (!post_complete) open_gap(value, capture_boundary, "http-upload-not-finalized", {{"gapStage", "upload-not-finalized"}}); }
       } else { post = body(value, true, value.request_end); post_complete = field(request, "requestBodyPresent") != true || post.has_value(); }
       int64_t expected = -1; auto expected_value = field(completion, "expectedDecodedBytes"); if (expected_value.is_string()) { auto s = text(expected_value); if (s != "-1") expected = int64_t(decimal(s)); } else if (safe_uint(expected_value)) expected = expected_value.get<int64_t>();
-      Json end = value.redirect_end; if (end.is_null()) end = field(completion, "pipe") == true ? value.response_end : completion.is_null() ? Json(nullptr) : Json{{"complete", field(completion, "success")}, {"bytes", field(completion, "bytes")}};
-      auto response_bytes = body(value, false, end, expected); auto length = header(field(response, "headers"), "content-length");
-      if (!value.redirect.is_null() && str(request, "layer") == "network" && field(value.redirect_capture, "complete") != true && !value.response_bytes && str(request, "method") != "HEAD" && length != "0") { response_bytes.reset(); bad(value, "http-redirect-body-not-observed", {{"contentLength", length.empty() ? Json(nullptr) : Json(length)}}); }
-      Json encoded;
-      if (response_bytes && str(response, "bodyRepresentation") == "encoded-network-bytes") { encoded = store.blob(*response_bytes, "native-http-encoded-network-body"); try { response_bytes = decode_body(std::move(*response_bytes), header(field(response, "headers"), "content-encoding"), maximum); } catch (const std::exception& e) { response_bytes.reset(); bad(value, "http-content-decoding", {{"error", e.what()}}); } }
+      Json end = value.redirect_end; std::string end_source = end.is_null() ? "none" : "redirect-end"; if (end.is_null()) { end = field(completion, "pipe") == true ? value.response_end : completion.is_null() ? Json(nullptr) : Json{{"complete", field(completion, "success")}, {"bytes", field(completion, "bytes")}}; end_source = field(completion, "pipe") == true ? "response-end-pipe" : completion.is_null() ? "none" : "completion-bytes"; }
+      auto content_encoding = lower(trim(header(field(response, "headers"), "content-encoding")));
+      const bool encoded_layer = str(response, "bodyRepresentation") == "encoded-network-bytes";
+      // A null response means this layer never observed the response head. expectedDecodedBytes then
+      // belongs to the producer layer that did observe it, so it cannot force equality on these bytes.
+      const bool expected_same_layer = !response.is_null();
+      std::string body_reject; auto response_bytes = body(value, false, end, (encoded_layer || !expected_same_layer) ? -1 : expected, &body_reject); auto length = header(field(response, "headers"), "content-length");
+      if (!expected_same_layer && expected >= 0 && field(completion, "success") == true && str(request, "method") != "HEAD" && value.response_bytes != uint64_t(expected) && !value.response_budget) {
+        Json cross{{"expected", expected}, {"capturedBytes", value.response_bytes}, {"deltaBytes", int64_t(value.response_bytes) - expected}, {"layer", field(request, "layer")}, {"url", field(request, "url")}, {"requestId", value.key}, {"completionPipe", field(completion, "pipe")}, {"completionBytes", field(completion, "bytes")}, {"endSource", end_source}, {"bodyRepresentation", field(response, "bodyRepresentation")}, {"responseObserved", false}, {"bodyDelivered", response_bytes.has_value()}, {"bodyReject", body_reject}, {"classification", "cross-layer-bytes-producer-scope"}, {"criticalReason", "none: expectedDecodedBytes belongs to a producer layer that exposed no response head here"}};
+        store.gap("http-response-cross-layer-bytes", std::move(cross), false);
+      }
+      if (!value.redirect.is_null() && str(request, "layer") == "network" && field(value.redirect_capture, "complete") != true && !value.response_bytes && str(request, "method") != "HEAD" && length != "0") { response_bytes.reset(); body_reject = "redirect-body-not-observed"; bad(value, "http-redirect-body-not-observed", {{"contentLength", length.empty() ? Json(nullptr) : Json(length)}}); }
+      Json encoded; int64_t decoded_bytes = -1;
+      if (response_bytes && encoded_layer) {
+        encoded = store.blob(*response_bytes, "native-http-encoded-network-body");
+        try {
+          response_bytes = decode_body(std::move(*response_bytes), content_encoding, maximum);
+          if (response_bytes) { decoded_bytes = int64_t(response_bytes->size()); if (expected >= 0 && uint64_t(expected) != response_bytes->size()) { const int64_t actual = decoded_bytes; response_bytes.reset(); body_reject = "decoded-length-mismatch"; bad(value, "http-response-decoded-length-mismatch", {{"expected", expected}, {"decodedBytes", actual}, {"capturedBytes", value.response_bytes}, {"contentEncoding", content_encoding}, {"layer", field(request, "layer")}}); } }
+        } catch (const std::exception& e) { response_bytes.reset(); body_reject = "content-decoding"; bad(value, "http-content-decoding", {{"error", e.what()}}); }
+      }
       auto mime = str(response, "mimeType"); if (mime.empty()) mime = trim(split(header(field(response, "headers"), "content-type"), ';')[0]);
       std::string type = str(request, "layer") == "document" || mime == "text/html" ? "Document" : mime.find("javascript") != mime.npos || mime.find("ecmascript") != mime.npos ? "Script" : mime == "text/css" ? "Stylesheet" : mime == "application/wasm" ? "Wasm" : mime.starts_with("font/") ? "Font" : "Fetch";
-      if (completion.is_null() && value.redirect.is_null()) bad(value, "http-request-open-at-flush"); else if (field(completion, "success") == true && !response_bytes && str(request, "method") != "HEAD" && field(response, "status") != 204 && field(response, "status") != 205 && field(response, "status") != 304) bad(value, "http-response-incomplete", {{"expected", expected}, {"capturedBytes", value.response_bytes}});
+      if (completion.is_null() && value.redirect.is_null()) open_gap(value, capture_boundary, "http-request-open-at-flush", {{"gapStage", "request-open-at-flush"}}); else if (field(completion, "success") == true && !response_bytes && str(request, "method") != "HEAD" && field(response, "status") != 204 && field(response, "status") != 205 && field(response, "status") != 304) { Json details{{"expected", expected}, {"capturedBytes", value.response_bytes}, {"bodyReject", body_reject}, {"expectedSource", expected >= 0 ? "completion-expectedDecodedBytes" : "none"}, {"expectedKind", "decoded-bytes"}, {"layer", field(request, "layer")}, {"encodedLayer", encoded_layer}, {"decodedBytes", decoded_bytes}, {"hasContentLength", !length.empty()}, {"contentLength", length.empty() ? Json(nullptr) : Json(length)}, {"contentEncoding", content_encoding.empty() ? Json(nullptr) : Json(content_encoding)}, {"responseBudget", value.response_budget}, {"requestBudget", value.request_budget}, {"completionPipe", field(completion, "pipe")}, {"endSource", end_source}, {"completionBytes", field(completion, "bytes")}, {"bodyRepresentation", field(response, "bodyRepresentation")}, {"priorErrors", value.errors}};
+        const bool tee_pause_only = tee_pause_explains_body(value, body_reject);
+        if (tee_pause_only) {
+          details["nativeTeeGapBytes"] = value.trace_gap_bytes;
+          details["nativeTeeGapRanges"] = value.trace_gaps;
+          details["classification"] = "native-tee-pause-lost-in-flight";
+          details["criticalReason"] = "none: body bytes lost only while native tracing was paused";
+          details["attributedToThisRecordingWindow"] = false;
+        }
+        bad(value, "http-response-incomplete", std::move(details), !tee_pause_only);
+      }
       Json body_prefix;
-      if (!response_bytes && value.response_bytes && !value.response_budget && value.errors.empty() && !value.response_file.empty()) {
+      if (!response_bytes && value.response_bytes && !value.response_budget && errors_excluding_peer_gaps(value) && !value.response_file.empty()) {
         auto prefix = read_file(value.response_file, maximum);
         if (prefix.size() == value.response_bytes) body_prefix = store.blob(prefix, str(response, "bodyRepresentation") == "encoded-network-bytes" ? "native-http-encoded-network-prefix" : "native-http-decoded-prefix");
       }
@@ -268,7 +488,7 @@ void import_browser(Trace& trace, Store& store, const Json& o) {
         }
       }
       std::string headers_conclusion = wire_observed ? "observed-wire" : wire_declared && field(completion, "success") == true && field(completion, "networkAccessed") == false ? field(completion, "wasCached") == true ? "cached-without-network" : "local-without-network" : wire_declared && field(completion, "success") == false ? "not-observed-before-failure" : "application-before-send-only";
-      Json record = value.scope; Json final_response = response; if (!final_response.is_null()) final_response["mimeType"] = mime;
+      Json record = value.scope; record["captureBoundary"] = capture_boundary; Json final_response = response; if (!final_response.is_null()) final_response["mimeType"] = mime;
       record["resourceIdentifier"]=field(request,"resourceIdentifier");
       record["completion"] = completion; record["bodyPrefix"] = body_prefix;
       record["sourcePostBody"] = source_post ? store.blob(*source_post, "native-http-request-source-bytes") : Json(nullptr);
@@ -276,7 +496,8 @@ void import_browser(Trace& trace, Store& store, const Json& o) {
       record["requestSource"] = value.source_start;
       if (!record["requestSource"].is_null()) record["requestSource"]["end"] = value.source_end;
       record["postBodyObservation"] = post ? str(request, "layer") == "network" ? "upload-stream-read" : "renderer-request-source" : "not-observed";
-      record.update({{"requestId", value.key}, {"nativeLayer", field(request, "layer")}, {"request", {{"url", field(request, "url")}, {"method", field(request, "method")}, {"headers", value.actual_headers.is_null() ? field(request, "headers") : value.actual_headers}, {"hasPostData", field(request, "requestBodyPresent")}}}, {"response", final_response}, {"type", type}, {"body", response_bytes ? store.blob(*response_bytes, "native-http-decoded-body") : Json(nullptr)}, {"encodedBody", encoded}, {"postBody", post ? store.blob(*post, "native-http-upload-bytes") : Json(nullptr)}, {"postBodyConclusion", post_complete ? "complete" : "external-upload-not-observed-at-this-layer"}, {"bodyConclusion", response_bytes ? "complete" : field(completion, "success") == true ? "not-observed-at-this-layer" : "failed-or-open"}, {"conclusion", field(completion, "success") == true && response_bytes && post_complete && value.errors.empty() ? "complete" : field(completion, "success") == false ? "failed" : "partial"}, {"startedAtTraceMicroseconds", value.started ? Json(*value.started) : Json(nullptr)}, {"finishedAtTraceMicroseconds", value.finished ? Json(*value.finished) : Json(nullptr)}, {"uploadAttempts", value.upload_attempts}, {"redirect", value.redirect}, {"redirectBodyCapture", value.redirect_capture}});
+      record["failure"] = failure; record["conclusionReason"] = field(completion, "success") == true && response_bytes && post_complete && errors_excluding_peer_gaps(value) ? "complete-evidence" : field(completion, "success") == false ? "network-failure-observed" : "incomplete-evidence";
+      record.update({{"requestId", value.key}, {"nativeLayer", field(request, "layer")}, {"request", {{"url", field(request, "url")}, {"method", field(request, "method")}, {"headers", value.actual_headers.is_null() ? field(request, "headers") : value.actual_headers}, {"hasPostData", field(request, "requestBodyPresent")}}}, {"response", final_response}, {"type", type}, {"body", response_bytes ? store.blob(*response_bytes, "native-http-decoded-body") : Json(nullptr)}, {"encodedBody", encoded}, {"postBody", post ? store.blob(*post, "native-http-upload-bytes") : Json(nullptr)}, {"postBodyConclusion", post_complete ? "complete" : "external-upload-not-observed-at-this-layer"}, {"bodyConclusion", response_bytes ? "complete" : field(completion, "success") == true ? "not-observed-at-this-layer" : "failed-or-open"}, {"conclusion", field(completion, "success") == true && response_bytes && post_complete && errors_excluding_peer_gaps(value) ? "complete" : field(completion, "success") == false ? "failed" : "partial"}, {"startedAtTraceMicroseconds", value.started ? Json(*value.started) : Json(nullptr)}, {"finishedAtTraceMicroseconds", value.finished ? Json(*value.finished) : Json(nullptr)}, {"uploadAttempts", value.upload_attempts}, {"redirect", value.redirect}, {"redirectBodyCapture", value.redirect_capture}});
       record["request"]["headersConclusion"] = headers_conclusion;
       if (request.contains("netLogSource")) record["request"]["netLogSource"] = request.at("netLogSource");
       record["wireHeaderAttempts"] = value.wire_header_attempts;
@@ -284,11 +505,60 @@ void import_browser(Trace& trace, Store& store, const Json& o) {
         record["request"]["headers"] = value.wire_headers.at("headers");
         for (const auto* field_name : {"wireHeadersProtocol", "headerPairs", "requestLine", "requestLineBytesHex"}) record["request"][field_name] = value.wire_headers.at(field_name);
       }
-      store.append("catalog/resources.jsonl", record); store.event("http", "request-complete", record, value.scope);
+      Json tee_gap = Json(nullptr);
+      if (value.trace_gap_bytes) {
+        tee_gap = {{"totalGapBytes", value.trace_gap_bytes}, {"ranges", value.trace_gaps}};
+        store.gap("http-native-tee-pause-gap", {{"requestId", value.key}, {"totalGapBytes", value.trace_gap_bytes}, {"gapRanges", value.trace_gaps}, {"classification", "native-tee-pause-lost-in-flight"}, {"attributedToThisRecordingWindow", false}, {"criticalReason", "none: tee chunks lost while tracing was paused between recording windows"}}, false);
+        if (str(record, "conclusion") == "partial") record["conclusionReason"] = "native-tee-pause-lost";
+      }
+      record["nativeTeeGap"] = tee_gap;
+      store.append("catalog/resources.jsonl", record); if (store.event("http", "request-complete", record, value.scope)) counts["http"] = counts.at("http").get<uint64_t>() + 1;
     } catch (const std::exception& e) { ++invalid; store.gap("browser-normalization-error", {{"requestId", value.key}, {"error", e.what()}}); }
   }
-  for (auto& [realm, state] : realms) if (!state.first || !state.second || !realm_sequences[realm].pending.empty()) store.gap("env-realm-incomplete", {{"realm", realm}, {"installed", state.first}, {"ready", state.second}});
-  if (enabled.contains("env") && realms.empty()) store.gap("env-no-realms"); if (enabled.contains("script") && counts["script"] == 0) store.gap("script-no-native-source"); if (enabled.contains("http") && !request_count) store.gap("http-no-native-requests");
-  store.json("browser-channels-summary.json", {{"protocol", "v8trace/browser/1"}, {"counts", counts}, {"invalid", invalid}, {"producerCount", sequences.size()}, {"realmCount", realms.size()}, {"requests", request_count}, {"scripts", scripts.size()}, {"scopeMapping", "native-pid-tid-isolate-context-only"}, {"cdpConnected", cdp}, {"identityChanged", field(o, "hooks", false)}, {"objectObservationProducers", object_observers.size()}});
+  uint64_t realm_lifecycle_only = 0, realm_sequence_holes = 0;
+  for (auto& [realm, state] : realms) {
+    std::vector<uint64_t> holes; uint64_t observed = 0, base = 0; bool first = true;
+    if (auto found = realm_sequences.find(realm); found != realm_sequences.end()) {
+      observed = found->second.prefix + found->second.pending.size();
+      uint64_t expected = 0;
+      for (auto n : found->second.pending) { if (first) { base = n; expected = n; first = false; continue; } if (n != expected + 1) holes.push_back(n); expected = n; }
+    }
+    if (state.first && state.second) {
+      if (holes.empty()) continue;
+      Json details{{"realm", realm}, {"installed", true}, {"ready", true}, {"sequenceBase", base}, {"observedRecords", observed}, {"holes", holes}};
+      if (native_trace_loss) { details["derivedFromNativeTraceLoss"] = true; details["classification"] = "sequence-hole-consequence-of-native-trace-loss"; store.gap("env-realm-sequence-hole", std::move(details), false); }
+      else store.gap("env-realm-sequence-hole", std::move(details));
+      ++realm_sequence_holes; continue;
+    }
+    if (!state.first && !state.second) {
+      store.gap("env-realm-lifecycle-only", {{"realm", realm}, {"installed", false}, {"ready", false}, {"lifecycle", "pre-existing-or-destroyed"}, {"classification", "realm-observed-without-install-record"}, {"sequenceBase", base}, {"observedRecords", observed}}, false);
+      ++realm_lifecycle_only; continue;
+    }
+    if (state.first && !state.second) {
+      // Hooks were installed but this realm never called a hooked API before the
+      // window closed. The ready announcement is emitted on first use, so an idle
+      // realm is normal and carries no missing evidence.
+      store.notice("env-realm-installed-not-ready", {{"realm", realm}, {"installed", true}, {"ready", false}, {"sequenceBase", base}, {"observedRecords", observed}, {"classification", "hooks-installed-no-invocation-observed"}, {"interpretation", "the realm never invoked a hooked API before capture end, so no ready announcement was due"}});
+    } else {
+      store.gap("env-realm-incomplete", {{"realm", realm}, {"installed", state.first}, {"ready", state.second}, {"sequenceBase", base}, {"observedRecords", observed}, {"classification", state.first ? "install-observed-without-ready" : "ready-without-install"}});
+    }
+  }
+  const bool store_limited = store.budget_limited();
+  // The realm catalog is produced by the native env Hooks (channel=="env" rows),
+  // never by the standalone Ignition env probe. Requiring realms whenever the env
+  // channel is merely enabled turned every hooks-off env capture into a false
+  // critical gap, so the requirement is scoped to the path that can satisfy it.
+  const bool env_realm_catalog_expected = field(o, "hooks", false) == true;
+  if (env_realm_catalog_expected && realms.empty()) store.gap("env-no-realms");
+  if (enabled.contains("script") && counts.value("script", 0ULL) == 0 && native_channel_records["script"] == 0) {
+    if (store_limited) store.gap("script-no-native-source", {{"classification", "no-native-script-rows-and-store-budget-limited"}, {"storeBudgetLimited", true}}, false);
+    else store.gap("script-no-native-source");
+  }
+  if (enabled.contains("http") && !request_count && !store_limited) store.gap("http-no-native-requests");
+  Json channel_counts = Json::object(); for (const auto& [name, value] : native_channel_records) channel_counts[name] = value;
+  Json imported_counts = counts; const uint64_t http_events = counts.value("http", 0ULL); imported_counts["http"] = http_events > request_count ? http_events - request_count : 0ULL;
+  Json composite_counts = Json::object(); composite_counts["http.request-complete"] = request_count;
+  uint64_t store_total = 0; for (auto it = counts.begin(); it != counts.end(); ++it) store_total += it.value().get<uint64_t>();
+  store.json("browser-channels-summary.json", {{"protocol", "v8trace/browser/1"}, {"counts", counts}, {"channelRecordCounts", channel_counts}, {"importedChannelRecordCounts", imported_counts}, {"compositeRecordCounts", composite_counts}, {"storeEventTotal", store_total}, {"nativeDecoderEventCount", trace.event_count}, {"browserRecordCount", browser_records}, {"otherGroupEventCount", trace.event_count > browser_records ? trace.event_count - browser_records : 0}, {"disabledChannelRecordCount", disabled_channel_records}, {"causalityRecordCount", causality_records}, {"cdpFilteredRecordCount", cdp_filtered_records}, {"failedRequestCount", failed_requests}, {"failedRequests", failed_request_list}, {"failureReasons", failure_reasons}, {"countSemantics", "counts equals emitted store events by category and includes composite request-complete records; channelRecordCounts counts raw V8TraceBrowser rows before validation; otherGroupEventCount is nativeDecoderEventCount minus browser rows and is not an HTTP loss."}, {"invalid", invalid}, {"producerCount", sequences.size()}, {"derivedGapCount", derived_gaps}, {"realmLifecycleOnlyCount", realm_lifecycle_only}, {"realmSequenceHoleCount", realm_sequence_holes}, {"realmCount", realms.size()}, {"requests", request_count}, {"scripts", scripts.size()}, {"scopeMapping", "native-pid-tid-isolate-context-only"}, {"cdpConnected", cdp}, {"identityChanged", field(o, "hooks", false)}, {"objectObservationProducers", object_observers.size()}});
 }
 }

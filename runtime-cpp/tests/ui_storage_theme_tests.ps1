@@ -21,6 +21,7 @@ try {
 } finally {
     $resolved=[IO.Path]::GetFullPath($temporary);$parent=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
     if((Split-Path -Parent $resolved) -ne $parent -or (Split-Path -Leaf $resolved) -notmatch '^v8trace-storage-theme-[a-f0-9]{32}$'){throw 'Test cleanup boundary mismatch'}
-    if(Test-Path -LiteralPath (Join-Path $resolved 'managed\junction')){Remove-Item -LiteralPath (Join-Path $resolved 'managed\junction') -Force}
+    $junction = Join-Path $resolved 'managed\junction'
+    if(Test-Path -LiteralPath $junction){[IO.Directory]::Delete($junction, $false)}
     Remove-Item -LiteralPath $resolved -Recurse -Force
 }

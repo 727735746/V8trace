@@ -46,21 +46,47 @@ void serialize(std::string& out, const Json& value, int indent, int depth) {
   } else out += value.dump();
 }
 }
-JsonReader::JsonReader(std::istream& input) : input_(input) {}
-int JsonReader::peek() { return input_.peek(); }
-void JsonReader::white() { while (peek() == ' ' || peek() == '\r' || peek() == '\n' || peek() == '\t') input_.get(); }
-void JsonReader::expect(char c) { white(); if (input_.get() != c) throw std::runtime_error("Invalid or unfinished JSON: expected " + std::string(1, c)); }
+JsonReader::JsonReader(std::istream& input) : input_(input), buffer_(new char[buffer_size_]) {}
+bool JsonReader::fill() {
+  if (eof_) return false;
+  position_ = 0;
+  available_ = 0;
+  input_.read(buffer_.get(), std::streamsize(buffer_size_));
+  const std::streamsize read = input_.gcount();
+  if (read <= 0) { eof_ = true; return false; }
+  available_ = size_t(read);
+  if (size_t(read) < buffer_size_) eof_ = true;
+  return true;
+}
+int JsonReader::peek() {
+  if (position_ == available_ && !fill()) return EOF;
+  return static_cast<unsigned char>(buffer_[position_]);
+}
+int JsonReader::get() {
+  if (position_ == available_ && !fill()) return EOF;
+  ++consumed_;
+  return static_cast<unsigned char>(buffer_[position_++]);
+}
+void JsonReader::white() {
+  while (position_ < available_ || fill()) {
+    const char c = buffer_[position_];
+    if (c != ' ' && c != '\r' && c != '\n' && c != '\t') return;
+    ++position_;
+    ++consumed_;
+  }
+}
+void JsonReader::expect(char c) { white(); if (get() != c) throw std::runtime_error("Invalid or unfinished JSON: expected " + std::string(1, c)); }
 bool JsonReader::ended() { white(); return peek() == EOF; }
 std::string JsonReader::string() {
   expect('"'); std::string out;
-  auto unit = [&]() { uint32_t c = 0; for (int n = 0; n < 4; ++n) { int h = input_.get(); int d = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1; if (d < 0) throw std::runtime_error("Invalid JSON Unicode escape"); c = c * 16 + d; } return c; };
+  auto unit = [&]() { uint32_t c = 0; for (int n = 0; n < 4; ++n) { int h = get(); int d = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1; if (d < 0) throw std::runtime_error("Invalid JSON Unicode escape"); c = c * 16 + d; } return c; };
   std::optional<uint32_t> high;
   auto append = [&](uint32_t c) { if (high) { if (c >= 0xdc00 && c <= 0xdfff) { encode(out, 0x10000 + ((*high - 0xd800) << 10) + c - 0xdc00); high.reset(); return; } encode(out, *high); high.reset(); } if (c >= 0xd800 && c <= 0xdbff) high = c; else encode(out, c); };
   while (true) {
-    int c = input_.get(); if (c == EOF || c < 32) throw std::runtime_error("Unfinished JSON string");
+    int c = get(); if (c == EOF || c < 32) throw std::runtime_error("Unfinished JSON string");
     if (c == '"') break;
     if (c == '\\') {
-      c = input_.get();
+      c = get();
       if (c == 'u') append(unit());
       else { std::string_view keys = "\"\\/bfnrt", vals = "\"\\/\b\f\n\r\t"; auto at = keys.find(char(c)); if (c == EOF || at == keys.npos) throw std::runtime_error("Invalid JSON escape"); append(uint8_t(vals[at])); }
     } else {
@@ -78,21 +104,21 @@ Json JsonReader::value() {
   int first = peek();
   if (first == '"') return string();
   if (first == '{' || first == '[') {
-    const bool object = first == '{'; input_.get(); Json out = object ? Json::object() : Json::array(); white();
-    if (peek() == (object ? '}' : ']')) { input_.get(); return out; }
+    const bool object = first == '{'; get(); Json out = object ? Json::object() : Json::array(); white();
+    if (peek() == (object ? '}' : ']')) { get(); return out; }
     while (true) {
       if (object) { auto key = string(); expect(':'); if (out.contains(key)) throw std::runtime_error("Duplicate JSON object key"); out[key] = value(); }
       else out.push_back(value());
-      white(); if (peek() == (object ? '}' : ']')) { input_.get(); return out; } expect(',');
+      white(); if (peek() == (object ? '}' : ']')) { get(); return out; } expect(',');
     }
   }
   if (first == 't' || first == 'f' || first == 'n') {
     std::string_view literal = first == 't' ? "true" : first == 'f' ? "false" : "null";
-    for (char c : literal) if (input_.get() != c) throw std::runtime_error("Invalid JSON literal");
+    for (char c : literal) if (get() != c) throw std::runtime_error("Invalid JSON literal");
     return first == 'n' ? Json(nullptr) : Json(first == 't');
   }
-  std::string number;
-  while (peek() == '-' || peek() == '+' || peek() == '.' || peek() == 'e' || peek() == 'E' || (peek() >= '0' && peek() <= '9')) number += char(input_.get());
+  std::string number; number.reserve(24);
+  while (peek() == '-' || peek() == '+' || peek() == '.' || peek() == 'e' || peek() == 'E' || (peek() >= '0' && peek() <= '9')) number += char(get());
   if (number.empty()) throw std::runtime_error("Invalid or unfinished JSON value");
   return Json::parse(number);
 }
@@ -109,5 +135,5 @@ std::vector<std::string> split(std::string_view value, char separator) { std::ve
 std::string trim(std::string s) { auto first = s.find_first_not_of(" \r\n\t"); if (first == s.npos) return ""; return s.substr(first, s.find_last_not_of(" \r\n\t") - first + 1); }
 std::string lower(std::string s) { for (char& c : s) if (c >= 'A' && c <= 'Z') c += 'a' - 'A'; return s; }
 bool safe_uint(const Json& value, bool positive) { return value.is_number_integer() && value >= (positive ? 1 : 0) && value <= 9007199254740991ULL; }
-uint64_t decimal(std::string_view s) { uint64_t n = 0; auto result = std::from_chars(s.data(), s.data() + s.size(), n); if (s.empty() || (s.size() > 1 && s[0] == '0') || result.ec != std::errc{} || result.ptr != s.data() + s.size()) throw std::runtime_error("Invalid decimal counter"); return n; }
+uint64_t decimal(std::string_view s) { uint64_t n = 0; auto result = std::from_chars(s.data(), s.data() + s.size(), n); if (s.empty() || (s.size() > 1 && s[0] == '0') || result.ec != std::errc{} || result.ptr != s.data() + s.size()) throw std::runtime_error("Invalid decimal counter: \"" + (s.size() > 48 ? std::string(s.substr(0, 48)) + "..." : std::string(s)) + "\" bytes=" + std::to_string(s.size())); return n; }
 }

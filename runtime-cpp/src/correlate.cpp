@@ -36,7 +36,11 @@ void correlate(Store& store) {
   auto write = [&](std::string_view file, const Json& row) {
     if (summary["budgetExhausted"] == true) return false;
     if (store.append(file, row)) return true;
-    summary["budgetExhausted"] = true; store.gap("correlation-output-budget", {{"file", file}}); return false;
+    summary["budgetExhausted"] = true;
+    const bool limited = store.budget_limited();
+    Json details{{"file", file}, {"storeBudgetLimited", limited}};
+    if (limited) { details["classification"] = "consequence-of-store-budget"; details["derivedFrom"] = "capture-byte-budget-or-event-budget"; }
+    store.gap("correlation-output-budget", std::move(details), !limited); return false;
   };
   auto edge = [&](const std::string& from, const std::string& relation, const Json& targets, const std::string& evidence, bool inferred, const std::string& reason) {
     std::string conclusion = targets.empty() ? "unresolved" : relation == "synchronous-call-enclosure" ? "observed-set" : targets.size() > 1 ? "ambiguous" : "matched";

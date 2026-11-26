@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import time
 import uuid
@@ -78,17 +79,45 @@ def fingerprint(checkout, relative_files):
     return result
 
 
-def active_ninja(output):
-    if os.name != 'nt':
-        return []
+def _ninja_inventory(output):
     command = "Get-CimInstance Win32_Process -Filter \"Name='ninja.exe'\" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"
-    process = subprocess.run(['pwsh', '-NoProfile', '-Command', command], capture_output=True, text=True, encoding='utf-8', timeout=30)
+    shell = shutil.which('pwsh') or 'pwsh'
+    try:
+        process = subprocess.run([shell, '-NoProfile', '-Command', command], capture_output=True, text=True, encoding='utf-8', timeout=30)
+    except FileNotFoundError as error:
+        raise RuntimeError('Ninja process inventory failed: PowerShell executable not found: ' + shell + ' (' + str(error) + ')') from error
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError('Ninja process inventory failed: ' + shell + ' timed out after 30s') from error
     if process.returncode:
-        raise RuntimeError('Ninja process inventory failed: ' + process.stderr)
-    value = json.loads(process.stdout or '[]')
+        detail = ['exit=' + str(process.returncode), 'shell=' + shell]
+        stderr = (process.stderr or '').strip()
+        stdout = (process.stdout or '').strip()
+        if stderr:
+            detail.append('stderr=' + stderr[-1200:])
+        if stdout:
+            detail.append('stdout=' + stdout[-600:])
+        raise RuntimeError('Ninja process inventory failed: ' + ' '.join(detail))
+    try:
+        value = json.loads(process.stdout or '[]')
+    except json.JSONDecodeError as error:
+        raise RuntimeError('Ninja process inventory failed: unparsable JSON from ' + shell + ': ' + str(error) + ' stdout=' + (process.stdout or '').strip()[-600:]) from error
     rows = value if isinstance(value, list) else [value]
     variants = [output.as_posix().lower(), ('out/' + output.name).lower()]
     return [row for row in rows if any(item in str(row.get('CommandLine', '')).replace('\\', '/').lower() for item in variants)]
+
+
+def active_ninja(output, attempts=3):
+    if os.name != 'nt':
+        return []
+    failure = None
+    for attempt in range(max(1, attempts)):
+        try:
+            return _ninja_inventory(output)
+        except RuntimeError as error:
+            failure = error
+            if attempt + 1 < attempts:
+                time.sleep(0.4 * (attempt + 1))
+    raise failure
 
 def release_tools():
     here = Path(__file__).resolve()

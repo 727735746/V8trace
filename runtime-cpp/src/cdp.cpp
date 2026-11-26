@@ -100,7 +100,7 @@ void capture_cdp(const Json& o, Store& store, Process& process, std::atomic_bool
   while (Clock::now() < deadline && !stop) { if (auto exit = process.poll()) throw std::runtime_error("Chrome exited before CDP startup: " + dump(*exit)); if (fs::exists(active_file)) { auto parts = split(read_file(active_file, 65536), '\n'); if (parts.size() >= 2 && !trim(parts[0]).empty() && parts[1].starts_with("/devtools/browser/")) { auto port = decimal(trim(parts[0])); if (port > 65535 || !port) throw std::runtime_error("Invalid CDP active port"); websocket = "ws://127.0.0.1:" + std::to_string(port) + trim(parts[1]); break; } } std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
   if (websocket.empty()) throw std::runtime_error("Chrome CDP startup timeout or cancelled"); Cdp cdp(websocket, o.at("commandTimeout").get<uint64_t>(), o.at("maxBytes").get<uint64_t>(), store, recording && o.at("rawCdp") == true); result["cdpConnected"] = true; auto version = cdp.call("Browser.getVersion"); store.json("browser.json", {{"runtime", "cpp"}, {"transport", "cdp"}, {"version", version}, {"executable", o.at("chromePath")}, {"processId", process.id()}});
   cdp.raw_requested(o.at("rawCdp") == true); cdp.recording(recording);
-  std::map<std::string, Json> sessions, targets, requests, cached_bodies, worker_streams, pending_sources; std::map<std::string, uint64_t> received_lengths; std::set<std::string> written, written_scripts; uint64_t window = 0, worker_stream_bytes = 0; auto binding = "__v8trace_" + sha256(uuid()).substr(0, 24), gate = binding + "_recording"; std::string hook_source;
+  std::map<std::string, Json> sessions, targets, requests, cached_bodies, worker_streams, pending_sources; std::map<std::string, uint64_t> received_lengths; std::set<std::string> written, written_scripts; uint64_t window = 0, worker_stream_bytes = 0; auto binding = "__v8trace_" + sha256(uuid()).substr(0, 24), gate = binding + "_recording"; std::string hook_source, main_target;
   if (o.at("hooks") == true) { auto asset = path(str(o, "assets")); hook_source = '(' + read_file(asset / "diagnostic-hooks.js", 1048576) + ")(" + dump(binding) + ',' + text(o.at("maxEvents")) + (control ? ",function(){return globalThis[" + dump(gate) + "]===true;}" : "") + ");\n//# sourceURL=v8trace://diagnostic-hooks"; }
   auto new_document_source = [&] { return (control ? "globalThis[" + dump(gate) + "]=" + (recording ? "true;" : "false;") : "") + hook_source; };
   auto scope = [&](const std::string& session) { Json value{{"sessionId", session}, {"targetId", field(sessions[session], "targetId")}}; if (control) value["recordingWindow"] = window; return value; };
@@ -151,7 +151,15 @@ void capture_cdp(const Json& o, Store& store, Process& process, std::atomic_bool
       if (recording) while (auto bootstrap = cdp.bootstrap(id, session, str(info, "targetId"))) on_event(*bootstrap);
       optional("Runtime.runIfWaitingForDebugger", Json::object(), id); sessions[id]["configured"] = true; return;
     }
-    if (method == "Target.detachedFromTarget") { auto id = str(params, "sessionId"); sessions[id]["detached"] = true; if (field(sessions[id], "profiling") == true) store.gap("profile-target-detached", {{"sessionId", id}}); if (recording) store.event("lifecycle", "target-detached", params, scope(id)); return; }
+    if (method == "Target.detachedFromTarget") {
+      auto id = str(params, "sessionId"); sessions[id]["detached"] = true;
+      const auto target_id = str(sessions[id], "targetId"), target_type = str(field(sessions[id], "info", Json::object()), "type");
+      const bool profile_lost = field(sessions[id], "profiling") == true;
+      const bool primary = !main_target.empty() && target_id == main_target;
+      if (profile_lost) store.gap("profile-target-detached", {{"sessionId", id}, {"targetId", target_id}, {"targetType", target_type}, {"profileConclusion", primary ? "main-target-lost-before-profiler-stop" : "target-ended-before-profiler-stop"}}, primary);
+      if (recording) { Json detached = params; detached["targetType"] = target_type; detached["profileConclusion"] = profile_lost ? (primary ? "main-target-lost-before-profiler-stop" : "target-ended-before-profiler-stop") : "profiler-not-active"; store.event("lifecycle", "target-detached", detached, scope(id)); }
+      return;
+    }
     if (sessions.contains(session) && cdp_owned_source_pause(event, sessions.at(session))) {
       if (recording) store.append("catalog/source-pauses.jsonl", {{"scope", scope(session)}, {"pause", params}, {"policy", "collector-owned-before-script-execution"}});
       auto script_id = str(field(params, "data"), "scriptId"), source_key = session + '/' + script_id;
@@ -270,7 +278,7 @@ void capture_cdp(const Json& o, Store& store, Process& process, std::atomic_bool
   std::string failure;
   try {
     if (recording) start_trace();
-    cdp.call("Target.setDiscoverTargets", {{"discover", true}}); cdp.call("Target.setAutoAttach", {{"autoAttach", true}, {"waitForDebuggerOnStart", true}, {"flatten", true}}); auto created = cdp.call("Target.createTarget", {{"url", "about:blank"}}); auto target = str(created, "targetId"); deadline = Clock::now() + std::chrono::milliseconds(o.at("commandTimeout").get<uint64_t>());
+    cdp.call("Target.setDiscoverTargets", {{"discover", true}}); cdp.call("Target.setAutoAttach", {{"autoAttach", true}, {"waitForDebuggerOnStart", true}, {"flatten", true}}); auto created = cdp.call("Target.createTarget", {{"url", "about:blank"}}); auto target = str(created, "targetId"); main_target = target; deadline = Clock::now() + std::chrono::milliseconds(o.at("commandTimeout").get<uint64_t>());
     while (Clock::now() < deadline && (!targets.contains(target) || field(sessions[text(targets[target])], "configured") != true)) { if (!pump()) std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
     if (!targets.contains(target) || field(sessions[text(targets[target])], "ready") != true) throw std::runtime_error("Main target setup failed"); auto main_session = text(targets[target]); auto navigation = cdp.call("Page.navigate", {{"url", o.at("url")}}, main_session); if (!str(navigation, "errorText").empty()) throw std::runtime_error("Navigation failed: " + str(navigation, "errorText")); if (recording) store.event("lifecycle", "navigation-requested", navigation, scope(main_session));
     clock.update(!recording); if (control) { control->ready(); state_changed(); }
@@ -296,7 +304,7 @@ void capture_cdp(const Json& o, Store& store, Process& process, std::atomic_bool
     if (!trace_files.empty()) {
       auto file = store.filename("native-output/cdp-trace.json");
       if (control) result["recordingTraceMerge"] = merge_recording_traces(trace_files, file, o.at("maxBytes").get<uint64_t>()); else fs::copy_file(trace_files.front(), file);
-      auto blob = store.blob_file(file, "chrome-performance-trace-json"); store.json("native-trace.json", {{"blob", blob}, {"transport", "cdp"}}); Trace trace(file); import_trace(trace, store, o);
+      auto blob = store.blob_file(file, "chrome-performance-trace-json"); store.json("native-trace.json", {{"blob", blob}, {"transport", "cdp"}, {"detailDecodeBudgetBytes", detail_decode_budget_bytes(o)}}); auto decode_progress = [&](uint64_t decoded_events, uint64_t consumed_bytes, uint64_t elapsed_ms) { if (!progress) return; auto value = store.progress("decoding-native-trace"); value["rawFile"] = utf8(file.filename()); value["rawBytes"] = fs::file_size(file); value["decodedBytes"] = consumed_bytes; value["decodedEvents"] = decoded_events; value["decodeElapsedMs"] = elapsed_ms; value["decodeTimeoutMs"] = o.value("decodeTimeout", 0ULL); progress(value); }; Trace trace(file, "traceEvents", detail_decode_budget_bytes(o), o.value("decodeTimeout", 0ULL), decode_progress, o.value("maxDetailEvents", 0ULL)); import_trace(trace, store, o);
     }
     if (!control) { auto drain_end = Clock::now() + std::chrono::seconds(1); while (Clock::now() < drain_end && pump()) {} }
   } catch (const std::exception& e) { store.gap("cdp-drain-error", {{"error", e.what()}}); if (failure.empty()) failure = e.what(); }

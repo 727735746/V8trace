@@ -1,5 +1,7 @@
 #include "v8trace/recording.h"
 #include <algorithm>
+#include <regex>
+#include <thread>
 
 namespace v8trace {
 RecordingControl::RecordingControl(bool initially_paused) : paused_(initially_paused) {}
@@ -92,5 +94,129 @@ Json merge_recording_traces(const std::vector<fs::path>& files, const fs::path& 
   else emit(",\"constants\":" + dump(constants.is_null() ? Json::object() : constants));
   emit("}"); merged.flush(); if (!merged) throw std::runtime_error("Merged recording trace flush failed");
   return {{"windows", windows}, {"eventCount", records}, {"inputBytes", input_bytes}, {"outputBytes", output_bytes}, {"streaming", true}, {"originalWindowFilesRetained", true}};
+}
+
+namespace {
+bool trace_tail_finalized(const fs::path& file) {
+  std::error_code ec;
+  const auto size = fs::file_size(file, ec);
+  if (ec || size == 0) return false;
+  std::ifstream input(file, std::ios::binary);
+  if (!input) return false;
+  input.seekg(std::streamoff(size > 4096 ? size - 4096 : 0));
+  std::string tail((std::istreambuf_iterator<char>(input)), {});
+  const auto at = tail.find_last_not_of(" \r\n\t");
+  return at != std::string::npos && tail[at] == '}';
+}
+bool uuid_temporary_name(const std::string& name) {
+  static const std::regex pattern("^[0-9a-fA-F-]{36}\\.tmp$");
+  return std::regex_match(name, pattern);
+}
+bool temporary_candidate(const fs::path& candidate, const fs::path& file) {
+  if (candidate.parent_path() != file.parent_path()) return false;
+  const auto name = utf8(candidate.filename());
+  return name == utf8(file.filename()) + ".tmp" || uuid_temporary_name(name);
+}
+}
+
+bool pointer_title_is_challenge(std::string_view title) {
+  return title.empty()
+      || title.find("Just a moment") != std::string_view::npos
+      || title.find("Attention Required") != std::string_view::npos
+      || title.find("Performing security verification") != std::string_view::npos
+      || title.find("Verify you are human") != std::string_view::npos
+      || title.find("Checking your browser") != std::string_view::npos;
+}
+bool pointer_title_is_placeholder(std::string_view title) {
+  return title.empty()
+      || title.find("about:blank") != std::string_view::npos
+      || title.find("New Tab") != std::string_view::npos
+      || title.find("Untitled") != std::string_view::npos
+      || title.find("chrome://newtab") != std::string_view::npos
+      || title.find("\xE6\x96\xB0\xE6\xA0\x87\xE7\xAD\xBE\xE9\xA1\xB5") != std::string_view::npos;
+}
+bool pointer_title_is_release(std::string_view title, std::string_view baseline,
+                              std::string_view click_title, bool challenge_seen, bool clicked) {
+  if (title.empty() || pointer_title_is_challenge(title) || pointer_title_is_placeholder(title)) return false;
+  if (baseline.empty() || title == baseline) return false;
+  if (!click_title.empty() && title == click_title) return false;
+  return challenge_seen || clicked;
+}
+
+NativeTraceAwaitResult await_native_trace_file(const fs::path& file, uint64_t timeout_ms,
+                                               const std::function<void(uint64_t)>& on_poll) {
+  if (timeout_ms == 0) throw std::runtime_error("Native trace wait timeout must be positive: " + utf8(file));
+  NativeTraceAwaitResult result;
+  result.file = file;
+  const auto started = std::chrono::steady_clock::now();
+  auto deadline = started + std::chrono::milliseconds(timeout_ms);
+  const auto ceiling = started + std::chrono::seconds(1800);
+  auto extend = [&] {
+    deadline = std::min(std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms), ceiling);
+  };
+  const auto poll = std::chrono::milliseconds(200);
+  uint64_t final_previous = UINT64_MAX;
+  std::map<std::string, uint64_t> previous_sizes;
+  while (std::chrono::steady_clock::now() < deadline) {
+    std::error_code ec;
+    const bool final_exists = fs::exists(file, ec) && !ec;
+    const uint64_t final_size = final_exists ? fs::file_size(file, ec) : 0;
+    if (final_exists && !ec && final_size > 0 && final_size == final_previous && trace_tail_finalized(file)) {
+      result.bytes = final_size;
+      return result;
+    }
+    if (!ec) final_previous = final_size;
+    if (!final_exists || final_size == 0) {
+      std::vector<std::pair<fs::path, uint64_t>> candidates;
+      std::error_code iter_ec;
+      for (fs::directory_iterator it(file.parent_path(), fs::directory_options::skip_permission_denied, iter_ec), end;
+           !iter_ec && it != end; it.increment(iter_ec)) {
+        std::error_code entry_ec;
+        if (!it->is_regular_file(entry_ec) || entry_ec) continue;
+        const auto candidate = it->path();
+        if (!temporary_candidate(candidate, file)) continue;
+        const auto size = fs::file_size(candidate, entry_ec);
+        if (entry_ec || size == 0) continue;
+        candidates.emplace_back(candidate, size);
+      }
+      std::sort(candidates.begin(), candidates.end(),
+                [](const auto& left, const auto& right) { return left.second > right.second; });
+      for (const auto& [candidate, size] : candidates) {
+        const auto key = utf8(candidate);
+        const auto previous = previous_sizes.find(key);
+        const bool grew = previous == previous_sizes.end() || previous->second != size;
+        previous_sizes[key] = size;
+        if (grew) { extend(); continue; }
+        if (!trace_tail_finalized(candidate)) continue;
+        if (fs::exists(file, ec)) {
+          fs::remove(file, ec);
+          if (ec) { result.ignored_candidates.push_back(key + ":stale-final-remove-failed:" + ec.message()); continue; }
+        }
+        std::error_code rename_ec;
+        fs::rename(candidate, file, rename_ec);
+        if (rename_ec) { result.ignored_candidates.push_back(key + ":rename-failed:" + rename_ec.message()); continue; }
+        for (const auto& [other, other_size] : candidates)
+          if (other != candidate) result.ignored_candidates.push_back(utf8(other) + ":not-selected:" + std::to_string(other_size) + "B");
+        result.adopted_temporary = true;
+        result.adopted_from = utf8(candidate.filename());
+        result.bytes = size;
+        return result;
+      }
+    }
+    if (on_poll) on_poll(final_size);
+    std::this_thread::sleep_for(poll);
+  }
+  std::error_code iter_ec;
+  for (fs::directory_iterator it(file.parent_path(), fs::directory_options::skip_permission_denied, iter_ec), end;
+       !iter_ec && it != end; it.increment(iter_ec)) {
+    std::error_code entry_ec;
+    if (!it->is_regular_file(entry_ec) || entry_ec) continue;
+    if (!temporary_candidate(it->path(), file)) continue;
+    result.ignored_candidates.push_back(utf8(it->path().filename()) + ":left-in-place");
+  }
+  std::string detail;
+  for (const auto& ignored : result.ignored_candidates) detail += (detail.empty() ? "" : ", ") + ignored;
+  throw std::runtime_error("Native trace not finalized within " + std::to_string(timeout_ms) + " ms: " + utf8(file)
+                           + (detail.empty() ? "" : "; candidates left in place: " + detail));
 }
 }

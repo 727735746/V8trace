@@ -17,6 +17,15 @@ function installDiagnosticHooks(bindingName, maxEvents, recordingGate) {
     const bigintToString = BigInt.prototype.toString;
     const weakGet = WeakMap.prototype.get;
     const weakSet = WeakMap.prototype.set;
+    const stringSlice = String.prototype.slice;
+    const nowMs = Date.now;
+    // Primitive values are recorded without shortening (cookie/header fidelity);
+    // the hard cap only stops a pathological single event from exhausting the budget.
+    const STRING_LIMIT = 262144;
+    const DEPTH_LIMIT = 6;
+    const NODE_LIMIT = 512;
+    const PER_BINDING_PER_SECOND = 300;
+    const GLOBAL_PER_SECOND = 3000;
     const references = new WeakMap();
     let referenceId = 0;
     let sequence = 0;
@@ -25,6 +34,10 @@ function installDiagnosticHooks(bindingName, maxEvents, recordingGate) {
     let recording = false;
     let exhausted = false;
     let readySent = false;
+    let windowStart = 0;
+    let windowEvents = 0;
+    let windowSuppressed = 0;
+    let bindingWindows = Object.create(null);
 
     function enabled() {
         if (recordingGate === undefined) return true;
@@ -37,30 +50,76 @@ function installDiagnosticHooks(bindingName, maxEvents, recordingGate) {
         readySent = emit({ kind: "ready", observation: "diagnostic-js-hooks", identityChanged: true, stackCaptured: false });
     }
 
-    function encodeKnown(value) {
+    function shorten(value) {
+        return value.length > STRING_LIMIT ? apply(stringSlice, value, [0, STRING_LIMIT]) : value;
+    }
+
+    function encodeKnown(value, depth, budget) {
         if (value === null) return "null";
-        if (typeof value === "string") return stringify(value);
-        if (typeof value === "boolean") return value ? "true" : "false";
-        if (typeof value === "number") return finite(value) ? `${value}` : "null";
+        const type = typeof value;
+        if (type === "string") return stringify(shorten(value));
+        if (type === "boolean") return value ? "true" : "false";
+        if (type === "number") return finite(value) ? `${value}` : "null";
+        if (type !== "object") return "null";
+        const level = depth === undefined ? 0 : depth;
+        const nodes = budget === undefined ? { left: NODE_LIMIT } : budget;
+        if (level >= DEPTH_LIMIT || nodes.left <= 0) return "\"[truncated]\"";
         if (isArray(value)) {
             let text = "[";
-            for (let index = 0; index < value.length; index += 1) text += `${index ? "," : ""}${encodeKnown(value[index])}`;
+            for (let index = 0; index < value.length; index += 1) {
+                if (nodes.left <= 0) {
+                    text += `${index ? "," : ""}"[truncated-items]"`;
+                    break;
+                }
+                nodes.left -= 1;
+                text += `${index ? "," : ""}${encodeKnown(value[index], level + 1, nodes)}`;
+            }
             return `${text}]`;
         }
         const names = keys(value);
         let text = "{";
         for (let index = 0; index < names.length; index += 1) {
+            if (nodes.left <= 0) {
+                text += `${index ? "," : ""}"[truncated-properties]"`;
+                break;
+            }
+            nodes.left -= 1;
             const key = names[index];
-            text += `${index ? "," : ""}${stringify(key)}:${encodeKnown(value[key])}`;
+            text += `${index ? "," : ""}${stringify(key)}:${encodeKnown(value[key], level + 1, nodes)}`;
         }
         return `${text}}`;
+    }
+
+    function allow(binding) {
+        const stamp = apply(nowMs, Date, []);
+        if (stamp - windowStart >= 1000) {
+            windowStart = stamp;
+            windowEvents = 0;
+            bindingWindows = Object.create(null);
+            if (windowSuppressed > 0 && !recording && !exhausted) {
+                const suppressed = windowSuppressed;
+                windowSuppressed = 0;
+                emit({ kind: "throttle", windowMs: 1000, suppressed, limitPerBinding: PER_BINDING_PER_SECOND, limitGlobal: GLOBAL_PER_SECOND });
+            }
+        }
+        const used = bindingWindows[binding] || 0;
+        if (used >= PER_BINDING_PER_SECOND || windowEvents >= GLOBAL_PER_SECOND) {
+            windowSuppressed += 1;
+            return false;
+        }
+        bindingWindows[binding] = used + 1;
+        windowEvents += 1;
+        return true;
     }
 
     function valueRecord(value) {
         const type = typeof value;
         if (value === null) return { type: "null" };
         if (type === "undefined") return { type };
-        if (type === "string") return { type, value, length: value.length, truncated: false };
+        if (type === "string") {
+            const truncated = value.length > STRING_LIMIT;
+            return { type, value: truncated ? apply(stringSlice, value, [0, STRING_LIMIT]) : value, length: value.length, truncated };
+        }
         if (type === "boolean") return { type, value };
         if (type === "number") return { type, value: is(value, -0) ? "-0" : finite(value) ? value : value !== value ? "NaN" : value > 0 ? "Infinity" : "-Infinity" };
         if (type === "bigint") return { type, value: apply(bigintToString, value, []) };
@@ -96,6 +155,7 @@ function installDiagnosticHooks(bindingName, maxEvents, recordingGate) {
         if (recording || exhausted || !enabled()) return apply(original, receiver, args);
         announceReady();
         if (!readySent) return apply(original, receiver, args);
+        if (!allow(binding)) return apply(original, receiver, args);
         const spanId = `hook:${++spanSequence}`;
         const parentSpanId = currentSpan;
         const values = [];

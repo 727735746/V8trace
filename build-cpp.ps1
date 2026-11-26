@@ -6,7 +6,9 @@ param(
     [string]$PackageBatchId,
     [string]$WorkspacePlan,
     [ValidateSet('community','professional')][string]$Edition,
-    [ValidateRange(1, 4)][int]$Jobs = 1
+    [ValidateRange(1, 4)][int]$Jobs = 1,
+    [int64]$RequiredMemoryBytes = 0,
+    [int64]$RequiredCommitBytes = 0
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -26,7 +28,12 @@ $bindingPath=$output+'.binding.json'
 if(Test-Path -LiteralPath $bindingPath){throw 'Choose a fresh package and binding path.'}
 if(-not $PackageBatchId){$PackageBatchId=$Edition+'-'+[DateTime]::UtcNow.ToString('yyyyMMddTHHmmss')+'-'+[guid]::NewGuid().ToString('N')}
 if($WorkspacePlan){Invoke-V8TraceBuildTool -Tool workspace_plan -Arguments @('check-consumer','--plan',$WorkspacePlan,'--root',$build,'--source',$PSScriptRoot,'--edition',$Edition)}
-else {Invoke-V8TraceBuildTool -Tool workspace_plan -Arguments @('init-host','--root',$build,'--source',$PSScriptRoot,'--edition',$Edition,'--jobs',[string]$Jobs)}
+else {
+    $initArguments=@('init-host','--root',$build,'--source',$PSScriptRoot,'--edition',$Edition,'--jobs',[string]$Jobs)
+    if ($RequiredMemoryBytes -gt 0) { $initArguments += @('--required-memory-bytes',[string]$RequiredMemoryBytes) }
+    if ($RequiredCommitBytes -gt 0) { $initArguments += @('--required-commit-bytes',[string]$RequiredCommitBytes) }
+    Invoke-V8TraceBuildTool -Tool workspace_plan -Arguments $initArguments
+}
 $lease=Open-V8TraceHostLease -Root $build
 try {
 $attempt=Join-Path $build ('package-binding-'+[guid]::NewGuid().ToString('N'))
@@ -74,7 +81,7 @@ Copy-Item -LiteralPath (Join-Path $build 'v8trace-runtime.exe') -Destination $ru
 foreach($name in @('trace_processor_shell.exe','trace-converter.json')){Copy-Item -LiteralPath (Join-Path $build $name) -Destination $runtime}
 $identity = Get-V8TraceRuntimeIdentity -Runtime (Join-Path $runtime 'v8trace-runtime.exe')
 if ($identity.edition.protocol -ne 'v8trace/edition/1' -or $identity.edition.id -ne $Edition -or -not $identity.edition.buildTimeIdentity) { throw '构建内核版本与打包请求不一致' }
-foreach ($name in @('scenario_presets.json','case_prompt_templates.json')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $assets }
+foreach ($name in @('scenario_presets.json','case_prompt_templates.json','case_prompts.js')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $assets }
 Copy-Item -LiteralPath (Join-Path $build 'diagnostic-hooks.js') -Destination $assets
 $encoding = [System.Text.UTF8Encoding]::new($false)
 [System.IO.File]::WriteAllText((Join-Path $runtime 'runtime.json'), '{"engine":"cpp","automaticFallback":false}', $encoding)

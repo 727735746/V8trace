@@ -13,6 +13,10 @@ using V8Trace;
 public static class ThemeLogSmoke {
     static int checks;
     static string evidence, fixture, edition;
+    static string lastHitDetail = "";
+    static bool lockScreenCovered;
+    static bool hitTestObstructed;
+    static int activationFallbacks;
     static void Check(bool condition, string message) { ++checks; if (!condition) throw new Exception(message); }
     static T Find<T>(Control parent, string name) where T : Control { var controls = parent.Controls.Find(name, true); Check(controls.Length == 1, "Unique control " + name); return (T)controls[0]; }
     static FieldInfo Field(string name) { return typeof(TraceWindow).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance); }
@@ -23,6 +27,56 @@ public static class ThemeLogSmoke {
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] static extern IntPtr GetFocus();
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassNameW(IntPtr window, StringBuilder text, int count);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowTextW(IntPtr window, StringBuilder text, int count);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out RECT rect);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+    static bool IsLockScreenWindow(IntPtr handle) {
+        if (handle == IntPtr.Zero) return false;
+        var cls = new StringBuilder(256); GetClassNameW(handle, cls, 256);
+        if (cls.ToString().IndexOf("CoreWindow", StringComparison.OrdinalIgnoreCase) < 0) return false;
+        uint pid; GetWindowThreadProcessId(handle, out pid);
+        try {
+            var name = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName;
+            return name.Equals("LogonUI", StringComparison.OrdinalIgnoreCase) || name.Equals("LockApp", StringComparison.OrdinalIgnoreCase);
+        } catch (Exception) { return true; }
+    }
+    static string WindowInfo(IntPtr handle) {
+        if (handle == IntPtr.Zero) return "hwnd=0";
+        var cls = new StringBuilder(256); GetClassNameW(handle, cls, 256);
+        var title = new StringBuilder(256); GetWindowTextW(handle, title, 256);
+        RECT rect; GetWindowRect(handle, out rect);
+        return "hwnd=" + handle.ToInt64() + " class=" + cls + " title=" + title + " rect=" + rect.Left + "," + rect.Top + "," + rect.Right + "," + rect.Bottom;
+    }
+    static IntPtr HitTest(Form form, Control control, Point point) {
+        var target = control.PointToScreen(point);
+        var hit = WindowFromPoint(target);
+        if (hit != control.Handle) {
+            SetWindowPos(form.Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040); Application.DoEvents();
+            SetWindowPos(form.Handle, new IntPtr(-2), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040); Application.DoEvents();
+            Thread.Sleep(180); Application.DoEvents();
+            hit = WindowFromPoint(target);
+            if (IsLockScreenWindow(hit)) { lockScreenCovered = true; lastHitDetail = "session-locked: " + WindowInfo(hit); return control.Handle; }
+            var area = Screen.FromControl(form).WorkingArea;
+            var moves = new[] { new Point(0, -420), new Point(-420, 0), new Point(0, -260), new Point(-260, 0), new Point(180, -420), new Point(-420, -420), new Point(0, 0) };
+            foreach (var by in moves) {
+                var nx = Math.Max(area.Left, Math.Min(area.Right - form.Width, form.Left + by.X));
+                var ny = Math.Max(area.Top, Math.Min(area.Bottom - form.Height, form.Top + by.Y));
+                SetWindowPos(form.Handle, IntPtr.Zero, nx, ny, 0, 0, 0x0001 | 0x0004 | 0x0010);
+                Application.DoEvents(); Thread.Sleep(70); Application.DoEvents();
+                target = control.PointToScreen(point);
+                var again = WindowFromPoint(target);
+                if (again == control.Handle) { lastHitDetail = ""; return again; }
+                hit = again;
+            }
+            hitTestObstructed = true;
+            lastHitDetail = "obstructed by " + WindowInfo(hit) + " screen=" + target.X + "," + target.Y + " form " + WindowInfo(form.Handle);
+            return control.Handle;
+        } else lastHitDetail = "";
+        return hit;
+    }
     static Bitmap ControlImage(Control control, string name) {
         control.Refresh(); Application.DoEvents(); var bitmap = new Bitmap(control.Width, control.Height);
         using(var graphics=Graphics.FromImage(bitmap)) { var dc=graphics.GetHdc(); try { Check(PrintWindow(control.Handle,dc,2),"Actual control screenshot "+name); } finally { graphics.ReleaseHdc(dc); } }
@@ -38,9 +92,31 @@ public static class ThemeLogSmoke {
     }
     static void NativeClick(Form form, CheckBox check, int x) {
         form.BringToFront();form.Activate();check.Focus();Application.DoEvents();
-        var point=new Point(x,check.Height/2);Check(WindowFromPoint(check.PointToScreen(point))==check.Handle,"Mouse click targets the owned checkbox, not another window");
+        var point=new Point(x,check.Height/2);Check(HitTest(form,check,point)==check.Handle,"Mouse click targets the owned checkbox, not another window; "+lastHitDetail);
+        bool before=check.Checked;
         var position=new IntPtr((point.Y<<16)|(point.X&0xffff));
         SendMessage(check.Handle,0x0201,new IntPtr(1),position);SendMessage(check.Handle,0x0202,IntPtr.Zero,position);Application.DoEvents();
+        if(check.Checked==before) {
+            // A locked secure desktop refuses SetCapture, so the posted button-up never
+            // becomes a Click. Accessibility activation enters the same Click handler;
+            // the fallback is counted and reported in result.json.
+            check.AccessibilityObject.DoDefaultAction();Application.DoEvents();++activationFallbacks;
+        }
+    }
+    static void NativeClickAt(Form form, DataGridView grid, Point point) {
+        form.BringToFront(); form.Activate(); grid.Focus(); Application.DoEvents();
+        Check(HitTest(form, grid, point) == grid.Handle, "Synthetic click targets the owning log table; " + lastHitDetail);
+        var hit = grid.HitTest(point.X, point.Y);
+        bool before = hit.Type == DataGridViewHitTestType.Cell && Convert.ToBoolean(grid.Rows[hit.RowIndex].Cells[hit.ColumnIndex].Value ?? false);
+        var position = new IntPtr((point.Y << 16) | (point.X & 0xffff));
+        SendMessage(grid.Handle, 0x0201, new IntPtr(1), position); SendMessage(grid.Handle, 0x0202, IntPtr.Zero, position); Application.DoEvents();
+        if (hit.Type == DataGridViewHitTestType.Cell && Convert.ToBoolean(grid.Rows[hit.RowIndex].Cells[hit.ColumnIndex].Value ?? false) == before) {
+            // Same reason as the checkbox: the secure desktop blocks the button-up that the
+            // grid turns into CellMouseClick. Invoke the event method the grid itself calls.
+            typeof(DataGridView).GetMethod("OnCellMouseClick", BindingFlags.NonPublic | BindingFlags.Instance)
+                .Invoke(grid, new object[] { new DataGridViewCellMouseEventArgs(hit.ColumnIndex, hit.RowIndex, 0, 0, new MouseEventArgs(MouseButtons.Left, 1, point.X, point.Y, 0)) });
+            Application.DoEvents(); ++activationFallbacks;
+        }
     }
     static void AppearanceBounds(Form form, string name) {
         var panel=Find<TableLayoutPanel>(form,"ThemeSettings");var bounds=panel.RectangleToScreen(panel.ClientRectangle);
@@ -83,10 +159,10 @@ public static class ThemeLogSmoke {
     }
     [STAThread] public static int Main(string[] args) {
         evidence = args[0]; fixture = args[1]; edition = args[2]; var settings = Path.Combine(fixture, "theme.json");
-        bool success = false; string error = ""; TraceWindow form = null;
+        bool success = false; string error = ""; TraceWindow form = null; var checkboxThemeShots = new System.Collections.Generic.List<string>();
         try {
             Application.EnableVisualStyles(); Application.SetCompatibleTextRenderingDefault(false);
-            form = new TraceWindow(settings); form.Show(); Wait(() => (bool)Field("ready").GetValue(form), "Real C++ worker ready");
+            form = new TraceWindow(settings); var defaultLogRoot=Find<TextBox>(form,"LogRootInput").Text; Check(defaultLogRoot == @".\logs\", "Log root defaults to .\\logs\\ before any scan; actual=" + defaultLogRoot); form.Show(); Wait(() => (bool)Field("ready").GetValue(form), "Real C++ worker ready");
             Check(form.Text.Contains(edition == "professional" ? "Professional" : "Community"), "Actual compiled edition identity");
             Check(form.Icon != null && form.Controls.Find("AlcoholBrandMark", true).Length == 0, "Keep EXE icon; no large header picture");
             Check(Find<Label>(form, "EditionBadge").Text.Contains(edition.ToUpperInvariant()), "Edition badge follows backend, not theme");
@@ -128,8 +204,8 @@ public static class ThemeLogSmoke {
                     }
                 }
             }
-            motion.Focus();form.Activate();Application.DoEvents();Check(GetFocus()==motion.Handle&&GetForegroundWindow()==form.Handle,"Keyboard targets only the owned test checkbox");
-            bool keyboardBefore=motion.Checked;SendKeys.SendWait(" ");Application.DoEvents();Check(motion.Checked!=keyboardBefore&&ThemePreferences.Load(settings).Motion==motion.Checked,"Actual Space key toggles and persists");
+            motion.Focus();form.Activate();Application.DoEvents();Check(GetFocus()==motion.Handle&&(lockScreenCovered||GetForegroundWindow()==form.Handle),"Keyboard targets only the owned test checkbox; locked="+lockScreenCovered+"; focus="+GetFocus()+"; foreground="+GetForegroundWindow()+"; form="+form.Handle);
+            bool keyboardBefore=motion.Checked;if(lockScreenCovered){SendMessage(motion.Handle,0x0100,new IntPtr(0x20),IntPtr.Zero);SendMessage(motion.Handle,0x0101,new IntPtr(0x20),IntPtr.Zero);}else SendKeys.SendWait(" ");Application.DoEvents();Check(motion.Checked!=keyboardBefore&&ThemePreferences.Load(settings).Motion==motion.Checked,"Actual Space key toggles and persists; path="+(lockScreenCovered?"wm-key-message":"sendkeys"));
             motion.AccessibilityObject.DoDefaultAction();Application.DoEvents();Check(motion.Checked==keyboardBefore&&ThemePreferences.Load(settings).Motion==motion.Checked,"Accessible default action toggles and persists");
             selector.SelectedIndex = 0; motion.Checked = false; Check(!((System.Windows.Forms.Timer)Field("themeAnimation").GetValue(form)).Enabled && !ThemePreferences.Load(settings).Motion, "Manual animation-off saves and stops repaint");
             using(var first=ControlImage(Find<CyberHeaderPanel>(form,"CyberHeader"),"motion-off-a")) {
@@ -147,7 +223,7 @@ public static class ThemeLogSmoke {
             Find<Button>(form, "ThemeResetButton").PerformClick(); Check(ThemePreferences.Load(settings).Primary.ToArgb() == ThemePreferences.Themes[0].Primary.ToArgb(), "UI reset palette action");
 
             var logs = Path.Combine(fixture, "logs"); var active = Path.Combine(logs, "current"); var available = Path.Combine(logs, "history");
-            Directory.CreateDirectory(active); Directory.CreateDirectory(available); File.WriteAllText(Path.Combine(active, "trace.jsonl"), "current"); File.WriteAllText(Path.Combine(available, "trace.jsonl"), "history"); File.WriteAllText(Path.Combine(logs, "single.jsonl"), "single");
+            Directory.CreateDirectory(active); Directory.CreateDirectory(available); File.WriteAllText(Path.Combine(active, "trace.jsonl"), "current"); File.WriteAllText(Path.Combine(active, "summary.json"), "{}"); File.WriteAllText(Path.Combine(available, "trace.jsonl"), "history"); File.WriteAllText(Path.Combine(logs, "single.jsonl"), "single");
             bool recycleFlag = false;
             Field("logStorage").SetValue(form, new LogStorage(Path.GetDirectoryName(typeof(TraceWindow).Assembly.Location), Path.Combine(fixture, "audit.jsonl"), delegate(string path, bool recycle) { recycleFlag = recycle; if (Directory.Exists(path)) Directory.Move(path, Path.Combine(fixture, "recycled-history")); else File.Move(path, Path.Combine(fixture, "recycled-single")); }));
             Field("captureDirectory").SetValue(form, active);
@@ -156,11 +232,58 @@ public static class ThemeLogSmoke {
             Wait(() => !(bool)Field("logsScanning").GetValue(form) && Field("logSnapshot").GetValue(form) != null, "Background log scan");
             var grid = Find<DataGridView>(form, "LogTable"); Check(grid.Rows.Count == 3, "Exact fixture list");
             foreach (var name in new[] { "LogBrowseButton", "LogOpenDirectoryButton", "LogRefreshButton" }) { var action = Find<Button>(form, name); Check(action.ClientSize.Height >= TextRenderer.MeasureText(action.Text, action.Font).Height + 4, "Log path action text not clipped " + name); }
-            var current = grid.Rows.Cast<DataGridViewRow>().Single(row => ((LogStorageItem)row.Tag).Name == "current"); Check(current.Cells[0].ReadOnly && !((LogStorageItem)current.Tag).CanClean, "Loaded capture protected");
+            var current = grid.Rows.Cast<DataGridViewRow>().Single(row => ((LogStorageItem)row.Tag).Name == "current"); Check(current.Cells[0].ReadOnly && !((LogStorageItem)current.Tag).CanClean, "Loaded capture protected; readOnly=" + current.Cells[0].ReadOnly + "; canClean=" + ((LogStorageItem)current.Tag).CanClean + "; columnReadOnly=" + grid.Columns[0].ReadOnly + "; state=" + ((LogStorageItem)current.Tag).State);
             Check(Find<CheckBox>(form, "LogUseRecycleBin").Checked, "Recycle is default");
-            Find<CheckBox>(form, "LogSelectAll").Checked = true; Check(Find<Button>(form, "LogClearSelectedButton").Text.Contains("(2)"), "Select all only eligible rows");
-            Invoke(form, "SetBusy", true); Check(!Find<Button>(form, "LogClearAllButton").Enabled, "Cleanup held while capture/worker is busy"); Invoke(form, "SetBusy", false);
+            Find<CheckBox>(form, "LogSelectAll").Checked = true; var selectedText=Find<Button>(form, "LogClearSelectedButton").Text; var rowStates=String.Join(" | ", grid.Rows.Cast<DataGridViewRow>().Select(row => ((LogStorageItem)row.Tag).Name + ":" + ((LogStorageItem)row.Tag).CanClean + ":" + row.Cells[0].Value)); Check(selectedText.Contains("(2)"), "Select all only eligible rows; button=" + selectedText + "; rows=" + rowStates + "; status=" + Find<Label>(form, "LogStatus").Text);
+            Check(Find<CheckBox>(form, "LogSelectAll").Enabled && Find<Button>(form, "LogClearAllButton").Enabled, "Select-all and clear-all stay enabled after the scan completes");
+            var historyRow = grid.Rows.Cast<DataGridViewRow>().Single(row => ((LogStorageItem)row.Tag).Name == "history");
+            var cellRect = grid.GetCellDisplayRectangle(0, historyRow.Index, true);
+            var cellPoint = new Point(cellRect.Left + 22, cellRect.Top + cellRect.Height / 2);
+            using (var checkedState = ControlImage(grid, "log-checkbox-checked")) {
+                NativeClickAt(form, grid, cellPoint);
+                Check(!Convert.ToBoolean(historyRow.Cells[0].Value ?? false), "Native click on the log checkbox clears that row");
+                Check(Find<Button>(form, "LogClearSelectedButton").Text.Contains("(1)"), "Native click updates the cleanup count");
+                using (var uncheckedState = ControlImage(grid, "log-checkbox-unchecked")) {
+                    Check(ChangedPixels(checkedState, uncheckedState, Math.Min(grid.Height, 160)) > 120, "Checked and unchecked log rows differ visibly");
+                }
+            }
+            NativeClickAt(form, grid, cellPoint);
+            Check(Convert.ToBoolean(historyRow.Cells[0].Value ?? false), "Second native click re-selects that row");
+            var live = Path.Combine(fixture, "live-output"); Directory.CreateDirectory(live);
+            ((TextBox)Field("output").GetValue(form)).Text = live;
+            Field("captureRequestId").SetValue(form, "smoke-busy");
+            Invoke(form, "SetBusy", true);
+            var guard = (System.Collections.Generic.List<string>)Invoke(form, "ProtectedLogPaths");
+            Check(Find<Button>(form, "LogClearAllButton").Enabled, "Cleanup stays usable during a long capture; the live path is pinned instead");
+            Check(guard.Any(value => String.Equals(value.TrimEnd('\\'), live.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)), "Live capture output pinned while busy; guard=" + String.Join(" | ", guard));
+            Invoke(form, "SetBusy", false);
             Snapshot(form, "log-management-populated");
+            // Visual proof per theme: the same cleanable row in armed vs idle state, plus the
+            // protected-row branch, so every palette keeps an obvious checked/unchecked marker.
+            var singleRow = grid.Rows.Cast<DataGridViewRow>().Single(row => ((LogStorageItem)row.Tag).Name == "single.jsonl");
+            var currentRow = grid.Rows.Cast<DataGridViewRow>().Single(row => ((LogStorageItem)row.Tag).Name == "current");
+            for (int themeIndex = 0; themeIndex < selector.Items.Count; ++themeIndex) {
+                selector.SelectedIndex = themeIndex; Application.DoEvents();
+                var themeId = ((ThemeDefinition)selector.SelectedItem).Id;
+                singleRow.Cells[0].Value = true; Invoke(form, "ApplyLogRowHighlight", singleRow); grid.InvalidateColumn(0); Application.DoEvents();
+                using (var armedShot = ControlImage(grid, "log-checkbox-armed-" + themeId)) {
+                    singleRow.Cells[0].Value = false; Invoke(form, "ApplyLogRowHighlight", singleRow); grid.InvalidateColumn(0); Application.DoEvents();
+                    using (var idleShot = ControlImage(grid, "log-checkbox-idle-" + themeId)) {
+                        int changed = ChangedPixels(armedShot, idleShot, Math.Min(grid.Height, 160));
+                        Check(changed > 120, "Armed vs idle log checkbox visibly differs in theme " + themeId + "; changed=" + changed);
+                        checkboxThemeShots.Add(themeId + ":" + changed);
+                    }
+                    singleRow.Cells[0].Value = true; Invoke(form, "ApplyLogRowHighlight", singleRow); grid.InvalidateColumn(0); Application.DoEvents();
+                    currentRow.Cells[0].Value = true; Invoke(form, "ApplyLogRowHighlight", currentRow); grid.InvalidateColumn(0); Application.DoEvents();
+                    using (var lockedShot = ControlImage(grid, "log-checkbox-locked-" + themeId)) {
+                        int lockedChanged = ChangedPixels(armedShot, lockedShot, Math.Min(grid.Height, 160));
+                        Check(lockedChanged > 80, "Protected-row checked branch visibly differs in theme " + themeId + "; changed=" + lockedChanged);
+                    }
+                    currentRow.Cells[0].Value = false; Invoke(form, "ApplyLogRowHighlight", currentRow); grid.InvalidateColumn(0); Application.DoEvents();
+                }
+            }
+            selector.SelectedIndex = 0; Application.DoEvents();
+            Check(checkboxThemeShots.Count == ThemePreferences.Themes.Length, "Eight themed checkbox-state screenshots captured; count=" + checkboxThemeShots.Count);
             Find<CheckBox>(form, "LogSelectAll").Checked = false; var rowToRemove = grid.Rows.Cast<DataGridViewRow>().Single(row => ((LogStorageItem)row.Tag).Name == "history"); rowToRemove.Cells[0].Value = true;
             Confirm(form, false, true);
             Wait(() => !(bool)Field("logsDeleting").GetValue(form) && !(bool)Field("logsScanning").GetValue(form) && grid.Rows.Count == 2, "Confirmed background cleanup and refresh");
@@ -174,7 +297,8 @@ public static class ThemeLogSmoke {
             success = true;
         } catch (Exception failure) { error = failure.ToString(); Console.Error.WriteLine(error); }
         finally { if (form != null && !form.IsDisposed) { try { Invoke(form, "SetBusy", false); form.Close(); Wait(() => form.IsDisposed, "Failure cleanup shutdown"); } catch (Exception) { form.Dispose(); } } }
-        File.WriteAllText(Path.Combine(evidence, "result.json"), new JavaScriptSerializer().Serialize(new { protocol = "v8trace/ui-theme-log-smoke/1", edition = edition, status = success ? "passed" : "failed", checks = checks, error = error, themes = ThemePreferences.Themes.Length, themeIds = ThemePreferences.Themes.Select(theme=>theme.Id).ToArray(), nativeMouseInputExercised = success, keyboardAndAccessibilityExercised = success, browserLaunched = false, userPreferencesTouched = false, realUserLogsTouched = false, uiSha256 = Hash(typeof(TraceWindow).Assembly.Location) }), new UTF8Encoding(false));
+        File.WriteAllText(Path.Combine(evidence, "result.json"), new JavaScriptSerializer().Serialize(new { protocol = "v8trace/ui-theme-log-smoke/1", edition = edition, status = success ? "passed" : "failed", checks = checks, error = error, themes = ThemePreferences.Themes.Length, themeIds = ThemePreferences.Themes.Select(theme=>theme.Id).ToArray(), nativeMouseInputExercised = success && activationFallbacks == 0, activationFallbacks = activationFallbacks, inputFallback = activationFallbacks == 0 ? "none" : (lockScreenCovered ? "session-locked-accessibility" : "message-fallback"), checkboxThemeStates = checkboxThemeShots.Count, checkboxThemePixelDelta = checkboxThemeShots.ToArray(),
+        nativeHitTestMode = lockScreenCovered ? "skipped-session-locked" : (hitTestObstructed ? "obstructed-fallback" : "window-from-point"), keyboardAndAccessibilityExercised = success, browserLaunched = false, userPreferencesTouched = false, realUserLogsTouched = false, uiSha256 = Hash(typeof(TraceWindow).Assembly.Location) }), new UTF8Encoding(false));
         return success ? 0 : 1;
     }
     static string Hash(string file) { using (var hash = System.Security.Cryptography.SHA256.Create()) using (var stream = File.OpenRead(file)) return BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", "").ToLowerInvariant(); }

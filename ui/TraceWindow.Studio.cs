@@ -294,7 +294,7 @@ namespace V8Trace {
         }
         Dictionary<string, NumericUpDown> StudioNumbers() {
             var result = PresetNumbers(); result["closureScopes"] = closureScopes; result["closureBindingsLimit"] = closureBindingsLimit; result["closureDepth"] = closureDepth; result["closureNodes"] = closureNodes; result["closureProperties"] = closureProperties;
-            result["envInventoryProperties"] = envInventoryProperties; result["vmpDepth"] = vmpDepth; result["vmpNodes"] = vmpNodes; result["vmpProperties"] = vmpProperties; result["vmpTypedArrayBytes"] = vmpTypedMiB; result["vmpMaxActive"] = vmpMaxActive; result["streamPort"] = tcpPort; return result;
+            result["envInventoryProperties"] = envInventoryProperties; result["vmpDepth"] = vmpDepth; result["vmpNodes"] = vmpNodes; result["vmpProperties"] = vmpProperties; result["vmpTypedArrayBytes"] = vmpTypedMiB; result["vmpMaxActive"] = vmpMaxActive; result["streamPort"] = tcpPort; result["nativeWindowSeconds"] = nativeWindow; return result;
         }
         void ApplyConfigurationDocument(Dictionary<string, object> rawOptions, Dictionary<string, object> displayPlan) {
             var options = displayPlan ?? rawOptions;

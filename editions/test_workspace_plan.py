@@ -118,6 +118,14 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.plan(request)
 
+    def test_commit_backed_low_physical_host_preflight(self):
+        directory = self.root / 'commit-backed-new'
+        capacity = dict(self.capacity, availableMemoryBytes=2 * w.GIB + 512 * 1024 * 1024, availableCommitBytes=12 * w.GIB)
+        value = w.init_host(directory, self.source, 'community', 1, probe=lambda _: capacity, owners=lambda: [])
+        self.assertEqual(value['resources']['availableCommitBytes'], 12 * w.GIB)
+        low = self.root / 'commit-backed-low'
+        with self.assertRaises(ValueError):
+            w.init_host(low, self.source, 'community', 1, probe=lambda _: dict(capacity, availableMemoryBytes=1536 * 1024 * 1024), owners=lambda: [])
     def test_legacy_host_cache_source_edition_and_writable_links(self):
         directory = self.root / 'legacy'
         directory.mkdir()

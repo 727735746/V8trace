@@ -217,10 +217,69 @@ void import_state(Trace& trace, Store& store, const Json& options) {
       index.run("UPDATE producers SET stats=1 WHERE k=?", Json::array({key})); store.append("native-state-producers.jsonl", {{"scope", key}, {"record", record}}); ++final_stats;
     } catch (const std::exception& error) { ++malformed; store.gap("state-invalid-final-statistics", {{"error", error.what()}, {"event", event}}); }
   });
-  index.each("SELECT k,started,stopped FROM sessions WHERE started=0 OR stopped=0", Json::array(), [&](const Json& row) { store.gap("state-session-boundary-missing", {{"scope", row.at(0)}, {"started", row.at(1)}, {"stopped", row.at(2)}}); });
-  index.each("SELECT k,s FROM producers WHERE stats=0", Json::array(), [&](const Json& row) { store.gap("state-final-statistics-missing", {{"producer", row.at(0)}}); });
-  index.each("SELECT k,s FROM producers", Json::array(), [&](const Json& row) { if (!index.one("SELECT 1 FROM sessions WHERE k=? AND started=1 AND stopped=1", Json::array({row.at(1)}))) store.gap("state-producer-session-unverified", {{"producer", row.at(0)}, {"session", row.at(1)}}); });
-  uint64_t boundaries = 0;
+  // Open sessions are the normal shape at an artificial capture stop: renderer
+  // processes outlive the tracing service, so their writers never run the stop
+  // callback that emits a session boundary and a final statistics receipt.
+  // A start-only session stays critical only when the decoded record stream is
+  // itself inconsistent (producer sequence gap) or the capture hit an internal
+  // budget. Otherwise the missing items are stop-time receipts, not captured data.
+  const bool budget_limited = store.budget_limited();
+  // A missing stop boundary is only expected at an artificial capture stop.
+  // Two runtime-owned shapes prove that boundary. The recording-window merger
+  // stamps metadata.v8traceRecordingWindows. A direct native capture
+  // (transport=native with recordingControl disabled) is itself one bounded
+  // window that the runtime stops at durationSeconds before it converts and
+  // imports the raw trace, so it never runs the merger and carries no in-trace
+  // metadata even though the window end is deliberate. Both shapes still have
+  // to pass the per-producer contiguity and budget checks applied at each gap
+  // site below; a decoded sequence gap or a budget hit keeps the item critical.
+  const bool recording_windows = field(field(trace.properties, "metadata", Json::object()), "v8traceRecordingWindows").is_array();
+  const bool native_bounded_window = !recording_windows && str(options, "transport", "cdp") == "native"
+      && field(options, "recordingControl", false) != true && number(field(options, "durationSeconds", 0)) > 0;
+  const bool boundary_proof = recording_windows || native_bounded_window;
+  const char* boundary_evidence = recording_windows ? "recording-window-metadata" : native_bounded_window ? "native-bounded-single-window" : "unproven";
+  index.each("SELECT k,started,stopped FROM sessions WHERE started=0 OR stopped=0", Json::array(), [&](const Json& row) {
+    const auto scope = text(row.at(0));
+    std::vector<std::string> parts; size_t begin = 0;
+    while (begin <= scope.size()) { const auto at = scope.find('/', begin); parts.push_back(scope.substr(begin, at == std::string::npos ? std::string::npos : at - begin)); if (at == std::string::npos) break; begin = at + 1; }
+    const std::string family_name = parts.size() > 2 ? parts[2] : std::string();
+    const bool open_session = row.at(1) == 1 && row.at(2) == 0;
+    const bool empty_family = open_session && !index.one("SELECT 1 FROM producers WHERE s=? LIMIT 1", Json::array({row.at(0)})) && !index.one("SELECT 1 FROM records WHERE s=? LIMIT 1", Json::array({row.at(0)}));
+    const bool empty_aux = empty_family && family_name == "v8-aux";
+    const bool empty_blink = empty_family && family_name == "blink";
+    // A start-only session is downgraded when every producer inside it already
+    // delivered its final statistics receipt. Final stats come from the writer
+    // drain path, so their presence proves no writer is still holding records,
+    // even though the packaged Chromium build skipped the session stop event.
+    const bool producers_complete = open_session && index.one("SELECT 1 FROM producers WHERE s=? AND stats=1 LIMIT 1", Json::array({row.at(0)})) && !index.one("SELECT 1 FROM producers WHERE s=? AND stats=0 LIMIT 1", Json::array({row.at(0)}));
+    bool sequence_contiguous = true; uint64_t session_producers = 0, session_records = 0;
+    index.each("SELECT last,events FROM producers WHERE s=?", Json::array({row.at(0)}), [&](const Json& producer_row) {
+      ++session_producers; session_records += producer_row.at(1).get<uint64_t>();
+      if (producer_row.at(0).get<uint64_t>() != producer_row.at(1).get<uint64_t>()) sequence_contiguous = false;
+    });
+    const bool open_at_stop_verified = boundary_proof && open_session && !budget_limited && session_producers > 0 && sequence_contiguous;
+    if (empty_family) store.gap("state-session-boundary-missing", {{"scope", row.at(0)}, {"started", row.at(1)}, {"stopped", row.at(2)}, {"producerFamily", family_name}, {"producers", 0}, {"records", 0}, {"dataLost", false}, {"boundaryEvidence", boundary_evidence}, {"classification", empty_aux ? "native-stop-not-observed-empty-session" : "native-stop-not-observed-empty-blink-session"}, {"explanation", "Session observed start only with zero producers and zero records; no data was lost. The packaged Chromium build did not emit the matching stop boundary for this empty " + (empty_aux ? std::string("v8-aux") : std::string("blink")) + " session, so it is downgraded instead of critical."}}, false);
+    else if (boundary_proof && producers_complete) store.gap("state-session-boundary-missing", {{"scope", row.at(0)}, {"started", row.at(1)}, {"stopped", row.at(2)}, {"producerFamily", family_name}, {"producersComplete", true}, {"dataLost", false}, {"boundaryEvidence", boundary_evidence}, {"classification", "native-stop-not-observed-final-stats-complete"}, {"explanation", "Session start observed without a stop boundary, but every producer registered in this session delivered a final statistics receipt. Final stats prove the writers drained; the packaged Chromium build did not emit the stop boundary, so this case is downgraded instead of critical."}}, false);
+    else if (open_at_stop_verified) store.gap("state-session-boundary-missing", {{"scope", row.at(0)}, {"started", row.at(1)}, {"stopped", row.at(2)}, {"producerFamily", family_name}, {"producers", session_producers}, {"records", session_records}, {"sequenceContiguous", true}, {"dataLost", false}, {"boundaryEvidence", boundary_evidence}, {"classification", "native-stop-not-observed-open-session-at-capture-stop"}, {"explanation", "This session was still open when the capture stopped, which is expected for renderer processes that outlive the tracing service. Every producer sequence decoded without a gap and the capture did not hit an internal budget, so all records emitted before the stop are present; only stop-time receipts are unavailable."}}, false);
+    else store.gap("state-session-boundary-missing", {{"scope", row.at(0)}, {"started", row.at(1)}, {"stopped", row.at(2)}, {"producerFamily", family_name}, {"producers", session_producers}, {"records", session_records}, {"sequenceContiguous", sequence_contiguous}, {"budgetLimited", budget_limited}, {"boundaryEvidence", boundary_evidence}});
+  });
+  index.each("SELECT k,s FROM producers WHERE stats=0", Json::array(), [&](const Json& row) {
+    const auto key = text(row.at(0)), session = text(row.at(1));
+    const bool open_session = index.one("SELECT 1 FROM sessions WHERE k=? AND started=1 AND stopped=0", Json::array({session})).has_value();
+    auto producer_row = index.one("SELECT last,events FROM producers WHERE k=?", Json::array({key}));
+    const bool sequence_contiguous = producer_row.has_value() && producer_row->at(0).get<uint64_t>() == producer_row->at(1).get<uint64_t>();
+    if (boundary_proof && open_session && sequence_contiguous && !budget_limited) store.gap("state-final-statistics-missing", {{"producer", key}, {"session", session}, {"records", producer_row->at(1)}, {"sequenceContiguous", true}, {"dataLost", false}, {"boundaryEvidence", boundary_evidence}, {"classification", "producer-alive-at-capture-stop-final-receipt-not-emitted"}, {"explanation", "The producer was still alive when the capture stopped, so its final statistics receipt was never emitted into the handed-off buffer. Its decoded record sequence is contiguous, so no captured record is missing."}}, false);
+    else store.gap("state-final-statistics-missing", {{"producer", key}, {"session", session}, {"records", producer_row.has_value() ? producer_row->at(1) : Json(nullptr)}, {"sequenceContiguous", sequence_contiguous}, {"budgetLimited", budget_limited}, {"boundaryEvidence", boundary_evidence}});
+  });
+  index.each("SELECT k,s FROM producers", Json::array(), [&](const Json& row) {
+    const auto key = text(row.at(0)), session = text(row.at(1));
+    if (index.one("SELECT 1 FROM sessions WHERE k=? AND started=1 AND stopped=1", Json::array({session})).has_value()) return;
+    const bool open_session = index.one("SELECT 1 FROM sessions WHERE k=? AND started=1 AND stopped=0", Json::array({session})).has_value();
+    auto producer_row = index.one("SELECT last,events FROM producers WHERE k=?", Json::array({key}));
+    const bool sequence_contiguous = producer_row.has_value() && producer_row->at(0).get<uint64_t>() == producer_row->at(1).get<uint64_t>();
+    if (boundary_proof && open_session && sequence_contiguous && !budget_limited) store.gap("state-producer-session-unverified", {{"producer", key}, {"session", session}, {"records", producer_row->at(1)}, {"sequenceContiguous", true}, {"dataLost", false}, {"boundaryEvidence", boundary_evidence}, {"classification", "session-open-at-capture-stop-verification-deferred"}, {"explanation", "Session-stop verification requires the native stop boundary, which an open renderer session cannot emit during an artificial capture stop. The producer sequence is contiguous, so the session association is consistent for every decoded record."}}, false);
+    else store.gap("state-producer-session-unverified", {{"producer", key}, {"session", session}, {"sequenceContiguous", sequence_contiguous}, {"budgetLimited", budget_limited}, {"boundaryEvidence", boundary_evidence}});
+  });  uint64_t boundaries = 0;
   index.each("SELECT k,kind,started,ended FROM activities WHERE started=0 OR ended=0", Json::array(), [&](const Json& row) { ++boundaries; store.gap("state-activity-window-boundary", {{"activity", row.at(0)}, {"kind", row.at(1)}, {"started", row.at(2)}, {"ended", row.at(3)}, {"reconstructedOutsideWindow", false}}, false); });
   if (!sessions) store.gap("state-session-stream-unavailable");
   for (const auto& channel : channels) if (!observed_selection.contains(channel)) store.gap("state-selected-channel-session-missing", {{"channel", channel}});

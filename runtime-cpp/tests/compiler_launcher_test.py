@@ -24,6 +24,16 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(module.normalize_line('错误 C1000: 文件\n'.encode('utf-8'), ['注意: 包含文件: ']),
                          '错误 C1000: 文件\n'.encode('utf-8'))
 
+    def test_mojibake_prefix_file_is_repaired(self):
+        original = '注意: 包含文件:  '
+        mojibake = original.encode('utf-8').decode('cp936')
+        with tempfile.TemporaryDirectory(prefix='v8trace-launcher-prefix-') as temporary:
+            prefix = Path(temporary) / 'prefix.txt'
+            prefix.write_text(mojibake + '\n' + mojibake + '\n', 'utf-8')
+            prefixes = module.load_prefixes(prefix)
+            self.assertIn(original, prefixes)
+            self.assertEqual(module.normalize_line((original + 'X.h\n').encode('utf-8'), prefixes),
+                             'V8TRACE_INCLUDE: X.h\n'.encode('utf-8'))
     def test_diagnostic_is_not_include(self):
         text = 'source.cpp(10): error: 注意: 包含文件:  X.h\r\n'
         self.assertEqual(module.normalize_line(text.encode('utf-8'), ['注意: 包含文件:  ']), text.encode('utf-8'))

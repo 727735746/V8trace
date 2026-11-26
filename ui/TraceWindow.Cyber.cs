@@ -78,7 +78,11 @@ namespace V8Trace {
             var edit = control as TextBoxBase; if (edit != null) edit.BorderStyle = BorderStyle.FixedSingle;
             var choice = control as ComboBox; if (choice != null && choice.DropDownStyle == ComboBoxStyle.DropDownList) { choice.FlatStyle = FlatStyle.Flat; choice.DrawMode = DrawMode.OwnerDrawFixed; choice.ItemHeight = Math.Max(20, choice.Font.Height + 4); choice.DrawItem -= DrawChoice; choice.DrawItem += DrawChoice; }
             var rich = control as RichTextBox; if (rich != null) rich.BorderStyle = BorderStyle.None;
-            var check = control as CheckBox; if (check != null) { check.FlatStyle = FlatStyle.Flat; check.BackColor = Color.Transparent; }
+            var check = control as CheckBox;
+            if (check != null) {
+                if (check is ThemeMotionCheckBox) { check.FlatStyle = FlatStyle.Flat; check.BackColor = Surface; }
+                else { check.FlatStyle = FlatStyle.Standard; check.BackColor = Color.Transparent; check.ForeColor = Text; }
+            }
             var grid = control as DataGridView;
             if (grid != null) {
                 grid.EnableHeadersVisualStyles = false; grid.BackgroundColor = Surface; grid.BorderStyle = BorderStyle.None;
@@ -88,7 +92,9 @@ namespace V8Trace {
                 grid.ColumnHeadersDefaultCellStyle.Font = control.Font;
                 grid.DefaultCellStyle.BackColor = Surface; grid.DefaultCellStyle.ForeColor = Text;
                 grid.DefaultCellStyle.SelectionBackColor = Selection; grid.DefaultCellStyle.SelectionForeColor = Readable(Text, Selection);
-                grid.AlternatingRowsDefaultCellStyle.BackColor = Blend(Surface, Background, 0.4); grid.RowTemplate.Height = 30;
+                grid.AlternatingRowsDefaultCellStyle.BackColor = Blend(Surface, Background, 0.4);
+                grid.RowTemplate.Height = grid.Name == "LogTable" ? TraceWindow.LogRowHeight(grid) : 30;
+                if (grid.Name == "LogTable") foreach (DataGridViewRow row in grid.Rows) row.Height = grid.RowTemplate.Height;
                 foreach (DataGridViewRow row in grid.Rows) { row.DefaultCellStyle.ForeColor = Color.Empty; row.DefaultCellStyle.BackColor = Color.Empty; }
             }
             var tabs = control as TabControl;
@@ -168,6 +174,7 @@ namespace V8Trace {
     }
     public sealed class ThemeMotionCheckBox : CheckBox {
         string stateText = "已开启";
+        bool hover, pressed;
         public string StateText { get { return stateText; } set { if (stateText != value) { stateText = value; Invalidate(); } } }
         public ThemeMotionCheckBox() {
             AutoSize = false; AutoCheck = true; ThreeState = false; Cursor = Cursors.Hand;
@@ -175,21 +182,59 @@ namespace V8Trace {
         }
         protected override void OnCheckedChanged(EventArgs args) { base.OnCheckedChanged(args); Invalidate(); }
         protected override void OnPaint(PaintEventArgs args) {
-            args.Graphics.Clear(CyberPalette.Surface);
+            var background = BackColor != Color.Transparent ? BackColor : (Parent != null && Parent.BackColor != Color.Transparent ? Parent.BackColor : CyberPalette.Surface);
+            args.Graphics.Clear(background);
             args.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            int edge = Math.Max(17, Font.Height), top = (Height - edge) / 2;
-            var box = new Rectangle(2, top, edge, edge);
-            using (var brush = new SolidBrush(Checked ? CyberPalette.Primary : CyberPalette.Input)) args.Graphics.FillRectangle(brush, box);
-            using (var pen = new Pen(Checked ? CyberPalette.Primary : CyberPalette.Muted, 1.5F)) args.Graphics.DrawRectangle(pen, box);
-            if (Checked) using (var pen = new Pen(CyberPalette.ButtonText(CyberPalette.Primary), 2.2F)) {
+            var enabled = Enabled;
+            var checkedNow = Checked;
+            var lockedChecked = checkedNow && !enabled;
+            var accent = enabled ? CyberPalette.Cyan : CyberPalette.Muted;
+            int edge = Math.Max(26, Font.Height + 8), top = Math.Max(1, (Height - edge) / 2);
+            var box = new Rectangle(3, top, edge, edge);
+            var idleFill = CyberPalette.Blend(CyberPalette.Input, CyberPalette.Text, 0.44);
+            var lockedFill = CyberPalette.Blend(CyberPalette.Input, CyberPalette.Muted, 0.62);
+            using (var brush = new SolidBrush(checkedNow && enabled ? accent : (lockedChecked ? lockedFill : idleFill))) args.Graphics.FillRectangle(brush, box);
+            var borderColor = checkedNow && enabled ? accent : (lockedChecked ? CyberPalette.Blend(CyberPalette.Muted, CyberPalette.Cyan, 0.30F) : (enabled ? CyberPalette.Blend(CyberPalette.Text, CyberPalette.Cyan, hover ? 0.88F : 0.66F) : CyberPalette.Muted));
+            using (var pen = new Pen(borderColor, checkedNow && enabled ? 2.8F : (lockedChecked ? 1.8F : (enabled ? (pressed ? 3.2F : (hover ? 2.8F : 2.4F)) : 1.2F)))) args.Graphics.DrawRectangle(pen, box);
+            if (checkedNow && enabled) using (var ring = new Pen(Color.FromArgb(220, CyberPalette.Cyan), 2.0F)) args.Graphics.DrawRectangle(ring, new Rectangle(box.Left - 3, box.Top - 3, box.Width + 6, box.Height + 6));
+            else if (enabled && hover) using (var glow = new Pen(Color.FromArgb(150, CyberPalette.Cyan), 1.2F)) args.Graphics.DrawRectangle(glow, new Rectangle(box.Left - 3, box.Top - 3, box.Width + 6, box.Height + 6));
+            if (pressed && enabled) {
+                using (var press = new SolidBrush(Color.FromArgb(96, CyberPalette.Cyan))) args.Graphics.FillRectangle(press, box);
+                using (var pressRing = new Pen(Color.FromArgb(255, CyberPalette.Cyan), 3.4F)) args.Graphics.DrawRectangle(pressRing, new Rectangle(box.Left - 3, box.Top - 3, box.Width + 6, box.Height + 6));
+            }
+            if (checkedNow) using (var pen = new Pen(enabled ? CyberPalette.ButtonText(CyberPalette.Cyan) : CyberPalette.Muted, Math.Max(2.2F, edge / 6F))) {
                 pen.StartCap = pen.EndCap = LineCap.Round;
                 args.Graphics.DrawLines(pen, new[] { new PointF(box.Left + edge * 0.23F, box.Top + edge * 0.52F), new PointF(box.Left + edge * 0.44F, box.Top + edge * 0.73F), new PointF(box.Left + edge * 0.79F, box.Top + edge * 0.27F) });
+            } else if (enabled) {
+                var inset = edge * 0.22F;
+                using (var socket = new SolidBrush(CyberPalette.Blend(CyberPalette.Input, CyberPalette.Text, 0.34F))) args.Graphics.FillRectangle(socket, box.Left + inset, box.Top + inset, edge - inset * 2, edge - inset * 2);
+                using (var socketEdge = new Pen(CyberPalette.Blend(CyberPalette.Input, CyberPalette.Text, 0.62F), 1.6F)) args.Graphics.DrawRectangle(socketEdge, box.Left + inset, box.Top + inset, edge - inset * 2, edge - inset * 2);
+            } else {
+                // A disabled switch shows an empty dashed socket plus its StateText,
+                // never an X mark: an X reads as "failed" instead of "not selectable".
+                using (var dash = new Pen(CyberPalette.Muted, 1.6F) { DashStyle = DashStyle.Dash }) {
+                    args.Graphics.DrawRectangle(dash, box.Left + 3, box.Top + 3, Math.Max(1, box.Width - 7), Math.Max(1, box.Height - 7));
+                }
             }
-            int statusWidth = TextRenderer.MeasureText(stateText, Font).Width + 4, textLeft = edge + 10;
-            TextRenderer.DrawText(args.Graphics, Text, Font, new Rectangle(textLeft, 0, Math.Max(0, Width - textLeft - statusWidth - 6), Height), CyberPalette.Text, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-            TextRenderer.DrawText(args.Graphics, stateText, Font, new Rectangle(Width - statusWidth - 2, 0, statusWidth, Height), Checked ? CyberPalette.Cyan : CyberPalette.Muted, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
-            if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(args.Graphics, new Rectangle(0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1)), CyberPalette.Cyan, CyberPalette.Surface);
+            if (lockedChecked) {
+                var badge = new Rectangle(box.Right - 7, box.Top - 6, 10, 10);
+                using (var body = new SolidBrush(CyberPalette.Blend(CyberPalette.Input, CyberPalette.Muted, 0.82F))) args.Graphics.FillRectangle(body, badge.Left, badge.Top + 4, badge.Width, badge.Height - 4);
+                using (var shackle = new Pen(CyberPalette.Muted, 1.4F)) args.Graphics.DrawArc(shackle, badge.Left + 2, badge.Top, badge.Width - 4, 7, 180, 180);
+            }
+            var statusLabel = lockedChecked ? "锁定" : stateText;
+            int statusWidth = TextRenderer.MeasureText(statusLabel, Font).Width + 6, textLeft = edge + 10;
+            var statusColor = checkedNow && enabled ? CyberPalette.Cyan : (enabled ? CyberPalette.Blend(CyberPalette.Text, CyberPalette.Cyan, 0.55F) : CyberPalette.Muted);
+            TextRenderer.DrawText(args.Graphics, Text, Font, new Rectangle(textLeft, 0, Math.Max(0, Width - textLeft - statusWidth - 6), Height), enabled ? CyberPalette.Text : CyberPalette.Muted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(args.Graphics, statusLabel, Font, new Rectangle(Width - statusWidth - 4, 0, statusWidth, Height), statusColor, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+            if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(args.Graphics, new Rectangle(0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1)), CyberPalette.Cyan, background);
         }
+        protected override void OnEnabledChanged(EventArgs args) { base.OnEnabledChanged(args); Cursor = Enabled ? Cursors.Hand : Cursors.Default; Invalidate(); }
+        protected override void OnTextChanged(EventArgs args) { base.OnTextChanged(args); Invalidate(); }
+        protected override void OnMouseEnter(EventArgs args) { base.OnMouseEnter(args); hover = true; Invalidate(); }
+        protected override void OnMouseLeave(EventArgs args) { base.OnMouseLeave(args); hover = false; Invalidate(); }
+        protected override void OnMouseDown(MouseEventArgs args) { base.OnMouseDown(args); if (args.Button == MouseButtons.Left) { pressed = true; Invalidate(); } }
+        protected override void OnMouseUp(MouseEventArgs args) { base.OnMouseUp(args); if (!pressed) return; pressed = false; Invalidate(); }
+        protected override void OnMouseCaptureChanged(EventArgs args) { base.OnMouseCaptureChanged(args); if (!pressed) return; pressed = false; Invalidate(); }
     }
     public sealed class CyberWorkspaceTabs : TabControl {
         public CyberWorkspaceTabs() { Appearance = TabAppearance.FlatButtons; ItemSize = new Size(1, 1); SizeMode = TabSizeMode.Fixed; Multiline = true; TabStop = false; }

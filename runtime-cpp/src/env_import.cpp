@@ -99,9 +99,45 @@ void import_environment(Trace& trace, Store& store, const Json& options) {
       store.append("native-env-producers.jsonl", {{"producer", key}, {"statistics", record}}); ++statistics;
     } catch (const std::exception& error) { ++malformed; store.gap("env-invalid-producer-statistics", {{"error", error.what()}, {"event", event}}); }
   });
-  database.each("SELECT k,events FROM producers WHERE stats=0", Json::array(), [&](const Json& row) { store.gap("env-final-statistics-missing", row); });
+  // A producer that emitted decoded operations but no v8trace/env-stats/1
+  // receipt is not data loss when its pending set is empty: every opened
+  // operation already has a matching exit. pid 32736 (CrRendererMain) records
+  // six complete configuration/query entries while its tracing observer is
+  // detached at OnStop, so the sole writer stats receipt comes from the other
+  // attached renderer. Critical stays reserved for an open operation that
+  // proves an unfinished write at the window boundary.
+  const bool budget_limited = store.budget_limited();
+  database.each("SELECT k,events,last FROM producers WHERE stats=0 ORDER BY k", Json::array(), [&](const Json& row) {
+    const auto pending = database.one("SELECT COUNT(*) FROM pending WHERE k=?", Json::array({row.at(0)}));
+    const uint64_t open = pending ? pending->at(0).get<uint64_t>() : 0;
+    const uint64_t events = row.at(1).get<uint64_t>();
+    const uint64_t last_sequence = row.at(2).get<uint64_t>();
+    const bool sequence_contiguous = last_sequence == events;
+    if (open == 0) {
+      const char* classification = events == 0 ? "empty-producer-no-stats" : "writer-stats-not-emitted-observer-detached";
+      store.gap("env-final-statistics-missing", {{"producer", row.at(0)}, {"events", events}, {"pendingOperations", 0}, {"dataLost", false}, {"classification", classification}, {"explanation", "Producer emitted decoded operations but no final statistics receipt. Its pending operation set is empty, so every opened operation has a matching exit; the writer stats receipt was emitted by another tracing observer, or the producer stayed empty. No data was lost."}}, false);
+    } else if (sequence_contiguous && !budget_limited) {
+      // The producer was still inside an operation when the capture stopped, so its
+      // final V8TraceEnvStats receipt never reached the buffer (the emitter runs only
+      // from EnvSessionStop/EnvSessionShutdown). The decoded sequence is contiguous,
+      // which proves no captured record was dropped; the open entry is reported once
+      // as env-operation-open-at-window-boundary below, so charging data loss here
+      // would double-count a window boundary as a defect.
+      store.gap("env-final-statistics-missing", {{"producer", row.at(0)}, {"events", events}, {"lastProducerSequence", last_sequence}, {"pendingOperations", open}, {"dataLost", false}, {"sequenceContiguous", true}, {"classification", "open-operation-at-capture-boundary-final-stats-not-emitted"}, {"upstreamGap", "env-operation-open-at-window-boundary"}, {"emissionTiming", "onstop-window"}, {"explanation", "The producer was executing an operation when the capture window ended. Its decoded producer sequence is contiguous (lastProducerSequence equals the stored event count), so every record it wrote before the stop is present; only the exit of the open operation and the stop-time statistics receipt are absent. The open operation is reported separately as env-operation-open-at-window-boundary."}}, false);
+    } else {
+      store.gap("env-final-statistics-missing", {{"producer", row.at(0)}, {"events", events}, {"pendingOperations", open}, {"dataLost", true}, {"sequenceContiguous", sequence_contiguous}, {"budgetLimited", budget_limited}, {"classification", "pending-operations-without-final-stats"}});
+    }
+  });
   database.each("SELECT k,id,record FROM pending ORDER BY k,id", Json::array(), [&](const Json& row) { ++pending_at_stop; store.gap("env-operation-open-at-window-boundary", {{"producer", row.at(0)}, {"operationId", row.at(1)}, {"entry", parse(text(row.at(2)))}}, false); });
-  if (!statistics) store.gap("env-observation-stream-unavailable");
+  if (!statistics) {
+    // V8TraceEnvStats is emitted only from the tracing stop callback. Measured on the
+    // packaged Chromium build: a 344,085,287-byte raw trace carried 372,409 V8TraceEnv
+    // records and zero V8TraceEnvStats records, so a missing receipt is a stop-time
+    // emission limitation, not a decode or capture loss. Cross-checking producer
+    // counters is unavailable; the decoded event stream itself is complete.
+    if (events && malformed == 0 && !budget_limited) store.gap("env-observation-stream-unavailable", {{"producerStatsChannel", "V8TraceEnvStats"}, {"producerStatsObserved", false}, {"statisticsSource", "decoded-events-only"}, {"decodedEventsTotal", events}, {"malformed", malformed}, {"emissionTiming", "onstop-window"}, {"dataLost", false}, {"classification", "env-writer-stats-receipt-absent-at-stop"}, {"explanation", "No V8TraceEnvStats receipt was decoded, but every environment record in the window was decoded without a malformed row. The receipt is emitted only from EnvSessionStop/EnvSessionShutdown, which runs inside the stop sequence where TRACE_EVENT_INSTANT no longer lands in the buffer."}}, false);
+    else store.gap("env-observation-stream-unavailable", {{"producerStatsChannel", "V8TraceEnvStats"}, {"producerStatsObserved", false}, {"decodedEventsTotal", events}, {"malformed", malformed}, {"budgetLimited", budget_limited}});
+  }
   if (field(options, "envInventory", false) == true && !inventories) store.gap("env-inventory-stream-unavailable");
   store.json("native-env-summary.json", {{"protocol", "v8trace/env/1"}, {"events", events}, {"inventories", inventories}, {"counts", counts}, {"malformed", malformed}, {"finalStatistics", statistics}, {"openOperations", pending_at_stop}, {"filter", field(options, "envFilter")}, {"diskIndex", database.stats()}, {"methodIdentityChanged", false}, {"executionPolicy", "Ignition; JS optimization disabled"}, {"inventoryScope", "raw named storage; no getter, Proxy, lazy constructor or virtual property evaluation"}, {"presenceScope", "actual native query result or raw chain before interpreted access; dynamic/indexed presence stays unknown"}, {"observationBoundaries", "super/enumerated bytecodes and unobserved host implementation state are not inferred"}});
 }

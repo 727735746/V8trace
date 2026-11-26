@@ -40,6 +40,11 @@ void require_professional(std::string_view feature) {
 void validate_browser_edition(const Json& descriptor) {
   // Descriptors predating edition separation belong to the existing full build.
   auto browser = str(descriptor, "edition", "professional");
-  if (browser != edition_id()) throw std::runtime_error("Browser edition mismatch: host=" + std::string(edition_id()) + ", browser=" + browser);
+  if (browser == edition_id()) return;
+  // A full/professional Chromium advertises a superset of the community channels, and the
+  // community host still rejects every professional-only capture option at build time, so this
+  // pairing cannot upgrade capabilities. The reverse direction stays rejected.
+  if (!professional_edition() && browser == "professional") return;
+  throw std::runtime_error("Browser edition mismatch: host=" + std::string(edition_id()) + ", browser=" + browser);
 }
 }

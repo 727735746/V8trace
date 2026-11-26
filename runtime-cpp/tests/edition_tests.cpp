@@ -60,9 +60,14 @@ int main() {
     auto spoof = input; spoof["edition"] = professional_edition() ? "community" : "professional";
     rejected([&] { validate_options(spoof, assets, false); }, "configuration never changes compiled edition");
     validate_browser_edition({{"edition", edition_id()}});
-    rejected([&] { validate_browser_edition({{"edition", professional_edition() ? "community" : "professional"}}); }, "browser pairing rejects opposite edition");
-    if (professional_edition()) validate_browser_edition(Json::object());
-    else rejected([&] { validate_browser_edition(Json::object()); }, "legacy full browser is not a community browser");
+    if (professional_edition()) {
+      rejected([&] { validate_browser_edition({{"edition", "community"}}); }, "professional host rejects community browser");
+      validate_browser_edition(Json::object());
+    } else {
+      validate_browser_edition({{"edition", "professional"}});
+      validate_browser_edition(Json::object());
+      check(edition_blocked_options({{"opcode", true}}).size() == 1, "superset browser never unlocks professional options");
+    }
     std::cout << "edition " << edition_id() << ": " << checks << " checks passed\n";
     return 0;
   } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

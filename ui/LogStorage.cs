@@ -11,13 +11,13 @@ using System.Web.Script.Serialization;
 namespace V8Trace {
     public sealed class LogStorageItem {
         public string Path, Name, State, Stamp;
-        public bool Directory, CanClean, SizeKnown;
+        public bool Directory, CanClean, SizeKnown, Nested, ProgramLike, NestedVcs, ReservedEntries;
         public long Bytes;
         public DateTime ModifiedUtc;
     }
     public sealed class LogStorageSnapshot {
         public string Root, Warning;
-        public bool Truncated;
+        public bool Truncated, Expanded;
         public readonly List<LogStorageItem> Items = new List<LogStorageItem>();
         public long KnownBytes { get { return Items.Where(x => x.SizeKnown).Sum(x => x.Bytes); } }
     }
@@ -48,6 +48,14 @@ namespace V8Trace {
             return String.Equals(path, parent, StringComparison.OrdinalIgnoreCase) || path.StartsWith(parent.TrimEnd('\\', '/') + System.IO.Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
         }
         static bool Overlaps(string left, string right) { return Within(left, right) || Within(right, left); }
+        static bool ExpansionAllowed(string root) {
+            // Walking a locked root is bounded, but never crawl the OS tree.
+            foreach (var folder in new[] { Environment.SpecialFolder.Windows, Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.System }) {
+                var value = Environment.GetFolderPath(folder);
+                if (!String.IsNullOrEmpty(value) && Within(root, value)) return false;
+            }
+            return !String.Equals(root, System.IO.Path.GetPathRoot(root), StringComparison.OrdinalIgnoreCase);
+        }
         static void NoLinks(string path) {
             for (var current = Canonical(path); !String.IsNullOrEmpty(current); current = System.IO.Path.GetDirectoryName(current)) {
                 if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) throw new IOException("链接或重解析路径保持原样：" + current);
@@ -55,26 +63,251 @@ namespace V8Trace {
             }
         }
         static bool Project(string directory) {
-            return System.IO.Directory.Exists(System.IO.Path.Combine(directory, ".git")) || projectFiles.Any(name => File.Exists(System.IO.Path.Combine(directory, name))) ||
-                System.IO.Directory.EnumerateFiles(directory).Any(ProgramContent);
+            // A log directory is only treated as source/build data when it is itself a
+            // project or build root. A stray .ps1/.cs/.dll captured inside a log folder
+            // must not lock the whole subtree: individual program files are still
+            // rejected by Inspect(), which keeps them visible and protected one by one.
+            return System.IO.Directory.Exists(System.IO.Path.Combine(directory, ".git")) ||
+                projectFiles.Any(name => File.Exists(System.IO.Path.Combine(directory, name))) ||
+                System.IO.Directory.Exists(System.IO.Path.Combine(directory, "CMakeFiles")) ||
+                System.IO.Directory.Exists(System.IO.Path.Combine(directory, "node_modules"));
         }
-        static bool ProgramContent(string path) { return new[] { ".exe", ".dll", ".sys", ".sln", ".csproj", ".vcxproj", ".cpp", ".cc", ".h", ".cs", ".ps1", ".cmd", ".bat" }.Contains(System.IO.Path.GetExtension(path), StringComparer.OrdinalIgnoreCase); }
-        void Guard(string root) {
-            root = Canonical(root); NoLinks(root);
-            if (!System.IO.Directory.Exists(root)) throw new IOException("日志目录不存在，或当前账户没有读取权限。");
-            if (String.Equals(root, System.IO.Path.GetPathRoot(root), StringComparison.OrdinalIgnoreCase) || Within(installation, root)) throw new IOException("此目录属于磁盘根或软件上级目录，仅供浏览，清理操作已锁定。");
+        static bool SourceRoot(string directory) {
+            return System.IO.Directory.Exists(System.IO.Path.Combine(directory, ".git")) || projectFiles.Any(name => File.Exists(System.IO.Path.Combine(directory, name)));
+        }
+        // A directory is inside a source/project tree when it is itself a project root or
+        // sits under one. Log/capture/build containers are cut-outs: selecting one of them
+        // (or a child of one) must not re-enable source-level protection, otherwise a stray
+        // .exe/.cs copy inside a capture folder locks the whole folder from cleanup.
+        static readonly string[] containmentSegments = { "logs", "log", "captures", "capture", "evidence", "archive", "traces", "sessions", "profiles", "dist", "build", "out", "bin", "obj", ".cache", "artifacts", "tmp", "temp" };
+        static bool ContainmentSegment(string name) {
+            return name.Length > 0 && containmentSegments.Contains(name, StringComparer.OrdinalIgnoreCase);
+        }
+        static bool SourceScope(string directory) {
+            directory = Canonical(directory);
+            for (var current = directory; !String.IsNullOrEmpty(current); current = System.IO.Path.GetDirectoryName(current)) {
+                var name = System.IO.Path.GetFileName(current);
+                if (ContainmentSegment(name)) return false;
+                if (SourceRoot(current)) return true;
+                var parent = System.IO.Path.GetDirectoryName(current);
+                if (String.IsNullOrEmpty(parent) || String.Equals(parent, current, StringComparison.OrdinalIgnoreCase)) break;
+            }
+            return false;
+        }        static bool ProgramContent(string path) { return new[] { ".exe", ".dll", ".sys", ".sln", ".csproj", ".vcxproj", ".cpp", ".cc", ".h", ".cs", ".ps1", ".cmd", ".bat", ".gitignore", ".gitattributes", ".gitmodules", ".gitkeep" }.Contains(System.IO.Path.GetExtension(path), StringComparer.OrdinalIgnoreCase); }
+        static bool VcsSegment(string name) {
+            return String.Equals(name, ".git", StringComparison.OrdinalIgnoreCase) || String.Equals(name, ".svn", StringComparison.OrdinalIgnoreCase) || String.Equals(name, ".hg", StringComparison.OrdinalIgnoreCase);
+        }
+        public static bool VcsMetadata(string path) {
+            return VcsSegment(System.IO.Path.GetFileName(Canonical(path)));
+        }
+        public static bool InVcsMetadata(string path) {
+            var current = Canonical(path);
+            while (!String.IsNullOrEmpty(current)) {
+                if (VcsSegment(System.IO.Path.GetFileName(current))) return true;
+                var parent = System.IO.Path.GetDirectoryName(current);
+                if (String.IsNullOrEmpty(parent) || String.Equals(parent, current, StringComparison.OrdinalIgnoreCase)) break;
+                current = parent;
+            }
+            return false;
+        }
+        static readonly string[] cleanableContainers = { "logs", "log", "captures", "capture", "traces", "trace", "evidence", "archive", "sessions", "profiles", "dumps", "dump", "reports", "exports" }; static bool CleanableContainer(string name) { return name.Length > 0 && cleanableContainers.Contains(name, StringComparer.OrdinalIgnoreCase); } static bool HasCleanableContainer(string relative) { return relative.Split(new[] { System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries).Any(CleanableContainer); }         static readonly string[] disposableSegments = { "logs", "log", "captures", "capture", "traces", "trace", "evidence", "archive", "sessions", "profiles", "dumps", "dump", "reports", "exports", "work", "buildcache", "dist", "build", "out", "tmp", "temp", ".cache", "artifacts" };
+        // Directories below a log / capture / build-output container carry copied .git data.
+        // That copy must not lock the whole folder: only the .git entry itself stays reserved.
+        static bool DisposableScope(string directory) {
+            directory = Canonical(directory);
+            for (var current = directory; !String.IsNullOrEmpty(current); current = System.IO.Path.GetDirectoryName(current)) {
+                var name = System.IO.Path.GetFileName(current);
+                if (name.Length > 0 && disposableSegments.Contains(name, StringComparer.OrdinalIgnoreCase)) return true;
+                var parent = System.IO.Path.GetDirectoryName(current);
+                if (String.IsNullOrEmpty(parent) || String.Equals(parent, current, StringComparison.OrdinalIgnoreCase)) break;
+            }
+            return false;
+        }
+        bool BrowseOnlyRoot(string root) {
+            root = Canonical(root);
+            if (String.Equals(root, System.IO.Path.GetPathRoot(root), StringComparison.OrdinalIgnoreCase)) return true;
+            var install = Canonical(installation);
+            if (String.Equals(root, install, StringComparison.OrdinalIgnoreCase)) return true; // Only the installation root itself, its parents, drive roots and system folders are read-only.
+            // Everything below the installation may be managed: work\, buildcache\, dist\, logs\ and
+            // capture folders are the user's own artefacts, not application payload.
+            if (Within(root, install)) return false; if (Within(install, root)) return true;
+            var tempRoot = Canonical(System.IO.Path.GetTempPath()); if (String.Equals(root, tempRoot, StringComparison.OrdinalIgnoreCase)) return true; if (Within(tempRoot, root)) return true;
             var special = new[] { Environment.SpecialFolder.UserProfile, Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.MyDocuments,
                 Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolder.ApplicationData, Environment.SpecialFolder.Windows,
                 Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.System };
             foreach (var folder in special) {
                 var value = Environment.GetFolderPath(folder);
-                if (!String.IsNullOrEmpty(value) && String.Equals(root, Canonical(value), StringComparison.OrdinalIgnoreCase)) throw new IOException("系统或个人主目录仅供浏览，请选择其中具体的日志子目录。");
+                if (!String.IsNullOrEmpty(value) && String.Equals(root, Canonical(value), StringComparison.OrdinalIgnoreCase)) return true;
             }
             foreach (var folder in new[] { Environment.SpecialFolder.Windows, Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.System }) {
                 var value = Environment.GetFolderPath(folder);
-                if (!String.IsNullOrEmpty(value) && Within(root, value)) throw new IOException("系统与程序安装目录保持原样，请选择独立的日志目录。");
+                if (!String.IsNullOrEmpty(value) && Within(root, value)) return true;
             }
-            if (String.Equals(root, Canonical(System.IO.Path.GetTempPath()), StringComparison.OrdinalIgnoreCase) || Project(root)) throw new IOException("临时目录根或工程目录仅供浏览，请选择具体日志子目录。");
+            return false;
+        }
+        void Guard(string root) {
+            root = Canonical(root); NoLinks(root);
+            if (!System.IO.Directory.Exists(root)) throw new IOException("日志目录不存在，或当前账户没有读取权限。");
+            if (InVcsMetadata(root)) throw new IOException("版本库元数据目录仅供浏览，清理操作已锁定。");
+            if (BrowseOnlyRoot(root)) throw new IOException("此目录属于磁盘根、系统目录或软件上级目录，仅供浏览，清理操作已锁定。");
+        }
+        public static string RootLockReason(string installationRoot, string root) {
+            try { var probe = new LogStorage(installationRoot, System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8trace-root-probe.jsonl")); probe.Guard(root); return null; }
+            catch (Exception error) { return error.Message; }
+        }
+        static string RootLockedState(string warning) {
+            var reason = (warning ?? "").Trim();
+            if (reason.Length == 0) reason = "当前目录受保护，仅可浏览。";
+            return "根目录受保护 · " + reason;
+        }
+        static List<string> ChildCandidates(string root) {
+            var found = new List<string>();
+            foreach (var name in new[] { "logs", "captures", "capture", "evidence", "archive" }) {
+                var path = System.IO.Path.Combine(root, name);
+                if (System.IO.Directory.Exists(path)) found.Add(path);
+            }
+            try {
+                foreach (var path in System.IO.Directory.EnumerateDirectories(root).OrderBy(value => value, StringComparer.OrdinalIgnoreCase)) {
+                    var name = System.IO.Path.GetFileName(path);
+                    if (name.IndexOf("log", StringComparison.OrdinalIgnoreCase) < 0 && name.IndexOf("capture", StringComparison.OrdinalIgnoreCase) < 0 && name.IndexOf("evidence", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    if (!found.Any(item => String.Equals(item, path, StringComparison.OrdinalIgnoreCase))) found.Add(path);
+                }
+            } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            return found;
+        }
+        public static string SuggestChild(string installationRoot, string root) {
+            try {
+                root = Canonical(root);
+                if (RootLockReason(installationRoot, root) == null) return null;
+                foreach (var candidate in ChildCandidates(root)) if (RootLockReason(installationRoot, candidate) == null) return candidate;
+            } catch (Exception) { }
+            return null;
+        }
+        public static string HopTarget(string installationRoot, string root) {
+            root = Canonical(root);
+            bool locked;
+            try { var probe = new LogStorage(installationRoot, System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8trace-hop-probe.jsonl")); probe.Guard(root); locked = false; }
+            catch (Exception) { locked = true; }
+            if (!locked && !SourceRoot(root)) return null;
+            foreach (var candidate in ChildCandidates(root)) if (RootLockReason(installationRoot, candidate) == null) return candidate;
+            return null;
+        }
+        public static string SuggestCleanableChild(string installationRoot, string root, IEnumerable<string> protectedPaths, CancellationToken stop) {
+            try {
+                root = Canonical(root);
+                if (!System.IO.Directory.Exists(root)) return null;
+                var probe = new LogStorage(installationRoot, System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8trace-child-probe.jsonl"));
+                var protectedList = probe.Protected(protectedPaths); var strictPrograms = SourceScope(root);
+                string best = null; var bestDepth = Int32.MaxValue; var bestCount = 0;
+                var pending = new Queue<KeyValuePair<string, int>>();
+                pending.Enqueue(new KeyValuePair<string, int>(root, 0));
+                var visited = 0;
+                while (pending.Count > 0 && visited < 400) {
+                    stop.ThrowIfCancellationRequested();
+                    var current = pending.Dequeue();
+                    if (current.Value >= 3) continue;
+                    List<string> children;
+                    try { children = System.IO.Directory.EnumerateDirectories(current.Key).OrderBy(value => value, StringComparer.OrdinalIgnoreCase).ToList(); }
+                    catch (Exception) { continue; }
+                    foreach (var child in children) {
+                        stop.ThrowIfCancellationRequested();
+                        if (++visited > 400) break;
+                        FileAttributes flags;
+                        try { flags = File.GetAttributes(child); } catch (Exception) { continue; }
+                        if ((flags & (FileAttributes.ReparsePoint | FileAttributes.System)) != 0) continue;
+                        pending.Enqueue(new KeyValuePair<string, int>(child, current.Value + 1));
+                        if (RootLockReason(installationRoot, child) != null) continue;
+                        var count = 0;
+                        try {
+                            foreach (var entry in System.IO.Directory.EnumerateFileSystemEntries(child)) {
+                                stop.ThrowIfCancellationRequested();
+                                if (CleanableAtTopLevel(entry, protectedList, strictPrograms, stop)) count++;
+                                if (count > 200) break;
+                            }
+                        } catch (OperationCanceledException) { throw; } catch (Exception) { continue; }
+                        var depth = current.Value + 1;
+                        if (count > 0 && (depth < bestDepth || (depth == bestDepth && count > bestCount))) { best = child; bestDepth = depth; bestCount = count; }
+                    }
+                }
+                return best;
+            } catch (OperationCanceledException) { throw; }
+            catch (Exception) { return null; }
+        }
+        static bool QuickCleanableProbe(string directory, List<string> protectedPaths, bool strictPrograms, CancellationToken stop) {
+            var seen = 0;
+            try {
+                foreach (var entry in System.IO.Directory.EnumerateFileSystemEntries(directory).OrderBy(value => value, StringComparer.OrdinalIgnoreCase)) {
+                    stop.ThrowIfCancellationRequested();
+                    if (CleanableAtTopLevel(entry, protectedPaths, strictPrograms, stop)) return true;
+                    if (++seen >= 200) break;
+                }
+            } catch (OperationCanceledException) { throw; }
+            catch (Exception) { return false; }
+            return false;
+        }
+        // Zero-cleanable directories still need one usable navigation target: a deep cleanable child,
+        // a known container name, or the first open child that actually holds cleanable data.
+        public static string NavigableChild(string installationRoot, string root, IEnumerable<string> protectedPaths, CancellationToken stop) {
+            try {
+                root = Canonical(root);
+                if (!System.IO.Directory.Exists(root)) return null;
+                if (RootLockReason(installationRoot, root) != null) {
+                    foreach (var candidate in ChildCandidates(root)) if (RootLockReason(installationRoot, candidate) == null) return candidate;
+                    return null;
+                }
+                var deep = SuggestCleanableChild(installationRoot, root, protectedPaths, stop);
+                if (!String.IsNullOrEmpty(deep)) return deep;
+                var probe = new LogStorage(installationRoot, System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8trace-nav-probe.jsonl"));
+                var protectedList = probe.Protected(protectedPaths); var strictPrograms = SourceScope(root);
+                string first = null; var visited = 0;
+                foreach (var child in System.IO.Directory.EnumerateDirectories(root).OrderBy(value => value, StringComparer.OrdinalIgnoreCase)) {
+                    stop.ThrowIfCancellationRequested();
+                    if (++visited > 200) break;
+                    FileAttributes flags;
+                    try { flags = File.GetAttributes(child); } catch (Exception) { continue; }
+                    if ((flags & (FileAttributes.ReparsePoint | FileAttributes.System)) != 0) continue;
+                    if (RootLockReason(installationRoot, child) != null) continue;
+                    if (first == null) first = child;
+                    if (QuickCleanableProbe(child, protectedList, strictPrograms, stop)) return child;
+                }
+                return first;
+            } catch (OperationCanceledException) { throw; }
+            catch (Exception) { return null; }
+        }
+        static bool ContainsProgramContent(string directory, int budget, bool strictPrograms, CancellationToken stop) {
+            var pending = new Stack<string>(); pending.Push(directory);
+            while (pending.Count > 0) {
+                stop.ThrowIfCancellationRequested();
+                var current = pending.Pop();
+                if (VcsMetadata(current)) return true;
+                if (Project(current)) return true;
+                List<string> children;
+                try { children = System.IO.Directory.EnumerateFileSystemEntries(current).ToList(); }
+                catch (Exception) { return true; }
+                foreach (var child in children) {
+                    if (--budget <= 0) return true;
+                    stop.ThrowIfCancellationRequested();
+                    FileAttributes flags;
+                    try { flags = File.GetAttributes(child); } catch (Exception) { return true; }
+                    if (VcsMetadata(child)) return true;
+                    if ((flags & (FileAttributes.ReparsePoint | FileAttributes.System)) != 0) return true;
+                    if ((flags & FileAttributes.Directory) != 0) pending.Push(child);
+                    else if (strictPrograms && ProgramContent(child)) return true;
+                }
+            }
+            return false;
+        }
+        static bool CleanableAtTopLevel(string path, List<string> protectedPaths, bool strictPrograms, CancellationToken stop) {
+            try {
+                if (VcsMetadata(path)) return false;
+                var flags = File.GetAttributes(path);
+                if ((flags & (FileAttributes.ReparsePoint | FileAttributes.System)) != 0) return false;
+                if (protectedPaths.Any(value => Overlaps(path, value))) return false;
+                if ((flags & FileAttributes.Directory) == 0) return !strictPrograms || !ProgramContent(path);
+                if (strictPrograms && Project(path)) return false;
+                return !ContainsProgramContent(path, 4000, strictPrograms, stop);
+            } catch (OperationCanceledException) { throw; }
+            catch (Exception) { return false; }
         }
         List<string> Protected(IEnumerable<string> values) {
             var result = new List<string> { audit, System.IO.Path.Combine(installation, "runtime"), System.IO.Path.Combine(installation, "chromium"), System.IO.Path.Combine(installation, "app"), System.IO.Path.Combine(installation, "verification") };
@@ -86,14 +319,15 @@ namespace V8Trace {
             var value = path + "\0" + ((int)File.GetAttributes(path)).ToString() + "\0" + File.GetCreationTimeUtc(path).Ticks + "\0" + File.GetLastWriteTimeUtc(path).Ticks + "\0" + (System.IO.Directory.Exists(path) ? 0 : info.Length) + "\n";
             var bytes = Encoding.UTF8.GetBytes(value); hash.TransformBlock(bytes, 0, bytes.Length, bytes, 0);
         }
-        LogStorageItem Inspect(string path, List<string> protectedPaths, CancellationToken stop) {
+        LogStorageItem Inspect(string path, List<string> protectedPaths, bool strictPrograms, bool payloadVcs, CancellationToken stop) {
             stop.ThrowIfCancellationRequested();
             var item = new LogStorageItem { Path = Canonical(path), Name = System.IO.Path.GetFileName(path), State = "可清理", CanClean = true, SizeKnown = true };
             try {
-                var attributes = File.GetAttributes(path); item.Directory = (attributes & FileAttributes.Directory) != 0;
+                var attributes = File.GetAttributes(path); item.Directory = (attributes & FileAttributes.Directory) != 0; if (!item.Directory && ProgramContent(path)) item.ProgramLike = true;
                 item.ModifiedUtc = File.GetLastWriteTimeUtc(path);
+                if (VcsMetadata(path)) throw new IOException("版本库元数据，保留");
                 if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.System)) != 0) throw new IOException("链接 / 系统项，保留");
-                if (!item.Directory && ProgramContent(path)) throw new IOException("程序 / 工程文件，保留");
+                if (strictPrograms && !item.Directory && ProgramContent(path)) throw new IOException("程序 / 工程文件，保留");
                 if (protectedPaths.Any(value => Overlaps(path, value))) throw new IOException("当前使用中，保留");
                 long count = 0;
                 using (var fingerprint = SHA256.Create()) {
@@ -104,45 +338,151 @@ namespace V8Trace {
                 while (pending.Count > 0) {
                     stop.ThrowIfCancellationRequested();
                     var directory = pending.Pop();
-                    if (Project(directory)) throw new IOException("含工程 / 构建数据，保留");
+                    if (strictPrograms && Project(directory)) throw new IOException("含工程 / 构建数据，保留");
                     var children = System.IO.Directory.EnumerateFileSystemEntries(directory).Take((int)(200001 - count)).OrderBy(value => value, StringComparer.OrdinalIgnoreCase);
                     foreach (var child in children) {
                         stop.ThrowIfCancellationRequested();
                         if (++count > 200000) throw new IOException("目录条目过多，请进入子目录管理");
                         var flags = File.GetAttributes(child);
-                        if ((flags & (FileAttributes.ReparsePoint | FileAttributes.System)) != 0) throw new IOException("含链接 / 系统项，保留");
+                                                if (VcsMetadata(child)) {
+                            if (!payloadVcs) throw new IOException("含版本库元数据，保留");
+                            item.NestedVcs = true;
+                            continue;
+                        }
+                        if ((flags & (FileAttributes.ReparsePoint | FileAttributes.System)) != 0) { item.ReservedEntries = true; continue; }
                         if (protectedPaths.Any(value => Overlaps(child, value))) throw new IOException("含使用中数据，保留");
                         Fingerprint(fingerprint, child);
+                        if (strictPrograms && (flags & FileAttributes.Directory) == 0 && ProgramContent(child)) throw new IOException("含程序 / 工程文件，保留");
+                        if (!strictPrograms && (flags & FileAttributes.Directory) == 0 && ProgramContent(child)) item.ProgramLike = true;
                         if ((flags & FileAttributes.Directory) != 0) pending.Push(child);
                         else item.Bytes = checked(item.Bytes + new FileInfo(child).Length);
                     }
                 }
                 fingerprint.TransformFinalBlock(new byte[0], 0, 0);
                 item.Stamp = BitConverter.ToString(fingerprint.Hash).Replace("-", "");
+                // A stray link or system entry inside a log folder must not lock the whole
+                // folder: keep the directory non-cleanable but let Scan expand its cleanable
+                // descendants so the user still gets a select-all set.
+                if (item.ReservedEntries) { item.CanClean = false; item.SizeKnown = false; item.State = "含链接 / 系统项，整目录保留；已展开其可清理子项，可逐项勾选"; }
+                                        if (item.CanClean && item.NestedVcs) item.State = item.ProgramLike ? "\u53ef\u6e05\u7406 \u00b7 \u542b\u7248\u672c\u5e93\u5143\u6570\u636e\u4e0e\u7a0b\u5e8f\u526f\u672c" : "\u53ef\u6e05\u7406 \u00b7 \u542b\u7248\u672c\u5e93\u5143\u6570\u636e";
+                    else if (item.CanClean && item.ProgramLike) item.State = item.Directory ? "\u53ef\u6e05\u7406 \u00b7 \u542b\u7a0b\u5e8f\u6587\u4ef6\u526f\u672c" : "\u53ef\u6e05\u7406 \u00b7 \u7a0b\u5e8f\u6587\u4ef6\u526f\u672c";
                 }
             } catch (OperationCanceledException) { throw; }
             catch (Exception error) { item.CanClean = false; item.SizeKnown = false; item.State = error is UnauthorizedAccessException ? "读取受限，保留" : error.Message; }
             return item;
+        }
+        /// <summary>
+        /// A log folder that also contains a stray .exe/.dll/.cs is protected as a whole
+        /// (deleting it would delete program data). The user still needs to manage the log
+        /// payload inside it, so when the direct children contain nothing cleanable we walk
+        /// down a bounded distance and list the top-most cleanable descendants as separate,
+        /// individually deletable rows. Direct children stay untouched.
+        /// </summary>
+        List<LogStorageItem> ExpandCleanableDescendants(string root, List<string> protectedPaths, CancellationToken stop, IEnumerable<string> seeds = null) {
+            var found = new List<LogStorageItem>(); var strictPrograms = SourceScope(root); var payloadVcs = DisposableScope(root);
+            var pending = new Queue<KeyValuePair<string, int>>();
+            if (seeds == null) {
+                try { foreach (var child in System.IO.Directory.EnumerateDirectories(root)) pending.Enqueue(new KeyValuePair<string, int>(child, 1)); }
+                catch (Exception) { return found; }
+            } else {
+                foreach (var seed in seeds) pending.Enqueue(new KeyValuePair<string, int>(seed, 1));
+            }
+            var visited = 0;
+            while (pending.Count > 0 && found.Count < 500 && visited < 4000) {
+                stop.ThrowIfCancellationRequested();
+                var current = pending.Dequeue();
+                if (current.Value > 3) continue;
+                ++visited;
+                FileAttributes flags;
+                try { flags = File.GetAttributes(current.Key); } catch (Exception) { continue; }
+                if ((flags & (FileAttributes.ReparsePoint | FileAttributes.System)) != 0) continue;
+                if (VcsMetadata(current.Key) || protectedPaths.Any(value => Overlaps(current.Key, value))) continue;
+                var item = Inspect(current.Key, protectedPaths, strictPrograms, payloadVcs, stop);
+                if (item.CanClean) {
+                    item.Nested = true;
+                    item.Name = current.Key.Substring(root.Length).TrimStart(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+                    found.Add(item);
+                    continue;
+                }
+                if (current.Value >= 3) continue;
+                try { foreach (var child in System.IO.Directory.EnumerateDirectories(current.Key)) pending.Enqueue(new KeyValuePair<string, int>(child, current.Value + 1)); }
+                catch (Exception) { }
+            }
+            return found;
         }
         public LogStorageSnapshot Scan(string root, IEnumerable<string> protectedPaths, CancellationToken stop) {
             root = Canonical(root);
             var snapshot = new LogStorageSnapshot { Root = root };
             if (!System.IO.Directory.Exists(root)) { snapshot.Warning = "目录不存在或没有读取权限；请选择其他日志目录。"; return snapshot; }
             NoLinks(root);
-            try { Guard(root); } catch (Exception error) { snapshot.Warning = error.Message; }
-            var protectedList = Protected(protectedPaths);
+            string lockedRoot = null;
+            if (BrowseOnlyRoot(root)) {
+                snapshot.Warning = "此目录属于磁盘根、系统目录或软件上级目录，仅供浏览；请选择更具体的日志子目录。";
+                lockedRoot = snapshot.Warning;
+            } else if (InVcsMetadata(root)) {
+                snapshot.Warning = "版本库元数据目录仅供浏览，清理操作已锁定。";
+                lockedRoot = snapshot.Warning;
+            } else if (SourceScope(root)) {
+                snapshot.Warning = "源码或工程根目录：仅可勾选其中可清理的日志条目，程序与工程数据保持原样。";
+            }
+            var protectedList = Protected(protectedPaths); var strictPrograms = SourceScope(root); var payloadVcs = DisposableScope(root);
+            string readError = null;
+            try {
             foreach (var path in System.IO.Directory.EnumerateFileSystemEntries(root)) {
                 stop.ThrowIfCancellationRequested();
                 if (snapshot.Items.Count >= 10000) { snapshot.Truncated = true; snapshot.Warning = "条目超过 10000，请进入更具体的子目录；全部清理暂时锁定。"; break; }
                 LogStorageItem item;
-                if (String.IsNullOrEmpty(snapshot.Warning)) item = Inspect(path, protectedList, stop);
+                if (lockedRoot == null) item = Inspect(path, protectedList, strictPrograms, payloadVcs, stop);
                 else {
-                    item = new LogStorageItem { Path = Canonical(path), Name = System.IO.Path.GetFileName(path), CanClean = false, SizeKnown = false, State = "目录保护，保留" };
+                    item = new LogStorageItem { Path = Canonical(path), Name = System.IO.Path.GetFileName(path), CanClean = false, SizeKnown = false, State = RootLockedState(lockedRoot) };
                     try { item.Directory = (File.GetAttributes(path) & FileAttributes.Directory) != 0; item.ModifiedUtc = File.GetLastWriteTimeUtc(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
                 }
                 snapshot.Items.Add(item);
             }
-            snapshot.Items.Sort((a, b) => { var kind = b.Directory.CompareTo(a.Directory); return kind != 0 ? kind : StringComparer.CurrentCultureIgnoreCase.Compare(a.Name, b.Name); });
+            } catch (OperationCanceledException) { throw; }
+            catch (Exception error) {
+                readError = error.Message;
+                var readPrefix = String.IsNullOrEmpty(snapshot.Warning) ? "" : snapshot.Warning + " ";
+                snapshot.Warning = readPrefix + "目录读取中断：" + error.Message + "；已列出 " + snapshot.Items.Count.ToString("N0") + " 项，可继续勾选已列出的条目。";
+            }
+            snapshot.Items.Sort((a, b) => {
+                var group = a.Nested.CompareTo(b.Nested);
+                if (group != 0) return group;
+                var kind = b.Directory.CompareTo(a.Directory);
+                return kind != 0 ? kind : StringComparer.CurrentCultureIgnoreCase.Compare(a.Name, b.Name);
+            });
+            if (readError == null && lockedRoot == null && !InVcsMetadata(root) && ExpansionAllowed(root) && snapshot.Items.Count > 0) {
+                // Expand when nothing direct is cleanable, and also when a locked container
+                // (source/build/workspace folder, or one holding a stray link) sits next to
+                // cleanable rows. Without the second case a single cleanable sibling hid every
+                // nested log row and the select-all set collapsed to one item.
+                var noDirectCleanable = !snapshot.Items.Any(item => item.CanClean);
+                var seeds = new List<string>();
+                if (noDirectCleanable) {
+                    seeds.AddRange(snapshot.Items.Where(item => item.Directory).Select(item => item.Path));
+                } else {
+                    foreach (var entry in snapshot.Items) {
+                        if (!entry.Directory || entry.CanClean) continue;
+                        string relative;
+                        try { relative = entry.Path.Substring(root.Length).TrimStart(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar); }
+                        catch (ArgumentOutOfRangeException) { continue; }
+                        if (entry.ReservedEntries || HasCleanableContainer(relative)) seeds.Add(entry.Path);
+                    }
+                }
+                var nested = seeds.Count == 0 ? new List<LogStorageItem>() : ExpandCleanableDescendants(root, protectedList, stop, seeds);
+                if (nested.Count > 0) {
+                    snapshot.Items.AddRange(nested);
+                    snapshot.Items.Sort((a, b) => {
+                        var group = a.Nested.CompareTo(b.Nested);
+                        if (group != 0) return group;
+                        var kind = b.Directory.CompareTo(a.Directory);
+                        return kind != 0 ? kind : StringComparer.CurrentCultureIgnoreCase.Compare(a.Name, b.Name);
+                    });
+                    snapshot.Expanded = true;
+                    var prefix = String.IsNullOrEmpty(snapshot.Warning) ? "" : snapshot.Warning + " ";
+                    snapshot.Warning = prefix + "目录整体含程序 / 工程文件，整目录受保护；已展开 " + nested.Count.ToString("N0") + " 项可单独清理的子项，可逐项勾选。";
+                }
+            }
             return snapshot;
         }
         void Audit(string state, string root, string target, bool recycle, string error) {
@@ -153,15 +493,23 @@ namespace V8Trace {
         }
         public LogCleanupResult Clean(LogStorageSnapshot snapshot, IEnumerable<string> selected, IEnumerable<string> protectedPaths, bool recycle, CancellationToken stop) {
             if (snapshot == null) throw new IOException("请先刷新日志列表。");
-            Guard(snapshot.Root);
-            var result = new LogCleanupResult(); var protectedList = Protected(protectedPaths);
+            // A locked root (app parent / drive parent) stays read-only as a whole. When Scan
+            // expanded individually validated cleanable descendants, those rows may still be
+            // removed: every target is re-inspected below against the same protection rules.
+            try { Guard(snapshot.Root); }
+            catch (IOException) {
+                if (!snapshot.Expanded) throw;
+                if (!System.IO.Directory.Exists(snapshot.Root)) throw new IOException("日志目录不存在，或当前账户没有读取权限。");
+                NoLinks(snapshot.Root);
+            }
+            var result = new LogCleanupResult(); var protectedList = Protected(protectedPaths); var strictPrograms = SourceScope(snapshot.Root); var payloadVcs = DisposableScope(snapshot.Root);
             var wanted = new HashSet<string>(selected.Select(Canonical), StringComparer.OrdinalIgnoreCase);
             var listed = snapshot.Items.ToDictionary(item => item.Path, StringComparer.OrdinalIgnoreCase);
             foreach (var target in wanted) {
                 if (stop.IsCancellationRequested) { result.Cancelled = true; break; }
                 try {
-                    if (!String.Equals(Canonical(System.IO.Path.GetDirectoryName(target)), snapshot.Root, StringComparison.OrdinalIgnoreCase) || !listed.ContainsKey(target)) throw new IOException("目标不属于当前已列出的日志目录。");
-                    var original = listed[target]; var current = Inspect(target, protectedList, stop);
+                    if (!Within(target, snapshot.Root) || String.Equals(target, snapshot.Root, StringComparison.OrdinalIgnoreCase) || !listed.ContainsKey(target)) throw new IOException("目标不属于当前已列出的日志目录。");
+                    var original = listed[target]; var current = Inspect(target, protectedList, strictPrograms, payloadVcs, stop);
                     if (!original.CanClean || !current.CanClean || original.Stamp != current.Stamp) { ++result.Skipped; result.Details.Add(original.Name + "：使用中、受保护或已有变化，请刷新。"); continue; }
                     NoLinks(target); Audit("requested", snapshot.Root, target, recycle, "");
                     remove(target, recycle);

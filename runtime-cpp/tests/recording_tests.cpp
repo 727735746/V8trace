@@ -278,6 +278,20 @@ void option_checks(const fs::path& root) {
   Json input{{"url", "http://fixture.test/"}, {"chromePath", utf8(executable_path())}, {"output", utf8(root / "native-plan")}, {"transport", "native"}, {"recordingControl", true}, {"startPaused", true}, {"hooks", true}, {"scripts", true}, {"netLog", true}};
   auto options = validate_options(input, assets, false);
   check(options.at("recordingControl") == true && options.at("startPaused") == true, "recording options normalized");
+  {
+    auto clamp_input = input; clamp_input["durationSeconds"] = 600;
+    auto clamped = validate_options(clamp_input, assets, false);
+    check(clamped.at("traceFlushTimeout").get<uint64_t>() == 240000 && !clamped.contains("traceFlushTimeoutClampedFrom"), "long captures default to the 240 s trace flush floor");
+    clamp_input["traceFlushTimeout"] = 120000;
+    clamped = validate_options(clamp_input, assets, false);
+    check(clamped.at("traceFlushTimeout").get<uint64_t>() == 240000 && clamped.at("traceFlushTimeoutClampedFrom").get<uint64_t>() == 120000, "120 s flush timeout is clamped to 240 s for long captures");
+    clamp_input["traceFlushTimeout"] = 300000;
+    clamped = validate_options(clamp_input, assets, false);
+    check(clamped.at("traceFlushTimeout").get<uint64_t>() == 300000 && !clamped.contains("traceFlushTimeoutClampedFrom"), "explicit flush timeouts above the floor are preserved");
+    clamp_input["durationSeconds"] = 60; clamp_input["traceFlushTimeout"] = 120000;
+    clamped = validate_options(clamp_input, assets, false);
+    check(clamped.at("traceFlushTimeout").get<uint64_t>() == 120000 && !clamped.contains("traceFlushTimeoutClampedFrom"), "short captures keep a caller supplied flush timeout");
+  }
   Store store(root / "native-launch", options); auto launch = launch_config(options, store); auto args = launch.at("args").get<std::vector<std::string>>();
   check(args.back() == "about:blank", "native target navigation waits for initial recording acknowledgment");
   bool local_control = false, hook_gate = false, forbidden = false;
@@ -321,6 +335,13 @@ void protobuf_option_checks(const fs::path& root) {
   check(std::find(explicit_args.begin(), explicit_args.end(), "--v8-trace-protobuf-export") != explicit_args.end(), "source-bound controlled native trace selects streaming protobuf export");
   auto config = load_json(explicit_store.filename("native-control/config.json"));
   check(config.at("traceFormat") == "perfetto-protobuf" && config.at("traceExportProtocol") == "v8trace/perfetto-file-export/1", "native output format and protocol recorded explicitly");
+  for (uint64_t budget : {268435456ULL, 1073741824ULL, 2147483648ULL}) {
+    auto buffer_kb = native_trace_buffer_kb(budget);
+    check(buffer_kb >= 4096 && buffer_kb <= 1048576, "native trace buffer stays inside the 4 MiB..1 GiB clamp");
+    check(buffer_kb * 1024 * 13 / 10 <= budget, "native trace buffer leaves headroom for the JSON export expansion inside maxBytes");
+  }
+  check(options.at("nativeTraceBufferKb").get<uint64_t>() * 1024 == explicit_launch.at("config").at("trace_config").at("trace_buffer_size_in_kb").get<uint64_t>() * 1024, "capture options expose the exact native trace buffer used by launch config");
+  { auto oversized = options; oversized["nativeTraceBufferKb"] = 2097152; rejected([&] { validate_options(oversized, path(V8TRACE_RECORDING_ASSETS), false); }, "native trace buffer above the measured 1 GiB ceiling is rejected before launch"); }
   check(explicit_launch.at("startupTraceHandoff") == false && std::none_of(explicit_args.begin(), explicit_args.end(), [](const std::string& arg) { return arg.starts_with("--trace-startup-format="); }), "explicit pause control does not acquire a hidden startup prefix");
   options["recordingControl"] = false; options["startPaused"] = false; options["http"] = true;
   Store automatic_store(root / "protobuf-automatic", options); auto automatic = launch_config(options, automatic_store);
@@ -340,6 +361,110 @@ void protobuf_option_checks(const fs::path& root) {
   Store legacy_store(root / "protobuf-legacy", options); auto legacy = launch_config(options, legacy_store).at("args").get<std::vector<std::string>>();
   check(std::find(legacy.begin(), legacy.end(), "--v8-trace-protobuf-export") == legacy.end() && std::find(legacy.begin(), legacy.end(), "--trace-startup-format=json") != legacy.end(), "legacy browser never receives an unsupported protobuf request");
 }
+void pointer_checks(const fs::path& root) {
+  auto assets = path(V8TRACE_RECORDING_ASSETS);
+  Json input{{"url", "http://fixture.test/"}, {"chromePath", utf8(executable_path())}, {"output", utf8(root / "pointer-plan")}, {"transport", "native"}, {"pointerInjection", true}, {"headless", true}, {"http", true}, {"scripts", true}, {"netLog", true}};
+  auto options = validate_options(input, assets, false);
+  check(options.at("pointerInjection") == true && options.at("headless") == false && options.at("pointerHeadlessOverride") == true, "pointer injection forces a real visible browser window");
+  check(options.at("pointerClickX").get<double>() == 0.5 && options.at("pointerClickY").get<double>() == 0.5 && options.at("pointerClickDelayMs").get<uint64_t>() == 4000 && options.at("pointerClickAttempts").get<uint64_t>() == 1 && options.at("pointerClickIntervalMs").get<uint64_t>() == 6000, "pointer click, retry and screenshot defaults are normalized");
+  check(options.at("pointerInterstitialReload") == false, "managed-challenge reload holds one document by default and stays switchable");
+  check(options.at("pointerReleaseGraceSeconds").get<uint64_t>() == 60, "pointer release grace defaults to sixty seconds after the capture window");
+  check(str(capabilities(options), "pointer.injection").find("SendInput") != std::string::npos, "pointer capability declares OS input without CDP or page script");
+  Store store(root / "pointer-launch", options); auto launch = launch_config(options, store);
+  check(launch.at("pointerInjection") == true && launch.at("pointerClickX").get<double>() == 0.5 && launch.at("pointerScreenshotIntervalMs").get<uint64_t>() == 3000 && launch.at("pointerClickAttempts").get<uint64_t>() == 1 && launch.at("pointerClickIntervalMs").get<uint64_t>() == 6000, "pointer scheduling reaches launch config");
+  check(launch.at("pointerInterstitialReload") == false, "pointer interstitial reload switch reaches launch config");
+  check(launch.at("pointerReleaseGraceSeconds").get<uint64_t>() == 60, "pointer release grace reaches launch config");
+  auto arguments = launch.at("args").get<std::vector<std::string>>();
+  check(std::none_of(arguments.begin(), arguments.end(), [](const std::string& arg) { return arg == "--headless=new" || arg.starts_with("--remote-debugging"); }), "pointer launch has no headless or DevTools flag");
+  input["pointerClickX"] = 2; rejected([&] { validate_options(input, assets, false); }, "pointer click ratio outside 0 through 1 is rejected");
+  input["pointerClickX"] = 0.5; input["transport"] = "cdp"; rejected([&] { validate_options(input, assets, false); }, "pointer injection requires the native transport");
+  input["transport"] = "native"; input["pointerClickAttempts"] = 11; rejected([&] { validate_options(input, assets, false); }, "pointer click attempts above ten are rejected");
+  input["pointerClickAttempts"] = 0; rejected([&] { validate_options(input, assets, false); }, "pointer click attempts below one are rejected");
+  input["pointerClickAttempts"] = 6; input["pointerClickIntervalMs"] = 999; rejected([&] { validate_options(input, assets, false); }, "pointer click interval below one second is rejected");
+  input["pointerClickIntervalMs"] = 8000; input["pointerClickDelayMs"] = 30000;
+  rejected([&] { validate_options(input, assets, false); }, "pointer click schedule beyond capture duration is rejected");
+  input["durationSeconds"] = 120;
+  auto retry = validate_options(input, assets, false); Store retry_store(root / "pointer-retry", retry); auto retry_launch = launch_config(retry, retry_store);
+  check(retry_launch.at("pointerClickAttempts").get<uint64_t>() == 6 && retry_launch.at("pointerClickIntervalMs").get<uint64_t>() == 8000 && retry_launch.at("pointerClickDelayMs").get<uint64_t>() == 30000, "pointer retry schedule is carried into launch config");
+  input["pointerInterstitialReload"] = false;
+  auto hold = validate_options(input, assets, false); Store hold_store(root / "pointer-hold", hold); auto hold_launch = launch_config(hold, hold_store);
+  check(hold.at("pointerInterstitialReload") == false && hold_launch.at("pointerInterstitialReload") == false, "pointerInterstitialReload=false survives normalization and launch config");
+  input["pointerInterstitialReload"] = "no"; rejected([&] { validate_options(input, assets, false); }, "pointerInterstitialReload must be boolean");
+  input["pointerInterstitialReload"] = true;
+  input["pointerReleaseGraceSeconds"] = 121; rejected([&] { validate_options(input, assets, false); }, "pointer release grace above 120 seconds is rejected");
+  input["pointerReleaseGraceSeconds"] = -1; rejected([&] { validate_options(input, assets, false); }, "pointer release grace below zero is rejected");
+  input["pointerReleaseGraceSeconds"] = 0; check(validate_options(input, assets, false).at("pointerReleaseGraceSeconds").get<uint64_t>() == 0, "pointer release grace can be disabled explicitly");
+  input.erase("pointerReleaseGraceSeconds");
+  input["pointerClickClientX"] = 46; input["pointerClickClientY"] = 424;
+  auto absolute = validate_options(input, assets, false); Store absolute_store(root / "pointer-absolute", absolute); auto absolute_launch = launch_config(absolute, absolute_store);
+  check(absolute_launch.contains("pointerClickClientX") && absolute_launch.at("pointerClickClientX").get<uint64_t>() == 46 && absolute_launch.at("pointerClickClientY").get<uint64_t>() == 424, "pointer absolute client coordinates reach launch config");
+  check(absolute_launch.at("pointerClickX").get<double>() == 0.5, "absolute mode keeps ratio values for the summary");
+  input.erase("pointerClickClientY"); rejected([&] { validate_options(input, assets, false); }, "pointer client coordinates must be supplied as a pair");
+  input["pointerClickClientY"] = 424; input["pointerClickClientX"] = 16385; rejected([&] { validate_options(input, assets, false); }, "pointer client X above 16384 is rejected");
+  input["pointerClickClientX"] = 46; input["pointerClickClientY"] = 16385; rejected([&] { validate_options(input, assets, false); }, "pointer client Y above 16384 is rejected");
+  input.erase("pointerClickClientX"); input.erase("pointerClickClientY");
+  auto ratio_only = validate_options(input, assets, false); Store ratio_store(root / "pointer-ratio-only", ratio_only); auto ratio_launch = launch_config(ratio_only, ratio_store);
+  check(!ratio_launch.contains("pointerClickClientX") && ratio_launch.contains("pointerClickY") && ratio_launch.at("pointerClickX").get<double>() == 0.5, "ratio mode stays default without client coordinates");
+}}
+void pointer_title_checks() {
+  check(pointer_title_is_challenge("Just a moment..."), "challenge title recognized");
+  check(pointer_title_is_challenge(""), "empty title treated as a challenge");
+  check(!pointer_title_is_placeholder("Just a moment..."), "challenge page is not a placeholder");
+  for (const char* title : {"about:blank - Chromium", "New Tab - Chromium", "Untitled - Chromium", "chrome://newtab/", "\xE6\x96\xB0\xE6\xA0\x87\xE7\xAD\xBE\xE9\xA1\xB5 - Chromium"}) {
+    check(pointer_title_is_placeholder(title), title);
+    check(!pointer_title_is_release(title, "Just a moment...", "Just a moment...", true, true), "placeholder title never counts as a release");
+  }
+  check(pointer_title_is_release("nopecha.com", "Just a moment...", "Just a moment...", true, true), "fresh title after a challenge counts as release");
+  check(!pointer_title_is_release("nopecha.com", "nopecha.com", "", true, true), "baseline title is not a release");
+  check(!pointer_title_is_release("nopecha.com", "Just a moment...", "nopecha.com", true, true), "click title is not a release");
+  check(!pointer_title_is_release("nopecha.com", "Just a moment...", "Just a moment...", false, false), "release requires a challenge or a click");
+  check(pointer_title_is_release("nopecha.com", "Just a moment...", "Just a moment...", false, true), "click alone is enough for a release");
+}
+void trace_tmp_checks(const fs::path& root) {
+  const std::string payload = "{\"traceEvents\":[],\"metadata\":{}}";
+  {
+    auto dir = root / "trace-tmp-adopt"; fs::create_directories(dir);
+    auto file = dir / "trace.json", temporary = dir / "trace.json.tmp";
+    write_file(temporary, payload);
+    auto result = await_native_trace_file(file, 5000);
+    check(result.adopted_temporary && result.adopted_from == "trace.json.tmp", "named .tmp adopted as the final trace");
+    check(result.bytes == payload.size() && fs::file_size(file) == payload.size(), "adopted .tmp byte count is reported");
+    check(!fs::exists(temporary) && fs::exists(file), "adopted .tmp is renamed onto the final file");
+  }
+  {
+    auto dir = root / "trace-tmp-uuid"; fs::create_directories(dir);
+    auto file = dir / "trace.json";
+    const std::string name = "84f0238e-5384-479e-8606-4f8999a5334b.tmp";
+    write_file(dir / name, payload);
+    auto result = await_native_trace_file(file, 5000);
+    check(result.adopted_temporary && result.adopted_from == name, "UUID shaped .tmp adopted as the final trace");
+    check(fs::file_size(file) == payload.size(), "UUID shaped .tmp keeps its bytes");
+  }
+  {
+    auto dir = root / "trace-tmp-finalized-wins"; fs::create_directories(dir);
+    auto file = dir / "trace.json";
+    write_file(dir / "84f0238e-5384-479e-8606-4f8999a5334b.tmp", std::string(payload.size() + 4096, ' '));
+    const std::string ready = "6f2c1d7a-0f3b-4a52-9d38-7c4b2a1e5d90.tmp";
+    write_file(dir / ready, payload);
+    auto result = await_native_trace_file(file, 5000);
+    check(result.adopted_temporary && result.adopted_from == ready, "finalized candidate wins over a larger unfinished one");
+    check(!result.ignored_candidates.empty(), "unfinished candidate is recorded as ignored");
+  }
+  {
+    auto dir = root / "trace-tmp-pending"; fs::create_directories(dir);
+    auto file = dir / "trace.json", temporary = dir / "trace.json.tmp";
+    write_file(temporary, "{\"traceEvents\":[");
+    rejected([&] { await_native_trace_file(file, 1500); }, "unfinished .tmp times out instead of being adopted");
+    check(!fs::exists(file), "timed out .tmp is not renamed");
+    check(fs::exists(temporary), "timed out .tmp is left in place");
+  }
+  {
+    auto dir = root / "trace-final-ready"; fs::create_directories(dir);
+    auto file = dir / "trace.json";
+    write_file(file, payload);
+    auto result = await_native_trace_file(file, 5000);
+    check(!result.adopted_temporary && result.bytes == payload.size(), "finalized trace file is accepted without a .tmp");
+  }
 }
 int main(int argc, char** argv) {
   if (argc == 4 && std::string(argv[1]) == "--native-fixture") {
@@ -348,6 +473,6 @@ int main(int argc, char** argv) {
   }
   auto root = fs::temp_directory_path() / ("v8trace-recording-unit-" + uuid());
   const bool protobuf_converter = fs::is_regular_file(executable_path().parent_path() / "trace-converter.json");
-  try { fs::create_directory(root); state_checks(); clock_checks(); merge_checks(root); option_checks(root); if (protobuf_converter) protobuf_option_checks(root); fixture_request_checks(root); fixture_publication_checks(root); std::vector<std::string> modes{"normal", "locked-status", "wrong-token", "skipped-window", "outside-file", "http-drain", "http-drain-stalled", "empty-trace", "malformed-trace", "protobuf-mismatch", "streaming-ack-mismatch"}; if (!protobuf_converter) modes.erase(std::remove_if(modes.begin(), modes.end(), [](const std::string& mode) { return mode == "protobuf-mismatch" || mode == "streaming-ack-mismatch"; }), modes.end()); for (const auto& mode : modes) native_checks(root, mode); fs::remove_all(root); std::cout << dump(Json{{"status", "PASS"}, {"checks", checks}, {"nativeIpcFixtureOnly", true}, {"protobufConverter", protobuf_converter}}) << '\n'; return 0; }
+  try { fs::create_directory(root); state_checks(); clock_checks(); merge_checks(root); option_checks(root); pointer_checks(root); pointer_title_checks(); trace_tmp_checks(root); if (protobuf_converter) protobuf_option_checks(root); fixture_request_checks(root); fixture_publication_checks(root); std::vector<std::string> modes{"normal", "locked-status", "wrong-token", "skipped-window", "outside-file", "http-drain", "http-drain-stalled", "empty-trace", "malformed-trace", "protobuf-mismatch", "streaming-ack-mismatch"}; if (!protobuf_converter) modes.erase(std::remove_if(modes.begin(), modes.end(), [](const std::string& mode) { return mode == "protobuf-mismatch" || mode == "streaming-ack-mismatch"; }), modes.end()); for (const auto& mode : modes) native_checks(root, mode); fs::remove_all(root); std::cout << dump(Json{{"status", "PASS"}, {"checks", checks}, {"nativeIpcFixtureOnly", true}, {"protobufConverter", protobuf_converter}}) << '\n'; return 0; }
   catch (const std::exception& e) { std::cerr << e.what() << "; fixture evidence retained at " << utf8(root) << '\n'; return 1; }
 }

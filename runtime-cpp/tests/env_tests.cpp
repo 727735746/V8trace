@@ -50,18 +50,37 @@ int main() {
     rejected([&] { validate_options(verified, assets, true); }, "selected environment feature checked independently");
     { Store launch(root / "launch", options); auto planned = launch_config(options, launch); auto args = dump(planned.at("args")); check(args.find("--trace-env-absent") != args.npos && args.find("--trace-env-filter=") != args.npos, "producer flag wiring"); check(dump(planned.at("config")).find("disabled-by-default-v8.envprobe") != std::string::npos, "native trace category"); }
     auto baseline = fixture(options);
-    auto run = [&](Json events, const std::string& name) {
+    auto run = [&](Json events, const std::string& name, bool budget = false) {
       auto file = root / (name + ".json"); write_json(file, {{"traceEvents", events}});
-      Store store(root / name, options); { Trace trace(file); import_environment(trace, store, options); }
+      Store store(root / name, options);
+      if (budget) store.gap("capture-event-budget", {{"injected", true}}, true);
+      { Trace trace(file); import_environment(trace, store, options); }
       return store.finalize({{"backend", "chromium-native"}, {"captureConclusion", "collected"}});
     };
     auto summary = run(baseline, "valid"); check(summary.at("integrityConclusion") == "complete", "complete native environment fixture");
     check(summary.at("eventCount") == 6, "all environment records retained");
+    // Regression: the env realm catalog is produced only by native env Hooks
+    // (channel=="env" browser rows). A hooks-off standalone env probe capture must
+    // not be reported as env-no-realms, while hooks-on without any realm still is.
+    auto realm_gap = [&](bool hooks, const std::string& name) {
+      auto scoped = options; scoped["hooks"] = hooks;
+      auto file = root / (name + ".json"); write_json(file, {{"traceEvents", fixture(options)}});
+      Store store(root / name, scoped);
+      { Trace trace(file); import_environment(trace, store, scoped); import_browser(trace, store, scoped); }
+      store.finalize({{"backend", "chromium-native"}, {"captureConclusion", "collected"}});
+      bool found = false; lines(root / name / "gaps.jsonl", [&](const Json& row) { if (str(row, "reason") == "env-no-realms") found = true; });
+      return found;
+    };
+    check(!realm_gap(false, "env-realm-not-applicable"), "hooks-off env probe reports no realm-catalog gap");
+    check(realm_gap(true, "env-realm-required"), "hooks-on capture without realm rows still reports env-no-realms");
     auto reversed = baseline; std::reverse(reversed.begin(), reversed.end()); check(run(reversed, "reversed").at("integrityConclusion") == "complete", "producer sequence normalizes shuffled records");
     auto windows = baseline; for (auto value : baseline) { value["v8traceWindow"] = 2; windows.push_back(value); }
     check(run(windows, "windows").at("integrityConclusion") == "complete", "pause windows isolate producer sequences");
     auto missing = baseline; missing.erase(3); check(run(missing, "missing").at("integrityConclusion") == "partial", "middle event loss detected");
-    missing = baseline; missing.erase(6); check(run(missing, "stats-missing").at("integrityConclusion") == "partial", "missing producer final statistics detected");
+    missing = baseline; missing.erase(6);
+    check(run(missing, "stats-missing").at("integrityConclusion") == "complete", "missing producer final statistics downgraded in a decoded-complete window");
+    { bool receipt_downgrade = false; lines(root / "stats-missing/gaps.jsonl", [&](const Json& row) { if (str(row, "reason") == "env-observation-stream-unavailable") receipt_downgrade = row.at("critical") == false && str(row.at("details"), "classification") == "env-writer-stats-receipt-absent-at-stop"; }); check(receipt_downgrade, "env stats receipt gap records its stop-time classification"); }
+    check(run(missing, "stats-missing-budget", true).at("integrityConclusion") == "partial", "budget hit keeps env stats receipt gap critical");
     missing = baseline; auto raw = parse(str(missing[6]["args"], "record")); raw["emittedEvents"] = 8; missing[6]["args"]["record"] = dump(raw); check(run(missing, "tail").at("integrityConclusion") == "partial", "tail loss detected by writer count");
     missing = baseline; raw = parse(str(missing[0]["args"], "record")); raw["mutations"] = false; missing[0]["args"]["record"] = dump(raw); check(run(missing, "config-mismatch").at("integrityConclusion") == "partial", "selected channel mismatch detected");
     missing = baseline; raw = parse(str(missing[1]["args"], "record")); raw["coverage"] = "partial-budget"; missing[1]["args"]["record"] = dump(raw); check(run(missing, "inventory-budget").at("integrityConclusion") == "partial", "inventory budget boundary explicit");

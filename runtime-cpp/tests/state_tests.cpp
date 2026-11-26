@@ -50,10 +50,11 @@ int main() {
     descriptor.update({{"stateProtocol", "v8trace/state/1"}, {"stateStatsProtocol", "v8trace/state-stats/1"}, {"identityProtocol", "v8trace/identity/1"}, {"statePatchSha256", std::string(64, 'a')}, {"identityPatchSha256", std::string(64, 'b')}, {"stateFeatures", selected_state_channels(options)}}); write_json(root / "browser/v8trace-opcode.json", descriptor);
     check(validate_options(verified, assets, true).contains("stateBackend"), "native state identity verified"); verified["transport"] = "cdp"; check(validate_options(verified, assets, true).contains("stateBackend"), "CDP uses same native state backend");
     descriptor["stateFeatures"] = Json::array({"websocket"}); write_json(root / "browser/v8trace-opcode.json", descriptor); reject([&] { validate_options(verified, assets, true); }, "state feature checked per switch");
-    auto run = [&](Json events, const std::string& name, bool calls = true) {
-      write_json(root / (name + ".json"), {{"traceEvents", events}}); auto store_options = options; if (calls) store_options["categories"].push_back("jscall"); Store store(root / name, store_options);
+    auto run = [&](Json events, const std::string& name, bool calls = true, Json cfg = Json()) {
+      const Json& effective = cfg.is_null() ? options : cfg;
+      write_json(root / (name + ".json"), {{"traceEvents", events}}); auto store_options = effective; if (calls) store_options["categories"].push_back("jscall"); Store store(root / name, store_options);
       if (calls) store.event("jscall", "call", {{"phase", "entry"}, {"callId", "99"}, {"producerId", "7"}, {"isolateId", "a"}, {"processId", 32}, {"threadId", 7}});
-      { Trace trace(root / (name + ".json")); import_state(trace, store, options); }
+      { Trace trace(root / (name + ".json")); import_state(trace, store, effective); }
       return store.finalize({{"backend", "chromium-native"}, {"captureConclusion", "collected"}});
     };
     auto baseline = fixture(options); auto summary = run(baseline, "valid");
@@ -68,7 +69,13 @@ int main() {
     auto changed = baseline; changed.erase(6); check(run(changed, "missing").at("integrityConclusion") == "partial", "chunk hole and producer loss detected");
     changed = baseline; changed.erase(changed.end() - 2); check(run(changed, "no-stats").at("integrityConclusion") == "partial", "tail receipt mandatory");
     changed = baseline; changed.erase(changed.begin()); check(run(changed, "no-start").at("integrityConclusion") == "partial", "session start mandatory");
-    changed = baseline; changed.erase(changed.end() - 1); check(run(changed, "no-stop").at("integrityConclusion") == "partial", "session stop mandatory");
+    changed = baseline; changed.erase(changed.end() - 1);
+    check(run(changed, "no-stop").at("integrityConclusion") == "complete", "session stop downgraded when every producer delivered final statistics");
+    { bool classified = false; lines(root / "no-stop/gaps.jsonl", [&](const Json& row) { if (str(row, "reason") == "state-session-boundary-missing") classified = row.at("critical") == false && str(row.at("details"), "classification") == "native-stop-not-observed-final-stats-complete"; }); check(classified, "session stop downgrade records final-statistics evidence"); }
+    auto both_missing = baseline; both_missing.erase(both_missing.end() - 2); both_missing.erase(both_missing.end() - 1);
+    check(run(both_missing, "open-at-stop").at("integrityConclusion") == "complete", "open session at a bounded native stop downgraded");
+    auto cdp_options = options; cdp_options["transport"] = "cdp";
+    check(run(both_missing, "open-at-stop-cdp", true, cdp_options).at("integrityConclusion") == "partial", "open session without bounded-window proof stays critical");
     auto modify = [&](size_t index, const std::function<void(Json&)>& update) { auto value = baseline; auto record = parse(str(value[index]["args"], "record")); update(record); value[index]["args"]["record"] = dump(record); return value; };
     check(run(modify(1, [](Json& value) { value["externalBlobCount"] = "1"; }), "external-blob").at("integrityConclusion") == "partial", "external blob bytes not impersonated by metadata");
     check(run(modify(1, [](Json& value) { value["externalTokenCount"] = "1"; }), "external-token").at("integrityConclusion") == "partial", "filesystem tokens explicit gap");
