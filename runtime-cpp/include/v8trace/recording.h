@@ -61,7 +61,63 @@ struct NativeTraceAwaitResult {
 // temporary is renamed to the expected final name. Throws when nothing
 // finalizes before the deadline; a temporary that keeps growing extends the
 // deadline, capped at 30 minutes from entry.
+class PointerInjectionSession {
+ public:
+  PointerInjectionSession(const Json& options, Store& store, Process& process);
+  bool enabled() const noexcept { return enabled_; }
+  void tick();
+  std::string finish(std::atomic_bool& stop, const std::function<bool()>& paused = {}, Json* browser_exit = nullptr);
+  Json summary() const;
+ private:
+  using Clock = std::chrono::steady_clock;
+  const Json& options_;
+  Store& store_;
+  Process& process_;
+  bool enabled_ = false;
+  bool auto_click_ = false;
+  bool absolute_ = false;
+  bool interstitial_reload_enabled_ = false;
+  uint64_t attempt_limit_ = 1;
+  uint64_t attempt_interval_ = 6000;
+  uint64_t click_delay_ms_ = 4000;
+  uint64_t screenshot_interval_ms_ = 3000;
+  uint64_t interstitial_limit_ = 1;
+  uint64_t interstitial_interval_ = 4000;
+  uint64_t release_grace_seconds_ = 0;
+  double ratio_x_ = 0.5;
+  double ratio_y_ = 0.5;
+  uint64_t client_x_ = 0;
+  uint64_t client_y_ = 0;
+  Clock::time_point begin_;
+  Clock::time_point last_shot_;
+  Clock::time_point ready_retry_at_;
+  Clock::time_point last_probe_at_;
+  Clock::time_point last_release_probe_;
+  bool clicked_ = false, resolved_ = false, initial_shot_ = false, window_gap_ = false;
+  bool challenge_seen_ = false, foreground_ = false, last_blank_ = false, last_flat_ = false;
+  bool interstitial_gap_ = false, probe_gap_ = false, auto_gap_ = false, widget_absent_gap_ = false;
+  bool success_probe_gap_ = false;
+  uint64_t success_probe_unwitnessed_ = 0, success_probe_rejected_ = 0;
+  uint64_t blank_shots_ = 0, flat_shots_ = 0, stale_shots_ = 0;
+  uint64_t actions_ = 0, screenshots_ = 0, clicks_ = 0, attempts_ = 0, last_click_ms_ = 0;
+  uint64_t probe_failures_ = 0, auto_waits_ = 0, interstitial_reloads_ = 0;
+  uint64_t probes_ = 0, grace_probes_ = 0, grace_wait_ms_ = 0, last_probe_ms_ = 0;
+  int last_rounds_ = 0, last_stale_streak_ = 0, ready_waits_ = 0;
+  double last_nonwhite_ = 0.0, last_nonblank_ = 0.0, last_dominant_ = 0.0;
+  std::string last_method_, last_file_, last_effective_, last_frame_hash_;
+  std::string last_title_, click_title_, baseline_title_, last_probe_title_;
+  std::string resolved_source_, resolved_witness_, interstitial_kind_;
+  Json last_capture_attempts_ = Json::array();
+  Json last_success_ = Json::object();
+  uint64_t elapsed_ms() const;
+  void note_title(const std::string& title);
+  Json action(std::string_view kind, int x, int y);
+  void verify(const char* phase, bool deep);
+};
+
 NativeTraceAwaitResult await_native_trace_file(const fs::path& file, uint64_t timeout_ms,
-                                               const std::function<void(uint64_t)>& on_poll = {});Json capture_native_recording(const Json& options, Store& store, Process& process,
+                                               const std::function<void(uint64_t)>& on_poll = {},
+                                               const std::atomic_bool* stop = nullptr);
+Json capture_native_recording(const Json& options, Store& store, Process& process,
                               std::atomic_bool& stop, RecordingControl& control, const Sink& progress);
 }

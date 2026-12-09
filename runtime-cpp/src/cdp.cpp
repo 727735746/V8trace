@@ -5,6 +5,7 @@
 #include <ixwebsocket/IXNetSystem.h>
 #include <condition_variable>
 #include <algorithm>
+#include <cctype>
 #include <deque>
 #include <mutex>
 #include <thread>
@@ -12,35 +13,46 @@
 namespace v8trace {
 namespace {
 using Clock = std::chrono::steady_clock;
+inline std::string cdp_lower(std::string v) { for (auto& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c))); return v; }
+inline std::string cdp_url_host(const std::string& url) { auto scheme = url.find("://"); if (scheme == std::string::npos) return ""; auto start = scheme + 3; auto end = url.find_first_of("/?#", start); auto authority = url.substr(start, end == std::string::npos ? std::string::npos : end - start); auto at = authority.rfind('@'); if (at != std::string::npos) authority = authority.substr(at + 1); auto colon = authority.find(':'); if (colon != std::string::npos && authority.find(']') == std::string::npos) authority = authority.substr(0, colon); return cdp_lower(authority); }
+inline std::string cdp_site_key(const std::string& host) { static const char* two_level[] = {".co.uk", ".com.cn", ".com.au", ".co.jp", ".co.kr", ".com.br", ".com.tw", ".com.hk", ".co.nz", ".co.in"}; for (const char* suffix : two_level) { std::string suf(suffix); if (host.size() > suf.size() && host.compare(host.size() - suf.size(), suf.size(), suf) == 0) { auto head = host.substr(0, host.size() - suf.size()); auto dot = head.rfind('.'); return dot == std::string::npos ? host : head.substr(dot + 1) + suf; } } auto first = host.find('.'); return first == std::string::npos ? host : host.substr(first + 1); }
+inline bool cdp_same_site(const std::string& a, const std::string& b) { auto ha = cdp_url_host(a), hb = cdp_url_host(b); return !ha.empty() && !hb.empty() && cdp_site_key(ha) == cdp_site_key(hb); }
+inline std::string cdp_header(const Json& headers, const std::string& name) { if (!headers.is_object()) return ""; auto target = cdp_lower(name); for (auto it = headers.begin(); it != headers.end(); ++it) { if (cdp_lower(it.key()) == target && it.value().is_string()) return it.value().get<std::string>(); } return ""; }
 class Cdp {
+  struct NetSystem {
+    NetSystem() { ix::initNetSystem(); }
+    ~NetSystem() { ix::uninitNetSystem(); }
+  };
  public:
   Cdp(std::string url, uint64_t timeout, uint64_t maximum, Store& store, bool raw) : timeout_(timeout), maximum_(maximum), store_(store), raw_(raw) {
-    ix::initNetSystem(); socket_.setUrl(url); socket_.setExtraHeaders({{"Origin", "http://127.0.0.1"}}); socket_.disableAutomaticReconnection(); socket_.disablePerMessageDeflate();
+    socket_.setUrl(url); socket_.setExtraHeaders({{"Origin", "http://127.0.0.1"}}); socket_.disableAutomaticReconnection(); socket_.disablePerMessageDeflate();
     socket_.setOnMessageCallback([this](const ix::WebSocketMessagePtr& message) {
       std::lock_guard lock(mutex_);
       try {
         if (message->type == ix::WebSocketMessageType::Open) open_ = true;
-        else if (message->type == ix::WebSocketMessageType::Close || message->type == ix::WebSocketMessageType::Error) error_ = "CDP connection closed: " + message->errorInfo.reason;
+        else if (message->type == ix::WebSocketMessageType::Close || message->type == ix::WebSocketMessageType::Error) error_ = "CDP connection closed: " + sanitize_utf8(message->errorInfo.reason);
         else if (message->type == ix::WebSocketMessageType::Message) {
           if (message->str.size() > maximum_) throw std::runtime_error("Single CDP message exceeds byte budget");
           auto value = parse(message->str);
           if (value.contains("id")) {
+            if (!value.at("id").is_number_unsigned()) throw std::runtime_error("Invalid CDP reply ID");
             const auto id = value.at("id").get<uint64_t>();
             replies_.insert_or_assign(id, std::move(value));
           }
           else { if (queued_bytes_ + message->str.size() > maximum_) throw std::runtime_error("CDP event queue byte budget exceeded; raw evidence retained"); queued_bytes_ += message->str.size(); events_.emplace_back(std::move(value), message->str.size()); }
         }
-      } catch (const std::exception& e) { error_ = e.what(); }
+      } catch (const std::exception& e) { error_ = sanitize_utf8(e.what()); }
       condition_.notify_all();
     });
     socket_.start(); std::unique_lock lock(mutex_); if (!condition_.wait_for(lock, std::chrono::milliseconds(timeout_), [&] { return open_ || !error_.empty(); }) || !open_) { lock.unlock(); socket_.stop(); throw std::runtime_error(error_.empty() ? "CDP WebSocket connect timeout" : error_); }
   }
-  ~Cdp() { socket_.stop(); ix::uninitNetSystem(); }
-  Json call(std::string_view method, Json params = Json::object(), std::string session = "") {
+  ~Cdp() { socket_.stop(); }
+  Json call(std::string_view method, Json params = Json::object(), std::string session = "", uint64_t timeout_override = 0) {
     auto id = ++sequence_; Json request{{"id", id}, {"method", method}, {"params", std::move(params)}}; if (!session.empty()) request["sessionId"] = session;
     if (raw_) store_.append("cdp.jsonl", {{"observedAt", now()}, {"direction", "out"}, {"message", request}});
     if (!socket_.send(dump(request)).success) throw std::runtime_error("CDP send failed");
-    auto deadline = Clock::now() + std::chrono::milliseconds(timeout_); std::unique_lock lock(mutex_);
+    const uint64_t effective_timeout = timeout_override ? timeout_override : timeout_;
+    auto deadline = Clock::now() + std::chrono::milliseconds(effective_timeout); std::unique_lock lock(mutex_);
     auto urgent = [&] { return std::find_if(events_.begin(), events_.end(), [&](const auto& event) { return !servicing_pause_ && pause_predicate_ && pause_predicate_(event.first); }); };
     while (!replies_.contains(id) && error_.empty()) {
       auto item = urgent();
@@ -74,6 +86,7 @@ class Cdp {
   void raw_requested(bool enabled) { raw_requested_ = enabled; recording(enabled); }
   void service_pauses(std::function<bool(const Json&)> predicate, Sink handler) { pause_predicate_ = std::move(predicate); pause_handler_ = std::move(handler); }
  private:
+  NetSystem net_;
   ix::WebSocket socket_; uint64_t timeout_, maximum_, sequence_ = 0, queued_bytes_ = 0; Store& store_; bool raw_, raw_requested_ = false, open_ = false;
   std::mutex mutex_; std::condition_variable condition_; std::string error_; std::map<uint64_t, Json> replies_; std::deque<std::pair<Json, size_t>> events_;
   std::function<bool(const Json&)> pause_predicate_; Sink pause_handler_; bool servicing_pause_ = false;
@@ -97,7 +110,7 @@ void capture_cdp(const Json& o, Store& store, Process& process, std::atomic_bool
   store.json("launch.json", {{"runtime", "cpp"}, {"transport", "cdp"}, {"executable", o.at("chromePath")}, {"args", args}, {"options", o}, {"automaticFallback", false}});
   process.start(path(str(o, "chromePath")), args, store.root, store.filename("native-output/browser-stdout.log"), store.filename("native-output/browser-stderr.log"));
   auto active_file = store.filename("browser-profile/DevToolsActivePort"); auto deadline = Clock::now() + std::chrono::milliseconds(o.at("commandTimeout").get<uint64_t>()); std::string websocket;
-  while (Clock::now() < deadline && !stop) { if (auto exit = process.poll()) throw std::runtime_error("Chrome exited before CDP startup: " + dump(*exit)); if (fs::exists(active_file)) { auto parts = split(read_file(active_file, 65536), '\n'); if (parts.size() >= 2 && !trim(parts[0]).empty() && parts[1].starts_with("/devtools/browser/")) { auto port = decimal(trim(parts[0])); if (port > 65535 || !port) throw std::runtime_error("Invalid CDP active port"); websocket = "ws://127.0.0.1:" + std::to_string(port) + trim(parts[1]); break; } } std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
+  while (Clock::now() < deadline && !stop) { if (auto exit = process.poll()) throw std::runtime_error("Chrome exited before CDP startup: " + dump(*exit)); std::string active; bool active_readable = false; try { if (fs::exists(active_file)) { active = read_file(active_file, 65536); active_readable = true; } } catch (const std::exception&) { active_readable = false; } if (active_readable) { auto parts = split(active, '\n'); if (parts.size() >= 2 && !trim(parts[0]).empty() && parts[1].starts_with("/devtools/browser/")) { auto port = decimal(trim(parts[0])); if (port > 65535 || !port) throw std::runtime_error("Invalid CDP active port"); websocket = "ws://127.0.0.1:" + std::to_string(port) + trim(parts[1]); break; } } std::this_thread::sleep_for(std::chrono::milliseconds(100)); }
   if (websocket.empty()) throw std::runtime_error("Chrome CDP startup timeout or cancelled"); Cdp cdp(websocket, o.at("commandTimeout").get<uint64_t>(), o.at("maxBytes").get<uint64_t>(), store, recording && o.at("rawCdp") == true); result["cdpConnected"] = true; auto version = cdp.call("Browser.getVersion"); store.json("browser.json", {{"runtime", "cpp"}, {"transport", "cdp"}, {"version", version}, {"executable", o.at("chromePath")}, {"processId", process.id()}});
   cdp.raw_requested(o.at("rawCdp") == true); cdp.recording(recording);
   std::map<std::string, Json> sessions, targets, requests, cached_bodies, worker_streams, pending_sources; std::map<std::string, uint64_t> received_lengths; std::set<std::string> written, written_scripts; uint64_t window = 0, worker_stream_bytes = 0; auto binding = "__v8trace_" + sha256(uuid()).substr(0, 24), gate = binding + "_recording"; std::string hook_source, main_target;
@@ -114,7 +127,16 @@ void capture_cdp(const Json& o, Store& store, Process& process, std::atomic_bool
   if (o.at("http") == true) result["workerBodyCapturePolicy"] = "cdp-before-worker-main-execution;buffered-and-streamed-network-bytes;loading-finished-length-verified;timing-affected";
   auto write_request = [&](const std::string& key) { if (!written.insert(key).second) return; auto row = requests.at(key); store.append("catalog/resources.jsonl", row); store.event("http", "request-complete", row, scope(str(row, "sessionId"))); };
   auto fetch_body = [&](const std::string& session, const Json& id) {
-    auto body = cdp.call("Network.getResponseBody", {{"requestId", id}}, session); auto binary = field(body, "base64Encoded") == true;
+    const uint64_t body_timeout = std::max<uint64_t>(o.at("commandTimeout").get<uint64_t>(), 45000ULL);
+    Json body;
+    try {
+      body = cdp.call("Network.getResponseBody", {{"requestId", id}}, session, body_timeout);
+    } catch (const std::exception& first_error) {
+      if (std::string_view(first_error.what()).find("CDP command timeout:") == std::string_view::npos ||
+          (sessions.contains(session) && field(sessions.at(session), "detached") == true)) throw;
+      body = cdp.call("Network.getResponseBody", {{"requestId", id}}, session, body_timeout);
+    }
+    auto binary = field(body, "base64Encoded") == true;
     auto bytes = binary ? unbase64(str(body, "body")) : replacement_utf8(str(body, "body"));
     if (bytes.size() > o.at("maxBodyBytes").get<uint64_t>()) throw std::runtime_error("Response body exceeds byte budget");
     auto blob = store.blob(bytes, binary ? "cdp-decoded-bytes" : "cdp-decoded-text-utf8");
@@ -187,7 +209,21 @@ void capture_cdp(const Json& o, Store& store, Process& process, std::atomic_bool
     if (method.starts_with("Runtime.executionContext") || method.starts_with("Page.frame")) store.event("lifecycle", method, params, scope(session));
     else if (method == "Runtime.consoleAPICalled") store.event("console", "api", params, scope(session));
     else if (method == "Runtime.exceptionThrown") store.event("exception", "thrown", params, scope(session));
-    else if (method == "Runtime.bindingCalled" && str(params, "name") == binding) { try { auto payload = parse(str(params, "payload")); auto kind = str(payload, "kind"); if (!std::set<std::string>{"ready", "installed", "install-failed", "enter", "return", "throw", "gap"}.contains(kind)) throw std::runtime_error("Unknown hook event kind"); if (kind == "gap" || kind == "install-failed") store.gap("diagnostic-hook-gap", {{"sessionId", session}, {"payload", payload}}); auto context = scope(session); context.update({{"contextId", field(params, "executionContextId")}, {"fidelity", "diagnostic-js-hooks"}, {"trust", "page-observer-untrusted"}}); store.event("env", kind, payload, context); } catch (const std::exception& e) { store.gap("invalid-hook-event", {{"error", e.what()}}); } }
+    else if (method == "Runtime.bindingCalled" && str(params, "name") == binding) {
+      try {
+        auto payload = parse(str(params, "payload"));
+        auto kind = str(payload, "kind");
+        if (!std::set<std::string>{"ready", "installed", "install-failed", "enter", "return", "throw", "gap", "throttle"}.contains(kind))
+          throw std::runtime_error("Unknown hook event kind");
+        if (kind == "gap" || kind == "install-failed") store.gap("diagnostic-hook-gap", {{"sessionId", session}, {"payload", payload}});
+        else if (kind == "throttle") store.notice("diagnostic-hook-throttled", {{"sessionId", session}, {"payload", payload}});
+        auto context = scope(session);
+        context.update({{"contextId", field(params, "executionContextId")}, {"fidelity", "diagnostic-js-hooks"}, {"trust", "page-observer-untrusted"}});
+        store.event("env", kind, payload, context);
+      } catch (const std::exception& e) {
+        store.gap("invalid-hook-event", {{"error", sanitize_utf8(e.what())}});
+      }
+    }
     else if (o.at("scripts") == true && (method == "Debugger.scriptParsed" || method == "Debugger.scriptFailedToParse") && str(params, "url") != "v8trace://diagnostic-hooks") {
       try { auto key = session + '/' + str(params, "scriptId"); auto source = pending_sources.contains(key) ? std::move(pending_sources.at(key)) : cdp.call("Debugger.getScriptSource", {{"scriptId", params.at("scriptId")}}, session); pending_sources.erase(key); Json row = scope(session); row.update(params); if (source.contains("scriptSource")) { auto text_source = str(source, "scriptSource"); row["source"] = store.blob(replacement_utf8(text_source), "cdp-script-source-utf8"); row["sourceUtf16"] = store.blob(utf16le(text_source), "cdp-script-source-utf16le-lossless"); } if (source.contains("bytecode")) row["bytecode"] = store.blob(unbase64(str(source, "bytecode")), "cdp-wasm-bytecode"); store.append("catalog/scripts.jsonl", row); written_scripts.insert(key); auto context = scope(session); context["contextId"] = field(params, "executionContextId"); store.event("script", "parsed", row, context); } catch (const std::exception& e) { store.gap("script-source-unavailable", {{"sessionId", session}, {"scriptId", field(params, "scriptId")}, {"script", params}, {"error", e.what()}}); }
     } else if (o.at("http") == true && method.starts_with("Network.")) {
@@ -214,7 +250,8 @@ void capture_cdp(const Json& o, Store& store, Process& process, std::atomic_bool
         requests[key] = row; written.erase(key);
       } else if (method == "Network.responseReceived") { if (!requests.contains(key)) { Json row = scope(session); row.update({{"requestId", params.at("requestId")}, {"hop", 0}, {"type", field(params, "type")}, {"request", {{"url", field(params.at("response"), "url")}, {"method", nullptr}}}, {"conclusion", "pending"}}); requests[key] = row; store.gap("response-without-request-metadata", context); } requests[key]["response"] = params.at("response"); requests[key]["type"] = field(params, "type"); }
       else if (method == "Network.loadingFailed" && requests.contains(key)) { requests[key]["conclusion"] = "failed"; requests[key]["failure"] = params; write_request(key); }
-      else if (method == "Network.loadingFinished" && requests.contains(key) && !written.contains(key)) { auto& row = requests[key]; row["finished"] = params; row["conclusion"] = "complete"; auto status = field(field(row, "response"), "status"); if (str(row.at("request"), "method") == "HEAD" || status == 204 || status == 205 || status == 304) row["bodyConclusion"] = "no-body-by-http-semantics";
+      else if (method == "Network.loadingFinished" && requests.contains(key) && !written.contains(key)) { auto& row = requests[key]; row["finished"] = params; row["conclusion"] = "complete"; auto status = field(field(row, "response"), "status"); auto request_method = str(row.at("request"), "method"); auto content_length = cdp_header(field(field(row, "response"), "headers"), "Content-Length"); const bool zero_received = received_lengths[key] == 0 && !worker_streams.contains(key); const bool empty_body = zero_received && (request_method == "OPTIONS" || content_length == "0" || (status.is_number() && (status == 204 || status == 205 || status == 304))); if (request_method == "HEAD" || status == 204 || status == 205 || status == 304) row["bodyConclusion"] = "no-body-by-http-semantics";
+        else if (empty_body) { row["bodyConclusion"] = "empty-body-by-observation"; row["bodyBytes"] = 0; row["bodyBytesReason"] = "no Network.dataReceived and zero/absent Content-Length"; }
         else try {
           if (worker_streams.contains(key)) {
             const auto& stream = worker_streams.at(key);
@@ -223,7 +260,21 @@ void capture_cdp(const Json& o, Store& store, Process& process, std::atomic_bool
             row.update({{"body", blob}, {"bodyConclusion", blob.is_null() ? "capture-budget" : "captured"}, {"bodySessionId", session}, {"bodyReadPhase", "before-worker-main-script-execution-network-stream"}, {"bodyStreamIntegrity", {{"receivedBytes", received_lengths[key]}, {"storedBytes", stream.at("bytes")}, {"loadingFinishedObserved", true}}}});
             store.append("catalog/worker-body-streams.jsonl", {{"scope", context}, {"stream", stream}, {"integrity", row.at("bodyStreamIntegrity")}, {"body", blob}}); worker_streams.erase(key);
           } else if (cached_bodies.contains(key)) { row.update(cached_bodies.at(key)); cached_bodies.erase(key); } else row.update(fetch_body(session, params.at("requestId")));
-        } catch (const std::exception& e) { row["bodyConclusion"] = "cdp-unavailable"; row["bodyError"] = e.what(); store.gap("response-body-unavailable", {{"sessionId", session}, {"requestId", params.at("requestId")}, {"error", e.what()}}); } received_lengths.erase(key); write_request(key);
+        } catch (const std::exception& e) {
+          const auto err_text = std::string(e.what());
+          const auto sec_purpose = cdp_lower(cdp_header(field(row.at("request"), "headers"), "Sec-Purpose"));
+          const auto legacy_purpose = cdp_lower(cdp_header(field(row.at("request"), "headers"), "Purpose"));
+          const bool is_prefetch = sec_purpose.find("prefetch") != std::string::npos || legacy_purpose.find("prefetch") != std::string::npos;
+          const bool no_cdp_resource_data = err_text.find("No data found for resource with given identifier") != std::string::npos;
+          if (is_prefetch && zero_received && no_cdp_resource_data) {
+            row["bodyConclusion"] = "prefetch-body-not-buffered-by-cdp";
+            row["bodyError"] = err_text;
+            store.notice("cdp-prefetch-body-not-buffered", {{"sessionId", session}, {"requestId", params.at("requestId")}, {"url", field(row.at("request"), "url")}, {"secPurpose", sec_purpose.empty() ? legacy_purpose : sec_purpose}, {"receivedBytes", 0}, {"dataLost", false}, {"classification", "cdp-prefetch-not-buffered-in-renderer"}, {"error", err_text}});
+          } else {
+            row["bodyConclusion"] = "cdp-unavailable"; row["bodyError"] = err_text;
+            store.gap("response-body-unavailable", {{"sessionId", session}, {"requestId", params.at("requestId")}, {"error", err_text}});
+          }
+        } received_lengths.erase(key); write_request(key);
       }
     }
   };
@@ -274,7 +325,7 @@ void capture_cdp(const Json& o, Store& store, Process& process, std::atomic_bool
       if (!enabled) { if (o.at("http") == true) cdp.call("Network.disable", Json::object(), id); if (state.contains("sourceBreakpoint")) { cdp.call("Debugger.disable", Json::object(), id); state.erase("sourceBreakpoint"); } cdp.call("Runtime.disable", Json::object(), id); }
     }
   };
-  auto close_requests = [&](const std::string& conclusion) { for (auto& [key, row] : requests) if (!written.contains(key)) { row["conclusion"] = conclusion; row["bodyConclusion"] = "outside-recording-window"; write_request(key); store.gap("request-crosses-recording-window", {{"url", field(field(row, "request"), "url")}, {"window", window}}, false); } requests.clear(); written.clear(); cached_bodies.clear(); worker_streams.clear(); received_lengths.clear(); pending_sources.clear(); written_scripts.clear(); };
+  auto close_requests = [&](const std::string& conclusion) { for (auto& [key, row] : requests) if (!written.contains(key)) { row["conclusion"] = conclusion; row["bodyConclusion"] = "outside-recording-window"; write_request(key); Json close_details{{"url", field(field(row, "request"), "url")}, {"window", window}}; if (cdp_same_site(str(o, "url"), text(field(field(row, "request"), "url")))) store.gap("request-crosses-recording-window", close_details, false); else { close_details["classification"] = "cross-site-background"; store.notice("request-crosses-recording-window", close_details); } } requests.clear(); written.clear(); cached_bodies.clear(); worker_streams.clear(); received_lengths.clear(); pending_sources.clear(); written_scripts.clear(); };
   std::string failure;
   try {
     if (recording) start_trace();
@@ -309,7 +360,7 @@ void capture_cdp(const Json& o, Store& store, Process& process, std::atomic_bool
     if (!control) { auto drain_end = Clock::now() + std::chrono::seconds(1); while (Clock::now() < drain_end && pump()) {} }
   } catch (const std::exception& e) { store.gap("cdp-drain-error", {{"error", e.what()}}); if (failure.empty()) failure = e.what(); }
   if (control) { control->finish(!failure.empty()); state_changed(); result["recording"] = {{"protocol", "v8trace/recording/1"}, {"windowCount", windows.size()}, {"activeMilliseconds", clock.active_ms()}, {"pausedMilliseconds", clock.paused_ms()}, {"outsideWindowsCaptured", false}, {"stopReason", field(result, "stopReason")}}; store.json("recording-summary.json", result.at("recording")); if (windows.empty() && failure.empty()) result["captureConclusion"] = "no-recording-windows"; }
-  for (auto& [key, row] : requests) if (!written.contains(key)) { row["conclusion"] = "open-at-stop"; row["bodyConclusion"] = "not-finished-before-stop"; write_request(key); store.gap("request-open-at-stop", {{"url", field(field(row, "request"), "url")}}, false); }
+  for (auto& [key, row] : requests) if (!written.contains(key)) { row["conclusion"] = "open-at-stop"; row["bodyConclusion"] = "not-finished-before-stop"; write_request(key); Json stop_details{{"url", field(field(row, "request"), "url")}}; if (cdp_same_site(str(o, "url"), text(field(field(row, "request"), "url")))) store.gap("request-open-at-stop", stop_details, false); else { stop_details["classification"] = "cross-site-background"; store.notice("request-open-at-stop", stop_details); } }
   Json catalog = Json::array(); for (auto& [id, state] : sessions) catalog.push_back(state); store.json("catalog/targets.json", catalog); optional("Browser.close", Json::object(), "", false);
   if (!failure.empty()) throw std::runtime_error(failure);
 }

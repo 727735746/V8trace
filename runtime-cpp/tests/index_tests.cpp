@@ -77,8 +77,13 @@ void index_contract(const fs::path& root) {
     rejected([&] { index.run("SELECT missing FROM data"); }, "SQLite errors propagate");
     rejected([&] { index.each("SELECT value FROM data", Json::array(), [&](const Json&) { index.run("SELECT value FROM data"); }); }, "recursive cursor rejected");
     check(index.one("SELECT value FROM data").has_value(), "failed cursor reset");
-    check(index.one("PRAGMA cache_size")->at(0) == -8192, "bounded configured cache");
-    check(index.one("PRAGMA temp_store")->at(0) == 1, "file backed temporary sorting");
+    check(index.one("PRAGMA cache_size")->at(0) == -65536, "bounded configured cache");
+    check(index.one("PRAGMA temp_store")->at(0) == 2, "memory backed temporary sorting");
+    auto bool_row = index.one("SELECT ?, ?", Json::array({true, false}));
+    check(bool_row->at(0) == 1 && bool_row->at(1) == 0, "boolean parameters bind as SQLite integers");
+    for (unsigned q = 0; q < 80; ++q) {
+      check(index.one("SELECT " + std::to_string(q))->at(0) == q, "idle prepared statements evict cleanly past 64");
+    }
     check(text(index.one("PRAGMA quick_check")->at(0)) == "ok", "index structurally valid");
   }
   no_spool(root);

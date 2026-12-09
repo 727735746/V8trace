@@ -211,12 +211,26 @@ Json gap_diagnostic(const Json& gap, const Json& options) {
       action = "明细过滤器把该通道全部过滤掉。核对 detailFilter 与 catalog/scripts.jsonl 中的实际 URL；这是过滤决定，不是采集丢失，放宽表达式后重采即可。";
     } else if (reason == "detail-active-calls-at-capture-boundary") {
       stage = "detail-import"; source = "v8trace-call-lifecycle"; related = {"durationSeconds", "drainGraceMs", "jsCallDetail"};
-      action = "采集边界上仍有活跃调用。这是窗口切割事实，不是统计丢失；按 count/calls 核对未收尾的调用，需要完整调用链就延长窗口或加 drainGraceMs。";    } else if (reason == "jscall-writer-stats-missing" || reason == "jscall-final-statistics-unavailable") {
+      action = "采集边界上仍有活跃调用。这是窗口切割事实，不是统计丢失；按 count/calls 核对未收尾的调用，需要完整调用链就延长窗口或加 drainGraceMs。";    } else if (reason == "jscall-closure-boundary") {
+      stage = "detail-import"; source = "v8trace-closure";
+      related = {"closureBindings", "closureDepth", "closureNodes", "closureProperties", "closureScopes", "closureBindingsLimit"};
+      const auto sub = str(details, "reason", "unknown");
+      if (sub == "dynamic-or-module-state-not-resolved") {
+        action = "闭包快照只采集已分配的词法 Context 链，不凭空物化 ES Module live binding 或 with/eval 动态绑定；该边界为结构性策略记录（critical=false, dataLost=false），非调用或包丢失。";
+      } else if (sub == "depth-budget" || sub == "node-budget" || sub == "property-budget" || sub == "string-budget" || sub == "typed-array-budget" || sub == "value-graph-budget") {
+        action = "闭包值图达到显式配置的观察预算（" + sub + "），已保留原始节点边界（critical=false, dataLost=false）。若需要更深的值图，按需提高 closureDepth / closureNodes / closureProperties 后重采。";
+      } else {
+        action = "闭包绑定出现未解析/不可用边界（" + sub + "）。核对 samples 中的 callId/pointer 与 closure-summary.json，必要时提高 closureScopes / closureBindingsLimit。";
+      }
+    } else if (reason == "jscall-writer-stats-missing" || reason == "jscall-final-statistics-unavailable") {
       stage = "detail-import"; source = "v8trace-call-stats"; related = {"jsCallDetail", "jsCallValues"};
       const auto timing = str(details, "emissionTiming"); const bool merged = timing == "onstop-window" || timing == "onstop-category-already-disabled" || timing == "onstop-after-buffer-handoff" || field(details, "producers").is_array();
       action = merged
         ? "生产者统计回执 V8TraceCallStats 未出现在本次 trace，但调用数据本身完整：decodedEvents/decodedEntries 已逐条解码，缺的只是生产者终值回执而不是调用事件，见 jscall-writer-summary.json。停止期发射路径本身可用：同一构建 12 秒本地夹具（jsCallDetail=true、nativeTraceBufferKb=16384）收到了该回执。本窗口缺失的成因尚未定性，candidateCauses 是待排除项：256 MiB 环在高负载下丢包、停止时 disabled-by-default-v8.jscall 类别已关（DetailSessionStart 有 TRACE_EVENT_CATEGORY_GROUP_ENABLED 守卫、停止期发射路径没有）、该窗口 producer 未注册、导出或压缩环节截断。按 candidateCauses 逐项排除：先在本窗口 trace 原始字节里数 V8TraceCallStats 命中，再核对 producer 注册与环丢包计数；抬 maxBytes 或 nativeTraceBufferKb 不能替代定性。"
         : "生产者统计回执 V8TraceCallStats 未出现在本次 trace，且 records 里没有可归属的 producer 明细。已知事实：该事件只在 tracing 停止回调（OnStop/TearDown）里发射，DetailSessionStart 有 TRACE_EVENT_CATEGORY_GROUP_ENABLED 守卫、停止期发射路径没有；但停止时类别状态是否真会丢掉事件尚未定性，同一构建 12 秒本地夹具实测能收到回执。其余候选：环丢包、producer 未注册、导出截断。调用计数由解码事件流给出，见 jscall-writer-summary.json 的 decodedEvents/decodedEntries 与 statisticsSource。按 candidateCauses 逐项排除，不要用抬高预算冒充修复。";
+    } else if (reason == "native-recording-pause-window") {
+      stage = "recording"; source = "v8trace-native-recording"; related = {"nativeWindowSeconds", "durationSeconds", "recordingControl", "drainGraceMs"};
+      action = "自动分段在录制暂停期间让页面继续运行，暂停窗口内的页面活动完全不在 trace 里；本次暂停时长与累计值见 details.pauseMilliseconds/cumulativePauseMilliseconds。需要零缺漏的采集就把 nativeWindowSeconds 设为 0 走连续录制，不要靠缩小分段间隔掩盖这段空白。";
     } else if (reason == "http-request-open-at-flush" || reason == "request-open-at-stop") {
       stage = "http-import"; source = "chromium-network-service"; related = {"http", "durationSeconds", "recordingControl", "drainGraceMs"};
       const bool background = field(details, "openAtStopScope") == "background";

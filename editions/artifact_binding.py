@@ -12,6 +12,7 @@ import zipfile
 
 LIMIT = 100000
 DEPENDENCIES = ('json', 'zlib', 'brotli', 'zstd', 'ixwebsocket', 'sqlite', 'abseil', 're2')
+_DIGEST_CACHE = {}
 
 
 def require(value, message):
@@ -56,8 +57,11 @@ def plain_path(value, *, exists=True):
 def file_digest(file):
     file = plain_path(file)
     require(file.is_file(), 'A regular file is required: ' + str(file))
-    result = hashlib.sha256()
     before = file.stat()
+    cache_key = (str(file), before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) if before.st_ino else None
+    if cache_key is not None and cache_key in _DIGEST_CACHE:
+        return _DIGEST_CACHE[cache_key]
+    result = hashlib.sha256()
     with file.open('rb') as stream:
         for data in iter(lambda: stream.read(1048576), b''):
             result.update(data)
@@ -65,7 +69,12 @@ def file_digest(file):
     after = file.stat()
     require((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) == (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
             and (opened.st_dev, opened.st_ino) == (after.st_dev, after.st_ino), 'Input changed while hashing: ' + str(file))
-    return result.hexdigest()
+    digest = result.hexdigest()
+    if cache_key is not None:
+        if len(_DIGEST_CACHE) >= LIMIT:
+            _DIGEST_CACHE.clear()
+        _DIGEST_CACHE[cache_key] = digest
+    return digest
 
 
 def read_json(file):
@@ -199,18 +208,26 @@ def cmake_cache(root):
     return values
 
 
-def dependency_snapshot(build=None, dependency_root=None, compiler=None):
+def dependency_snapshot(build=None, dependency_root=None, compiler=None, prior=None):
     build = plain_path(build) if build else None
     cache = cmake_cache(build) if build else {}
     dependency_root = plain_path(dependency_root) if dependency_root else None
-    roots = {}
+    resolved_roots = {}
     for name in DEPENDENCIES:
         raw = str(dependency_root / '_deps' / (name + '-src')) if dependency_root else cache.get('FETCHCONTENT_SOURCE_DIR_' + name.upper()) or str(build / '_deps' / (name + '-src'))
-        root = plain_path(raw)
+        resolved_roots[name] = plain_path(raw)
+    resolved_compiler = reference(compiler or cache['CMAKE_CXX_COMPILER'])
+    if prior is not None:
+        existing = read_json(prior) if isinstance(prior, (str, os.PathLike)) else prior
+        assert_dependencies(existing)
+        if (existing.get('compiler') == resolved_compiler
+                and all(existing['dependencies'][name]['root'] == str(resolved_roots[name]) for name in DEPENDENCIES)):
+            return existing
+    roots = {}
+    for name, root in resolved_roots.items():
         files = inventory(root)
         roots[name] = dict(root=str(root), files=files, digest=object_digest(files), accessPolicy='read-only-source-use; verified before/after, no ACL or volume immutability claim')
-    compiler = reference(compiler or cache['CMAKE_CXX_COMPILER'])
-    return dict(protocol='v8trace/dependency-inputs/1', dependencies=roots, compiler=compiler, digest=object_digest(dict(roots=roots, compiler=compiler)))
+    return dict(protocol='v8trace/dependency-inputs/1', dependencies=roots, compiler=resolved_compiler, digest=object_digest(dict(roots=roots, compiler=resolved_compiler)))
 
 
 def assert_dependencies(snapshot):
@@ -447,7 +464,7 @@ def verify_archive(file):
 def main():
     parser = argparse.ArgumentParser(description='Local immutable source/component/acceptance/archive binding; no publication.')
     parser.add_argument('command', choices=('snapshot', 'check-source', 'dependencies', 'check-dependencies', 'native-inputs', 'runtime-receipt', 'seal', 'check', 'acceptance', 'archive', 'check-archive'))
-    for name in ('source', 'snapshot', 'dependencies', 'dependency-root', 'native-inputs', 'build', 'runtime', 'junit', 'package', 'runtime-acceptance', 'compiler', 'binding', 'report', 'archive', 'acceptance', 'output'):
+    for name in ('source', 'snapshot', 'dependencies', 'dependency-root', 'prior', 'native-inputs', 'build', 'runtime', 'junit', 'package', 'runtime-acceptance', 'compiler', 'binding', 'report', 'archive', 'acceptance', 'output'):
         parser.add_argument('--' + name, type=Path)
     parser.add_argument('--edition', choices=('community', 'professional'))
     parser.add_argument('--scope', choices=('all', 'runtime'), default='all')
@@ -456,7 +473,7 @@ def main():
     args = parser.parse_args()
     if args.command == 'snapshot': value = source_snapshot(args.source, args.edition)
     elif args.command == 'check-source': value = assert_source(read_json(args.snapshot), args.source, args.scope)
-    elif args.command == 'dependencies': value = dependency_snapshot(args.build, args.dependency_root, args.compiler)
+    elif args.command == 'dependencies': value = dependency_snapshot(args.build, args.dependency_root, args.compiler, args.prior)
     elif args.command == 'check-dependencies': value = read_json(args.dependencies); assert_dependencies(value)
     elif args.command == 'native-inputs': value = native_input(args.source, args.edition)
     elif args.command == 'runtime-receipt': value = runtime_receipt(args.snapshot, args.dependencies, args.runtime, args.junit)

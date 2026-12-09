@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/base/trace_event/v8trace-browser-record.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,72 @@
 +#ifndef BASE_TRACE_EVENT_V8TRACE_BROWSER_RECORD_H_
 +#define BASE_TRACE_EVENT_V8TRACE_BROWSER_RECORD_H_
 +
@@ -43,9 +43,10 @@
 +inline void Http(base::DictValue record) {
 +  Emit("disabled-by-default-v8.http", "http", std::move(record));
 +}
-+inline void Chunk(const std::string& id, const char* direction, uint64_t offset,
++inline bool Chunk(const std::string& id, const char* direction, uint64_t offset,
 +                  base::span<const uint8_t> bytes, const char* layer) {
-+  if (!Enabled("disabled-by-default-v8.http") || bytes.empty()) return;
++  if (!Enabled("disabled-by-default-v8.http") || bytes.empty()) return false;
++  bool all = true;
 +  while (!bytes.empty()) {
 +    auto part = bytes.first(std::min<size_t>(bytes.size(), 32768));
 +    base::DictValue record;
@@ -54,9 +55,21 @@
 +    record.Set("offset", base::NumberToString(offset));
 +    record.Set("bytes", static_cast<int>(part.size()));
 +    record.Set("base64", base::Base64Encode(part));
-+    Http(std::move(record));
++    all = Emit("disabled-by-default-v8.http", "http", std::move(record)) && all;
 +    offset += part.size(); bytes = bytes.subspan(part.size());
 +  }
++  return all;
++}
++inline void BodyChunkGap(const std::string& id, const char* direction, uint64_t begin,
++                         uint64_t bytes, const char* layer) {
++  base::DictValue gap;
++  gap.Set("kind", "body-chunk-gap"); gap.Set("requestId", id);
++  gap.Set("direction", direction); gap.Set("layer", layer);
++  gap.Set("offset", base::NumberToString(begin));
++  gap.Set("lostBytes", base::NumberToString(bytes));
++  gap.Set("classification", "native-tee-pause-lost");
++  gap.Set("attributedToThisRecordingWindow", false);
++  Emit("disabled-by-default-v8.http", "http", std::move(gap));
 +}
 +}
 +#endif
@@ -311,7 +324,7 @@
  #endif
 --- /dev/null
 +++ b/chrome/app/v8trace-lpac-startup.h
-@@ -0,0 +1,201 @@
+@@ -0,0 +1,217 @@
 +#ifndef CHROME_APP_V8TRACE_LPAC_STARTUP_H_
 +#define CHROME_APP_V8TRACE_LPAC_STARTUP_H_
 +
@@ -443,50 +456,66 @@
 +  if (!sids_created) {
 +    result.error = ::GetLastError(); return result;
 +  }
-+  struct Item { std::wstring path; bool directory; };
-+  std::vector<Item> items = {{root, true}};
-+  // Validate the entire bounded tree before the first ACL mutation.
++  bool root_missing = false;
++  result.path = root;
++  result.error = Inspect(root, true, restricted, world, packages, false, &root_missing);
++  if (result.error) return result;
++  if (!root_missing) {
++    const std::wstring exe_path = root + L"\\chrome.exe";
++    const std::wstring dll_path = root + L"\\chrome.dll";
++    bool exe_missing = true, dll_missing = true;
++    if (Inspect(exe_path, false, restricted, world, packages, false, &exe_missing) == ERROR_SUCCESS &&
++        !exe_missing &&
++        Inspect(dll_path, false, restricted, world, packages, false, &dll_missing) == ERROR_SUCCESS &&
++        !dll_missing) {
++      result.checked = 3;
++      result.path = root;
++      return result;
++    }
++  }
++  struct Item { std::wstring path; bool directory; bool missing; };
++  std::vector<Item> items = {{root, true, root_missing}};
++  size_t need_repair = 0;
 +  for (size_t i = 0; i < items.size(); ++i) {
-+    Item item = items[i];
-+    result.path = item.path;
-+    bool missing = false;
-+    result.error = Inspect(item.path, item.directory, restricted, world,
-+                           packages, false, &missing);
-+    if (result.error) return result;
++    result.path = items[i].path;
++    if (i > 0) {
++      bool missing = false;
++      result.error = Inspect(items[i].path, items[i].directory, restricted, world,
++                             packages, false, &missing);
++      if (result.error) return result;
++      items[i].missing = missing;
++    }
++    if (items[i].missing) ++need_repair;
 +    ++result.checked;
-+    if (!item.directory) continue;
++    if (!items[i].directory) continue;
 +    WIN32_FIND_DATAW data = {};
-+    HANDLE search = ::FindFirstFileW((item.path + L"\\*").c_str(), &data);
++    HANDLE search = ::FindFirstFileW((items[i].path + L"\\*").c_str(), &data);
 +    if (search == INVALID_HANDLE_VALUE) {
 +      result.error = ::GetLastError();
 +      if (result.error == ERROR_FILE_NOT_FOUND) { result.error = 0; continue; }
 +      return result;
 +    }
++    const std::wstring current_dir = items[i].path;
 +    do {
 +      if (std::wstring(data.cFileName) == L"." || std::wstring(data.cFileName) == L"..") continue;
-+      items.push_back({item.path + L"\\" + data.cFileName,
-+                       !!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)});
++      items.push_back({current_dir + L"\\" + data.cFileName,
++                       !!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY), false});
 +    } while (::FindNextFileW(search, &data));
 +    result.error = ::GetLastError();
 +    ::FindClose(search);
 +    if (result.error != ERROR_NO_MORE_FILES) return result;
 +    result.error = 0;
 +  }
-+  for (const auto& item : items) {
-+    result.path = item.path;
-+    bool missing = false;
-+    result.error = Inspect(item.path, item.directory, restricted, world,
-+                           packages, true, &missing);
-+    if (result.error) return result;
-+    if (missing) ++result.repaired;
-+  }
-+  for (const auto& item : items) {
-+    result.path = item.path;
-+    bool missing = false;
-+    result.error = Inspect(item.path, item.directory, restricted, world,
-+                           packages, false, &missing);
-+    if (!result.error && missing) result.error = ERROR_ACCESS_DENIED;
-+    if (result.error) return result;
++  if (need_repair > 0) {
++    for (const auto& item : items) {
++      if (!item.missing) continue;
++      result.path = item.path;
++      bool missing = false;
++      result.error = Inspect(item.path, item.directory, restricted, world,
++                             packages, true, &missing);
++      if (result.error) return result;
++      if (missing) ++result.repaired;
++    }
 +  }
 +  result.path = root;
 +  return result;
@@ -510,7 +539,7 @@
 +      std::to_wstring(result.repaired) + L" path=" + result.path;
 +}
 +
-+}  // namespace v8trace_lpac
++}
 +
 +#endif
 --- a/chrome/browser/chrome_browser_main.cc
@@ -584,17 +613,21 @@
      PrefService* local_state = g_browser_process->local_state();
 --- /dev/null
 +++ b/chrome/browser/v8trace-recording-browser.h
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,91 @@
 +#ifndef CHROME_BROWSER_V8TRACE_RECORDING_BROWSER_H_
 +#define CHROME_BROWSER_V8TRACE_RECORDING_BROWSER_H_
++#include <memory>
++#include <vector>
 +#include "chrome/browser/v8trace-recording-control.h"
 +#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 +#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 +#include "chrome/browser/ui/tabs/tab_strip_model.h"
 +#include "content/public/browser/browser_context.h"
 +#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_handle.h"
 +#include "content/public/browser/storage_partition.h"
 +#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
 +
 +namespace v8trace_recording {
 +inline content::WebContents* Contents() {
@@ -618,11 +651,63 @@
 +  content::NavigationController::LoadURLParams params(url);
 +  contents->GetController().LoadURLWithParams(params); return true;
 +}
++class HttpDrainNavigation final : public content::WebContentsObserver {
++ public:
++  HttpDrainNavigation(content::WebContents* contents, base::OnceCallback<void(bool)> done)
++      : content::WebContentsObserver(contents), done_(std::move(done)) {}
++  void Start() {
++    deadline_.Start(FROM_HERE, base::Seconds(30), base::BindOnce(&HttpDrainNavigation::Finish, base::Unretained(this), false));
++    content::NavigationController::LoadURLParams params(GURL("about:blank"));
++    web_contents()->GetController().LoadURLWithParams(params);
++  }
++  void DidFinishNavigation(content::NavigationHandle* navigation) override {
++    if (!navigation->IsInPrimaryMainFrame()) return;
++    if (navigation->GetURL() != GURL("about:blank")) return;
++    if (!navigation->HasCommitted()) {
++      Finish(false);
++      return;
++    }
++    if (navigation->IsSameDocument()) return;
++    Finish(!navigation->IsErrorPage());
++  }
++  void WebContentsDestroyed() override { Finish(false); }
++ private:
++  void Finish(bool success) {
++    deadline_.Stop(); Observe(nullptr); auto done = std::move(done_); delete this;
++    std::move(done).Run(success);
++  }
++  base::OnceCallback<void(bool)> done_;
++  base::OneShotTimer deadline_;
++};
++inline bool DrainHttp(base::OnceCallback<void(bool)> done) {
++  auto* collection = GlobalBrowserCollection::GetInstance();
++  if (!collection) return false;
++  std::vector<base::WeakPtr<content::WebContents>> pages;
++  collection->ForEach([&](BrowserWindowInterface* browser) {
++    if (auto* tabs = browser->GetTabStripModel())
++      for (int index = 0; index < tabs->count(); ++index) if (auto* contents = tabs->GetWebContentsAt(index)) pages.push_back(contents->GetWeakPtr());
++    return true;
++  });
++  if (pages.empty()) return false;
++  auto remaining = std::make_shared<size_t>(pages.size());
++  auto success = std::make_shared<bool>(true);
++  auto completed = std::make_shared<base::OnceCallback<void(bool)>>(std::move(done));
++  for (auto contents : pages) {
++    auto callback = base::BindOnce([](std::shared_ptr<size_t> count, std::shared_ptr<bool> result,
++        std::shared_ptr<base::OnceCallback<void(bool)>> complete, bool committed) {
++      *result = *result && committed;
++      if (!--*count) std::move(*complete).Run(*result);
++    }, remaining, success, completed);
++    if (contents) (new HttpDrainNavigation(contents.get(), std::move(callback)))->Start();
++    else std::move(callback).Run(false);
++  }
++  return true;
++}
 +}
 +#endif
 --- /dev/null
 +++ b/chrome/browser/v8trace-recording-control.h
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,321 @@
 +#ifndef CHROME_BROWSER_V8TRACE_RECORDING_CONTROL_H_
 +#define CHROME_BROWSER_V8TRACE_RECORDING_CONTROL_H_
 +
@@ -661,6 +746,7 @@
 +namespace v8trace_recording {
 +network::mojom::NetworkContext* GetNetworkContext();
 +bool Navigate(const GURL& url);
++bool DrainHttp(base::OnceCallback<void(bool)> done);
 +class Controller {
 + public:
 +  static Controller& Get() { static base::NoDestructor<Controller> instance; return *instance; }
@@ -730,6 +816,18 @@
 +    capture_id_ = *capture; token_ = *token; output_ = base::FilePath::FromUTF8Unsafe(*output).NormalizePathSeparators(); url_ = GURL(*url);
 +    if (!directory_.IsAbsolute() || output_ != directory_.DirName().AppendASCII("native-output") || !url_.is_valid() || !url_.SchemeIsHTTPOrHTTPS()) { Fail("Recording output directory or URL invalid"); return; }
 +    paused_ = *config->FindBool("startPaused"); trace_enabled_ = *config->FindBool("trace"); netlog_enabled_ = *config->FindBool("netLog");
++    if (base::CommandLine::ForCurrentProcess()->HasSwitch("v8-trace-protobuf-export")) {
++      auto* limit = config->FindString("maxTraceFileBytes");
++      auto* format = config->FindString("traceFormat");
++      auto* export_protocol = config->FindString("traceExportProtocol");
++      if (!limit || !base::StringToUint64(*limit, &max_trace_file_bytes_) || !max_trace_file_bytes_ ||
++          !format || *format != "perfetto-protobuf" || !export_protocol || *export_protocol != "v8trace/perfetto-file-export/2") {
++        Fail("Native streaming trace format or byte bound invalid"); return;
++      }
++    }
++    http_drain_ = config->FindBool("httpDrain").value_or(false);
++    startup_trace_handoff_ = config->FindBool("startupTraceHandoff").value_or(false);
++    if (http_drain_ && !netlog_enabled_) { Fail("HTTP drain requires its native network witness"); return; }
 +    if (!base::JSONWriter::Write(*tracing, &trace_config_)) { Fail("Recording trace configuration encoding failed"); return; }
 +    busy_ = false; waiting_for_browser_ = true; browser_deadline_ = base::TimeTicks::Now() + base::Seconds(30);
 +    timer_.Start(FROM_HERE, base::Milliseconds(100), base::BindRepeating(&Controller::Poll, base::Unretained(this))); Poll();
@@ -762,26 +860,47 @@
 +    auto* protocol = request->FindString("protocol"); auto* capture = request->FindString("captureId"); auto* token = request->FindString("token"); auto* sequence = request->FindString("sequence"); auto* command = request->FindString("command");
 +    if (!protocol || *protocol != kProtocol || !capture || *capture != capture_id_ || !token || *token != token_ || !sequence || *sequence != base::NumberToString(sequence_ + 1) || !command) { Fail("Recording command identity or sequence invalid"); return; }
 +    ++sequence_;
++    if (state_ == "draining-http" && *command != "finish") { Fail("HTTP drain accepts only the final finish command"); return; }
 +    if (*command == "finish") Finish();
++    else if (*command == "drain") Drain();
 +    else if (*command == "pause") { if (paused_) Stable(); else End(false); }
 +    else if (*command == "resume") { if (paused_) Begin(); else Stable(); }
 +    else Fail("Unknown recording command");
 +  }
 +  void Begin() {
 +    busy_ = true; state_ = "resuming"; paused_ = false; ++window_; window_started_ = base::Time::Now().InMillisecondsSinceUnixEpoch();
-+    trace_file_ = trace_enabled_ ? "trace-" + base::NumberToString(window_) + ".json" : "";
++    trace_file_ = trace_enabled_ ? "trace-" + base::NumberToString(window_) + (base::CommandLine::ForCurrentProcess()->HasSwitch("v8-trace-protobuf-export") ? ".pftrace" : ".json") : "";
 +    netlog_file_ = netlog_enabled_ ? "netlog-" + base::NumberToString(window_) + ".json" : "";
 +    remaining_ = int(trace_enabled_) + int(netlog_enabled_);
 +    if (!remaining_) { Stable(); return; }
 +    if (trace_enabled_) {
 +      auto* tracing = content::TracingController::GetInstance();
-+      if (tracing->IsTracing() || !tracing->StartTracing(base::trace_event::TraceConfig(trace_config_), base::BindOnce(&Controller::TraceStarted, base::Unretained(this)))) { Fail("Native tracing session start rejected"); return; }
-+      trace_started_ = true;
++      if (tracing->IsTracing()) {
++        if (!startup_trace_handoff_) { Fail("Native tracing session already active"); return; }
++        trace_started_ = true; adopted_startup_trace_ = true; startup_trace_handoff_ = false; TraceStarted();
++      } else if (base::CommandLine::ForCurrentProcess()->HasSwitch("v8-trace-protobuf-export")) {
++        io_->PostTaskAndReplyWithResult(FROM_HERE,
++            base::BindOnce([](base::FilePath path) { return base::File(path, base::File::FLAG_CREATE | base::File::FLAG_WRITE); }, output_.AppendASCII(trace_file_)),
++            base::BindOnce(&Controller::StartTraceFile, base::Unretained(this)));
++      } else {
++        if (!tracing->StartTracing(base::trace_event::TraceConfig(trace_config_), base::BindOnce(&Controller::TraceStarted, base::Unretained(this)))) { Fail("Native tracing session start rejected"); return; }
++        trace_started_ = true;
++      }
 +    }
 +    if (netlog_enabled_) {
 +      auto file = output_.AppendASCII(netlog_file_);
 +      io_->PostTaskAndReplyWithResult(FROM_HERE, base::BindOnce([](base::FilePath path) { return base::File(path, base::File::FLAG_CREATE | base::File::FLAG_WRITE); }, file), base::BindOnce(&Controller::StartNetLog, base::Unretained(this)));
 +    }
++  }
++  void StartTraceFile(base::File file) {
++    if (state_ != "resuming") return;
++    if (!file.IsValid()) { Fail("Native raw trace file create failed"); return; }
++    if (!content::TracingController::GetInstance()->StartTracingToFile(
++            base::trace_event::TraceConfig(trace_config_), std::move(file), max_trace_file_bytes_,
++            base::BindOnce(&Controller::TraceStarted, base::Unretained(this)))) {
++      Fail("Native streaming trace session start rejected"); return;
++    }
++    trace_started_ = true;
 +  }
 +  void TraceStarted() { PartDone(0); }
 +  void StartNetLog(base::File file) {
@@ -791,17 +910,47 @@
 +    netlog_->Start(std::move(file), std::move(constants), net::NetLogCaptureMode::kEverything, network::mojom::NetLogExporter::kUnlimitedFileSize, base::BindOnce(&Controller::NetLogStarted, base::Unretained(this)));
 +  }
 +  void NetLogStarted(int error) { if (!error) netlog_started_ = true; PartDone(error); }
++  void Drain() {
++    if (!http_drain_ || paused_ || state_ == "draining-http") { Fail("HTTP drain is not available in the current recording state"); return; }
++    busy_ = true; state_ = "draining-http";
++    if (!DrainHttp(base::BindOnce(&Controller::HttpDrained, base::Unretained(this)))) Fail("Owned capture pages were unavailable for HTTP drain");
++  }
++  void HttpDrained(bool committed) {
++    if (state_ == "error" || state_ == "finished") return;
++    if (!committed) { Fail("Owned capture navigation did not commit before HTTP drain"); return; }
++    http_navigation_committed_ = true; Stable();
++  }
 +  void End(bool finish) {
 +    busy_ = true; state_ = finish ? "finishing" : "pausing"; finishing_ = finish;
 +    remaining_ = int(trace_started_) + int(netlog_started_);
 +    if (!remaining_) { Ended(); return; }
 +    if (trace_started_) {
-+      auto endpoint = content::TracingController::CreateFileEndpoint(output_.AppendASCII(trace_file_), base::BindOnce(&Controller::TraceStopped, base::Unretained(this)), base::TaskPriority::USER_BLOCKING);
-+      if (!content::TracingController::GetInstance()->StopTracing(endpoint)) { Fail("Native tracing session stop rejected"); return; }
++      auto* tracing = content::TracingController::GetInstance();
++      if (base::CommandLine::ForCurrentProcess()->HasSwitch("v8-trace-protobuf-export") && !adopted_startup_trace_) {
++        if (!tracing->StopTracingToFile(base::BindOnce(&Controller::FileTraceStopped, base::Unretained(this)))) { Fail("Native streaming trace stop rejected"); return; }
++      } else {
++        auto endpoint = content::TracingController::CreateFileEndpoint(output_.AppendASCII(trace_file_), base::BindOnce(&Controller::TraceStopped, base::Unretained(this)), base::TaskPriority::USER_BLOCKING);
++        if (!tracing->StopTracing(endpoint)) { Fail("Native tracing session stop rejected"); return; }
++      }
 +    }
 +    if (netlog_started_) netlog_->Stop(base::DictValue(), base::BindOnce(&Controller::PartDone, base::Unretained(this)));
 +  }
-+  void TraceStopped() { PartDone(0); }
++  void FileTraceStopped(bool success) {
++    if (!success) { Fail("Native streaming trace ended early, hit its byte limit or failed file I/O/final flush"); return; }
++    TraceStopped();
++  }
++  static bool TraceFileNonempty(const base::FilePath& path) {
++    base::File file(path, base::File::FLAG_OPEN | base::File::FLAG_READ);
++    return file.IsValid() && file.GetLength() > 0;
++  }
++  void TraceStopped() {
++    io_->PostTaskAndReplyWithResult(FROM_HERE, base::BindOnce(&TraceFileNonempty, output_.AppendASCII(trace_file_)),
++        base::BindOnce(&Controller::TraceOutputVerified, base::Unretained(this)));
++  }
++  void TraceOutputVerified(bool nonempty) {
++    if (!nonempty) { Fail("Native trace export was empty or unreadable"); return; }
++    PartDone(0);
++  }
 +  void PartDone(int error) {
 +    if (state_ == "error" || state_ == "finished") return;
 +    if (error) { Fail("Recording NetLog operation failed: " + base::NumberToString(error)); return; }
@@ -809,8 +958,15 @@
 +    if (state_ == "resuming") Stable(); else Ended();
 +  }
 +  void Ended() {
-+    trace_started_ = netlog_started_ = false; paused_ = true;
++    trace_started_ = netlog_started_ = adopted_startup_trace_ = false; paused_ = true;
 +    last_window_ = base::DictValue(); last_window_.Set("index", base::NumberToString(window_)); last_window_.Set("trace", trace_file_); last_window_.Set("netlog", netlog_file_); last_window_.Set("startedAt", base::NumberToString(window_started_)); last_window_.Set("finishedAt", base::NumberToString(base::Time::Now().InMillisecondsSinceUnixEpoch()));
++    last_window_.Set("traceFormat", base::CommandLine::ForCurrentProcess()->HasSwitch("v8-trace-protobuf-export") ? "perfetto-protobuf" : "json");
++    last_window_.Set("traceExportProtocol", "v8trace/perfetto-file-export/2");
++    if (base::CommandLine::ForCurrentProcess()->HasSwitch("v8-trace-protobuf-export")) {
++      last_window_.Set("fileStreamingProtocol", "v8trace/native-live-file/1");
++      last_window_.Set("fileWritePeriodMilliseconds", 1000);
++      last_window_.Set("maxTraceFileBytes", base::NumberToString(max_trace_file_bytes_));
++    }
 +    if (finishing_ || shutting_down_) state_ = "finished";
 +    Stable();
 +  }
@@ -820,7 +976,7 @@
 +    else { state_ = "finished"; Stable(); }
 +  }
 +  void Stable() {
-+    if (state_ != "finished") state_ = paused_ ? "paused" : "recording";
++    if (state_ != "finished" && state_ != "draining-http") state_ = paused_ ? "paused" : "recording";
 +    busy_ = true;
 +    WriteStatus(base::BindOnce(&Controller::Written, base::Unretained(this)));
 +  }
@@ -839,6 +995,10 @@
 +    status.Set("protocol", kProtocol); status.Set("captureId", capture_id_); status.Set("token", token_);
 +    status.Set("browserPid", static_cast<double>(base::GetCurrentProcId())); status.Set("sequence", base::NumberToString(sequence_));
 +    status.Set("state", state_); status.Set("paused", paused_);
++    if (http_drain_) {
++      base::DictValue drain; drain.Set("protocol", "v8trace/http-drain/1"); drain.Set("navigationCommitted", http_navigation_committed_);
++      status.Set("httpDrain", std::move(drain));
++    }
 +    if (!last_window_.empty()) status.Set("lastWindow", last_window_.Clone());
 +    if (!error_.empty()) status.Set("error", error_);
 +    std::string bytes;
@@ -854,7 +1014,10 @@
 +
 +  bool started_ = false, busy_ = false, paused_ = true, waiting_for_browser_ = false, navigated_ = false, shutting_down_ = false;
 +  bool trace_enabled_ = false, netlog_enabled_ = false, trace_started_ = false, netlog_started_ = false, finishing_ = false;
++  bool http_drain_ = false, http_navigation_committed_ = false;
++  bool startup_trace_handoff_ = false, adopted_startup_trace_ = false;
 +  int remaining_ = 0; uint64_t sequence_ = 0, window_ = 0; int64_t window_started_ = 0;
++  uint64_t max_trace_file_bytes_ = 0;
 +  std::string capture_id_, token_, trace_config_, state_ = "starting", error_, trace_file_, netlog_file_;
 +  base::FilePath config_file_, directory_, output_; GURL url_; base::DictValue last_window_;
 +  base::RepeatingTimer timer_; base::TimeTicks browser_deadline_; base::OnceClosure finished_;
@@ -914,6 +1077,281 @@
        switches::kDisableInProcessStackTraces,
        sandbox::policy::switches::kDisableLandlockSandbox,
        sandbox::policy::switches::kDisableSeccompFilterSandbox,
+--- a/content/browser/tracing/tracing_controller_impl.cc
++++ b/content/browser/tracing/tracing_controller_impl.cc
+@@ -32,6 +32,7 @@
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
++#include "base/unguessable_token.h"
+ #include "base/trace_event/trace_config.h"
+ #include "base/tracing/protos/grit/tracing_proto_resources.h"
+ #include "base/values.h"
+@@ -257,6 +258,25 @@
+     const base::trace_event::TraceConfig& trace_config,
+     StartTracingDoneCallback callback,
+     bool privacy_filtering_enabled) {
++  return StartTracingWithFile(trace_config, std::move(callback),
++                              privacy_filtering_enabled, base::File(), 0);
++}
++
++bool TracingControllerImpl::StartTracingToFile(
++    const base::trace_event::TraceConfig& trace_config,
++    base::File output_file, uint64_t max_file_bytes,
++    StartTracingDoneCallback callback) {
++  if (!output_file.IsValid() || !max_file_bytes ||
++      !base::CommandLine::ForCurrentProcess()->HasSwitch("v8-trace-protobuf-export"))
++    return false;
++  return StartTracingWithFile(trace_config, std::move(callback), false,
++                              std::move(output_file), max_file_bytes);
++}
++
++bool TracingControllerImpl::StartTracingWithFile(
++    const base::trace_event::TraceConfig& trace_config,
++    StartTracingDoneCallback callback, bool privacy_filtering_enabled,
++    base::File output_file, uint64_t max_file_bytes) {
+   DCHECK_CURRENTLY_ON(BrowserThread::UI);
+   // TODO(chiniforooshan): The actual value should be received by callback and
+   // this function should return void.
+@@ -280,17 +300,28 @@
+   trace_config_ =
+       std::make_unique<base::trace_event::TraceConfig>(trace_config);
+ 
++  v8trace_tracing_disabled_ = false;
++  v8trace_disable_succeeded_ = false;
++  v8trace_file_output_ = output_file.IsValid();
++  v8trace_file_completion_callback_.Reset();
+   DCHECK(!tracing_session_host_);
+   ConnectToServiceIfNeeded();
+ 
+   perfetto::TraceConfig perfetto_config =
+       tracing::GetDefaultPerfettoConfig(trace_config, privacy_filtering_enabled,
+-                                        /*convert_to_legacy_json=*/true);
+-
++                                        /*convert_to_legacy_json=*/!base::CommandLine::ForCurrentProcess()->HasSwitch("v8-trace-protobuf-export"));
++
++  if (v8trace_file_output_) {
++    perfetto_config.set_write_into_file(true);
++    perfetto_config.set_file_write_period_ms(1000);
++    perfetto_config.set_max_file_size_bytes(max_file_bytes);
++    perfetto_config.set_unique_session_name("v8trace/streaming-file/2/" +
++        base::UnguessableToken::Create().ToString());
++  }
+   consumer_host_->EnableTracing(
+       tracing_session_host_.BindNewPipeAndPassReceiver(),
+       receiver_.BindNewPipeAndPassRemote(), std::move(perfetto_config),
+-      base::File());
++      std::move(output_file));
+   receiver_.set_disconnect_handler(base::BindOnce(
+       &TracingControllerImpl::OnTracingFailed, base::Unretained(this)));
+   tracing_session_host_.set_disconnect_handler(base::BindOnce(
+@@ -311,7 +342,7 @@
+ bool TracingControllerImpl::StopTracing(
+     const scoped_refptr<TraceDataEndpoint>& trace_data_endpoint,
+     const std::string& agent_label) {
+-  if (!IsTracing() || drainer_ || !tracing_session_host_)
++  if (!IsTracing() || drainer_ || !tracing_session_host_ || v8trace_file_output_)
+     return false;
+   DCHECK_CURRENTLY_ON(BrowserThread::UI);
+ 
+@@ -331,12 +362,38 @@
+   drainer_ =
+       std::make_unique<mojo::DataPipeDrainer>(this, std::move(consumer_handle));
+ 
+-  tracing_session_host_->DisableTracingAndEmitJson(
+-      agent_label, std::move(producer_handle),
+-      base::BindOnce(&TracingControllerImpl::OnReadBuffersComplete,
+-                     base::Unretained(this)));
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("v8-trace-protobuf-export")) {
++    v8trace_protobuf_stream_ = std::move(producer_handle);
++    if (v8trace_tracing_disabled_) {
++      OnTracingDisabled(v8trace_disable_succeeded_);
++    } else {
++      tracing_session_host_->DisableTracing();
++    }
++  } else {
++    tracing_session_host_->DisableTracingAndEmitJson(
++        agent_label, std::move(producer_handle),
++        base::BindOnce(&TracingControllerImpl::OnReadBuffersComplete,
++                       base::Unretained(this)));
++  }
+ 
+   // TODO(chiniforooshan): Is the return value used anywhere?
++  return true;
++}
++
++bool TracingControllerImpl::StopTracingToFile(
++    base::OnceCallback<void(bool)> callback) {
++  DCHECK_CURRENTLY_ON(BrowserThread::UI);
++  if (!v8trace_file_output_ || !IsTracing() || !tracing_session_host_ ||
++      v8trace_file_completion_callback_)
++    return false;
++  if (v8trace_tracing_disabled_) {
++    CompleteFlush();
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(std::move(callback), false));
++  } else {
++    v8trace_file_completion_callback_ = std::move(callback);
++    tracing_session_host_->DisableTracing();
++  }
+   return true;
+ }
+ 
+@@ -367,10 +424,35 @@
+     std::move(start_tracing_callback_).Run();
+ }
+ 
+-void TracingControllerImpl::OnTracingDisabled(bool) {}
++void TracingControllerImpl::OnTracingDisabled(bool tracing_succeeded) {
++  v8trace_tracing_disabled_ = true;
++  v8trace_disable_succeeded_ = tracing_succeeded;
++  if (v8trace_file_output_) {
++    if (v8trace_file_completion_callback_) {
++      auto callback = std::move(v8trace_file_completion_callback_);
++      CompleteFlush();
++      std::move(callback).Run(tracing_succeeded);
++    }
++    return;
++  }
++  if (!v8trace_protobuf_stream_.is_valid())
++    return;
++  if (!tracing_succeeded) {
++    v8trace_protobuf_stream_.reset();
++    CompleteFlush();
++    return;
++  }
++  tracing_session_host_->ReadBuffers(
++      std::move(v8trace_protobuf_stream_),
++      base::BindOnce(&TracingControllerImpl::OnReadBuffersComplete,
++                     base::Unretained(this)));
++}
+ 
+ void TracingControllerImpl::OnTracingFailed() {
++  auto callback = std::move(v8trace_file_completion_callback_);
+   CompleteFlush();
++  if (callback)
++    std::move(callback).Run(false);
+ }
+ 
+ void TracingControllerImpl::OnDataAvailable(base::span<const uint8_t> data) {
+@@ -385,6 +467,11 @@
+   if (trace_data_endpoint_)
+     trace_data_endpoint_->ReceivedTraceFinalContents();
+ 
++  v8trace_protobuf_stream_.reset();
++  v8trace_tracing_disabled_ = false;
++  v8trace_disable_succeeded_ = false;
++  v8trace_file_output_ = false;
++  v8trace_file_completion_callback_.Reset();
+   trace_data_endpoint_ = nullptr;
+   trace_config_ = nullptr;
+   drainer_ = nullptr;
+--- a/content/browser/tracing/tracing_controller_impl.h
++++ b/content/browser/tracing/tracing_controller_impl.h
+@@ -68,6 +68,10 @@
+   bool StopTracing(const scoped_refptr<TraceDataEndpoint>& endpoint) override;
+   bool StopTracing(const scoped_refptr<TraceDataEndpoint>& endpoint,
+                    const std::string& agent_label) override;
++  bool StartTracingToFile(const base::trace_event::TraceConfig& trace_config,
++                          base::File output_file, uint64_t max_file_bytes,
++                          StartTracingDoneCallback callback) override;
++  bool StopTracingToFile(base::OnceCallback<void(bool)> callback) override;
+   bool GetTraceBufferUsage(GetTraceBufferUsageCallback callback) override;
+   bool IsTracing() override;
+ 
+@@ -81,6 +85,10 @@
+   friend std::default_delete<TracingControllerImpl>;
+ 
+   ~TracingControllerImpl() override;
++  bool StartTracingWithFile(const base::trace_event::TraceConfig& trace_config,
++                            StartTracingDoneCallback callback,
++                            bool privacy_filtering_enabled,
++                            base::File output_file, uint64_t max_file_bytes);
+   void InitializeDataSources();
+   void ConnectToServiceIfNeeded();
+   static void RecorderMetadataToBundle(
+@@ -113,6 +121,11 @@
+   scoped_refptr<TraceDataEndpoint> trace_data_endpoint_;
+   bool is_data_complete_ = false;
+   bool read_buffers_complete_ = false;
++  mojo::ScopedDataPipeProducerHandle v8trace_protobuf_stream_;
++  bool v8trace_tracing_disabled_ = false;
++  bool v8trace_disable_succeeded_ = false;
++  bool v8trace_file_output_ = false;
++  base::OnceCallback<void(bool)> v8trace_file_completion_callback_;
+ 
+   std::unique_ptr<TracingDelegate> delegate_;
+ 
+--- a/content/browser/tracing/tracing_controller_impl_data_endpoint.cc
++++ b/content/browser/tracing/tracing_controller_impl_data_endpoint.cc
+@@ -6,6 +6,7 @@
+ #include <tuple>
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/compiler_specific.h"
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+@@ -99,6 +100,12 @@
+     if (file_ != nullptr)
+       return true;
+ 
++    const base::cstring_view file_mode =
++        base::CommandLine::ForCurrentProcess()->HasSwitch(
++            "v8-trace-protobuf-export")
++            ? base::cstring_view("wb")
++            : base::cstring_view("w");
++
+     // The temporary trace file is produced in the same folder since paths must
+     // be on the same volume.
+     base::File temp_file = CreateAndOpenTemporaryFileInDir(file_path_.DirName(),
+@@ -108,13 +115,13 @@
+       // it's still owned by base::File. So we have to close it first and then
+       // reopen as FILE*.
+       temp_file.Close();
+-      file_.reset(base::OpenFile(pending_file_path_, "w"));
++      file_.reset(base::OpenFile(pending_file_path_, file_mode));
+     } else {
+       LOG(WARNING) << "Unable to use temporary file " << pending_file_path_
+                    << ": "
+                    << base::File::ErrorToString(temp_file.error_details());
+       pending_file_path_.clear();
+-      file_.reset(base::OpenFile(file_path_, "w"));
++      file_.reset(base::OpenFile(file_path_, file_mode));
+       LOG_IF(ERROR, file_ == nullptr)
+           << "Failed to open " << file_path_.value();
+     }
+--- a/content/public/browser/tracing_controller.h
++++ b/content/public/browser/tracing_controller.h
+@@ -6,11 +6,13 @@
+ #define CONTENT_PUBLIC_BROWSER_TRACING_CONTROLLER_H_
+ 
+ #include <stddef.h>
++#include <stdint.h>
+ 
+ #include <memory>
+ #include <set>
+ #include <string>
+ 
++#include "base/files/file.h"
+ #include "base/functional/callback.h"
+ #include "base/memory/ref_counted.h"
+ #include "base/task/task_traits.h"
+@@ -107,6 +109,14 @@
+                             privacy_filtering_enabled);
+   }
+ 
++  virtual bool StartTracingToFile(
++      const base::trace_event::TraceConfig& trace_config,
++      base::File output_file, uint64_t max_file_bytes,
++      StartTracingDoneCallback callback) { return false; }
++  virtual bool StopTracingToFile(base::OnceCallback<void(bool)> callback) {
++    return false;
++  }
++
+   // Stop tracing (recording traces) on all processes.
+   //
+   // Child processes typically are caching trace data and only rarely flush
 --- a/gin/v8_initializer.cc
 +++ b/gin/v8_initializer.cc
 @@ -16,6 +16,7 @@
@@ -924,22 +1362,23 @@
  #include "base/check.h"
  #include "base/check_op.h"
  #include "base/containers/span.h"
-@@ -286,6 +287,15 @@
+@@ -285,6 +286,16 @@
+         base::SPLIT_WANT_NONEMPTY);
      for (const auto& flag : flag_list) {
        v8::V8::SetFlagsFromString(std::string(flag).c_str(), flag.size());
-     }
++    }
 +  }
 +  const auto* command = base::CommandLine::InitializedForCurrentProcess()
 +                            ? base::CommandLine::ForCurrentProcess() : nullptr;
 +  if (command && command->HasSwitch("v8-trace-vmp-config")) {
 +    auto config = command->GetSwitchValueASCII("v8-trace-vmp-config");
-+    CHECK(!config.empty() && config.size() <= 32768 &&
-+          config.find_first_of(" \t\r\n") == std::string::npos);
-+    const std::string flag = "--trace-vmp-config=" + config;
-+    v8::V8::SetFlagsFromString(flag.c_str(), flag.size());
++    if (!config.empty() && config.size() <= 32768 &&
++        config.find_first_of(" \t\r\n") == std::string::npos) {
++      const std::string flag = "--trace-vmp-config=" + config;
++      v8::V8::SetFlagsFromString(flag.c_str(), flag.size());
+     }
    }
  }
- 
 --- a/net/base/upload_data_stream.cc
 +++ b/net/base/upload_data_stream.cc
 @@ -3,6 +3,7 @@
@@ -1390,7 +1829,7 @@
  
 --- /dev/null
 +++ b/services/network/v8trace-http.h
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,187 @@
 +#ifndef SERVICES_NETWORK_V8TRACE_HTTP_H_
 +#define SERVICES_NETWORK_V8TRACE_HTTP_H_
 +
@@ -1410,9 +1849,19 @@
 +  return states;
 +}
 +inline bool Enabled() { return v8trace_browser::Enabled("disabled-by-default-v8.http"); }
++inline void AppendHeaderField(base::DictValue& fields, std::string_view name, std::string_view value) {
++  if (const auto* existing = fields.FindString(name)) {
++    std::string combined = *existing;
++    combined.push_back('\n');
++    combined.append(value.data(), value.size());
++    fields.Set(name, std::move(combined));
++  } else {
++    fields.Set(name, value);
++  }
++}
 +inline base::DictValue Headers(const net::HttpRequestHeaders& headers) {
 +  base::DictValue result;
-+  for (net::HttpRequestHeaders::Iterator it(headers); it.GetNext();) result.Set(it.name(), it.value());
++  for (net::HttpRequestHeaders::Iterator it(headers); it.GetNext();) AppendHeaderField(result, it.name(), it.value());
 +  return result;
 +}
 +inline State& Begin(net::URLRequest* request) {
@@ -1505,8 +1954,8 @@
 +  record.Set("requestLine", headers.request_line()); record.Set("requestLineBytesHex", HeaderBytes(headers.request_line()));
 +  for (const auto& [name, value] : headers.headers()) {
 +    base::DictValue pair; pair.Set("name", name);
-+    if (base::IsStringUTF8(value)) { fields.Set(name, value); pair.Set("value", value); }
-+    else { fields.Set(name, base::Value()); pair.Set("value", base::Value()); }
++    if (base::IsStringUTF8(value)) { AppendHeaderField(fields, name, value); pair.Set("value", value); }
++    else { if (!fields.Find(name)) fields.Set(name, base::Value()); pair.Set("value", base::Value()); }
 +    pair.Set("nameBytesHex", HeaderBytes(name)); pair.Set("valueBytesHex", HeaderBytes(value)); pairs.Append(std::move(pair));
 +  }
 +  record.Set("headers", std::move(fields)); record.Set("headerPairs", std::move(pairs));
@@ -1524,7 +1973,7 @@
 +    record.Set("rawHeaders", headers->raw_headers());
 +    size_t iterator = 0; std::string name, value;
 +    while (headers->EnumerateHeaderLines(&iterator, &name, &value)) {
-+      fields.Set(name, value); base::DictValue pair; pair.Set("name", name); pair.Set("value", value); pairs.Append(std::move(pair));
++      AppendHeaderField(fields, name, value); base::DictValue pair; pair.Set("name", name); pair.Set("value", value); pairs.Append(std::move(pair));
 +    }
 +  }
 +  record.Set("headers", std::move(fields)); record.Set("headerPairs", std::move(pairs));
@@ -1568,6 +2017,204 @@
 +}
 +}
 +#endif
+--- a/services/tracing/perfetto/consumer_host.cc
++++ b/services/tracing/perfetto/consumer_host.cc
+@@ -23,6 +23,10 @@
+ #include "base/unguessable_token.h"
+ #include "base/values.h"
+ #include "build/build_config.h"
++#if BUILDFLAG(IS_WIN)
++#include <fcntl.h>
++#include <io.h>
++#endif
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+ #include "mojo/public/cpp/system/wait.h"
+ #include "services/tracing/perfetto/perfetto_service.h"
+@@ -589,10 +593,16 @@
+   DCHECK(!tracing_session_);
+ 
+ #if BUILDFLAG(IS_WIN)
+-  // TODO(crbug.com/40736989): Support writing to a file directly on Windows.
+-  DCHECK(!output_file.IsValid())
+-      << "Tracing directly to a file isn't supported yet on Windows";
+   perfetto::base::ScopedFile file;
++  if (output_file.IsValid()) {
++    const int descriptor = _open_osfhandle(
++        reinterpret_cast<intptr_t>(output_file.GetPlatformFile()),
++        _O_WRONLY | _O_BINARY);
++    if (descriptor >= 0) {
++      (void)output_file.TakePlatformFile();
++      file.reset(descriptor);
++    }
++  }
+ #else
+   perfetto::base::ScopedFile file(output_file.TakePlatformFile());
+ #endif
+--- a/services/tracing/public/cpp/perfetto/perfetto_config.cc
++++ b/services/tracing/public/cpp/perfetto/perfetto_config.cc
+@@ -279,6 +279,20 @@
+     const std::string& json_agent_label_filter) {
+   perfetto::TraceConfig perfetto_config;
+ 
++  if (base::CommandLine::InitializedForCurrentProcess()) {
++    const auto* command_line = base::CommandLine::ForCurrentProcess();
++    unsigned timeout_ms = 0;
++    if (base::StringToUint(command_line->GetSwitchValueASCII(
++            "v8-trace-flush-timeout-ms"), &timeout_ms) &&
++        timeout_ms >= 100 && timeout_ms <= 3600000) {
++      perfetto_config.set_flush_timeout_ms(timeout_ms);
++      perfetto_config.set_data_source_stop_timeout_ms(timeout_ms);
++    } else if (command_line->HasSwitch("v8-trace-protobuf-export")) {
++      perfetto_config.set_flush_timeout_ms(30000);
++      perfetto_config.set_data_source_stop_timeout_ms(30000);
++    }
++  }
++
+   base::ByteSize size_limit = chrome_config.GetTraceBufferSizeInBytes();
+   if (size_limit.is_zero()) {
+     // If trace config did not provide trace buffer size, we will use default
+--- a/services/tracing/public/cpp/perfetto/perfetto_traced_process.cc
++++ b/services/tracing/public/cpp/perfetto/perfetto_traced_process.cc
+@@ -348,7 +348,12 @@
+   init_args.platform = platform_.get();
+   init_args.custom_backend = tracing_backend_.get();
+   init_args.backends |= perfetto::kCustomBackend;
+-  init_args.shmem_batch_commits_duration_ms = 1000;
++  const int v8trace_batch_commits_ms =
++      features::kV8TraceBatchCommitsDurationMs.Get();
++  init_args.shmem_batch_commits_duration_ms =
++      v8trace_batch_commits_ms >= 0 && v8trace_batch_commits_ms <= 1000
++          ? static_cast<uint32_t>(v8trace_batch_commits_ms)
++          : 1000;
+   init_args.shmem_size_hint_kb =
+       features::kPerfettoSharedMemorySizeBytes.Get() / 1024;
+   init_args.shmem_direct_patching_enabled = true;
+--- a/services/tracing/public/cpp/tracing_features.cc
++++ b/services/tracing/public/cpp/tracing_features.cc
+@@ -66,6 +66,12 @@
+                    "shared_memory_size_bytes",
+                    tracing::kDefaultSharedMemorySizeBytes);
+ 
++BASE_FEATURE_PARAM(int,
++                   kV8TraceBatchCommitsDurationMs,
++                   &kPerfettoBackendParams,
++                   "v8trace_batch_commits_ms",
++                   1000);
++
+ }  // namespace features
+ 
+ namespace tracing {
+--- a/services/tracing/public/cpp/tracing_features.h
++++ b/services/tracing/public/cpp/tracing_features.h
+@@ -31,6 +31,9 @@
+ COMPONENT_EXPORT(TRACING_CPP)
+ BASE_DECLARE_FEATURE_PARAM(int, kPerfettoSharedMemorySizeBytes);
+ 
++COMPONENT_EXPORT(TRACING_CPP)
++BASE_DECLARE_FEATURE_PARAM(int, kV8TraceBatchCommitsDurationMs);
++
+ }  // namespace features
+ 
+ namespace tracing {
+--- a/services/tracing/public/mojom/perfetto_service.mojom
++++ b/services/tracing/public/mojom/perfetto_service.mojom
+@@ -238,6 +238,11 @@
+   bool write_into_file;
+   mojo_base.mojom.Token? trace_uuid;
+   mojo_base.mojom.UnguessableToken? unique_session_name;
++  uint32 file_write_period_ms;
++  uint64 max_file_size_bytes;
++  string? v8trace_file_session_name;
++  uint32 flush_timeout_ms;
++  uint32 data_source_stop_timeout_ms;
+ };
+ 
+ // The priority of the incoming EnableTracing request, used to determine
+--- a/services/tracing/public/mojom/trace_config_mojom_traits.cc
++++ b/services/tracing/public/mojom/trace_config_mojom_traits.cc
+@@ -80,13 +80,15 @@
+   std::vector<perfetto::TraceConfig::BufferConfig> buffers;
+   std::optional<base::Token> trace_uuid;
+   std::optional<base::UnguessableToken> unique_session_name;
++  std::optional<std::string> v8trace_file_session_name;
+   if (!data.ReadDataSources(&data_sources) || !data.ReadBuffers(&buffers) ||
+       !data.ReadPerfettoBuiltinDataSource(
+           out->mutable_builtin_data_sources()) ||
+       !data.ReadIncrementalStateConfig(
+           out->mutable_incremental_state_config()) ||
+       !data.ReadTraceUuid(&trace_uuid) ||
+-      !data.ReadUniqueSessionName(&unique_session_name)) {
++      !data.ReadUniqueSessionName(&unique_session_name) ||
++      !data.ReadV8traceFileSessionName(&v8trace_file_session_name)) {
+     return false;
+   }
+ 
+@@ -100,6 +102,10 @@
+ 
+   out->set_duration_ms(data.duration_ms());
+   out->set_write_into_file(data.write_into_file());
++  out->set_file_write_period_ms(data.file_write_period_ms());
++  out->set_max_file_size_bytes(data.max_file_size_bytes());
++  out->set_flush_timeout_ms(data.flush_timeout_ms());
++  out->set_data_source_stop_timeout_ms(data.data_source_stop_timeout_ms());
+ 
+   if (trace_uuid) {
+     out->set_trace_uuid_msb(trace_uuid->high());
+@@ -108,6 +114,21 @@
+   if (unique_session_name) {
+     out->set_unique_session_name(unique_session_name->ToString());
+   }
++  if (v8trace_file_session_name) {
++    const auto& name = *v8trace_file_session_name;
++    constexpr char prefix[] = "v8trace/streaming-file/2/";
++    if (unique_session_name || !data.write_into_file() ||
++        data.file_write_period_ms() != 1000 || !data.max_file_size_bytes() ||
++        data.flush_timeout_ms() < 100 || data.flush_timeout_ms() > 3600000 ||
++        data.data_source_stop_timeout_ms() < 100 ||
++        data.data_source_stop_timeout_ms() > 3600000 ||
++        name.size() > 128 || name.rfind(prefix, 0) != 0 ||
++        !base::UnguessableToken::DeserializeFromString(
++            name.substr(sizeof(prefix) - 1))) {
++      return false;
++    }
++    out->set_unique_session_name(name);
++  }
+   return true;
+ }
+ 
+--- a/services/tracing/public/mojom/trace_config_mojom_traits.h
++++ b/services/tracing/public/mojom/trace_config_mojom_traits.h
+@@ -166,6 +166,30 @@
+     return src.write_into_file();
+   }
+ 
++  static uint32_t file_write_period_ms(const perfetto::TraceConfig& src) {
++    return src.file_write_period_ms();
++  }
++
++  static uint64_t max_file_size_bytes(const perfetto::TraceConfig& src) {
++    return src.max_file_size_bytes();
++  }
++
++  static uint32_t flush_timeout_ms(const perfetto::TraceConfig& src) {
++    return src.flush_timeout_ms();
++  }
++
++  static uint32_t data_source_stop_timeout_ms(const perfetto::TraceConfig& src) {
++    return src.data_source_stop_timeout_ms();
++  }
++
++  static std::optional<std::string> v8trace_file_session_name(
++      const perfetto::TraceConfig& src) {
++    const auto& name = src.unique_session_name();
++    if (name.rfind("v8trace/streaming-file/2/", 0) == 0)
++      return name;
++    return std::nullopt;
++  }
++
+   static std::optional<base::Token> trace_uuid(
+       const perfetto::TraceConfig& src) {
+     if (src.has_trace_uuid_msb() || src.has_trace_uuid_lsb()) {
 --- a/third_party/blink/renderer/bindings/core/v8/local_window_proxy.cc
 +++ b/third_party/blink/renderer/bindings/core/v8/local_window_proxy.cc
 @@ -29,6 +29,7 @@
@@ -1589,7 +2236,7 @@
      probe::DidCreateMainWorldContext(GetFrame());
 --- /dev/null
 +++ b/third_party/blink/renderer/bindings/core/v8/v8trace-env-source.h
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,390 @@
 +#ifndef V8TRACE_ENV_SOURCE_H_
 +#define V8TRACE_ENV_SOURCE_H_
 +namespace blink::v8trace_env { inline constexpr char kSource[] = R"V8TRACE((function installDiagnosticHooks(bindingName, maxEvents, recordingGate) {
@@ -1599,6 +2246,7 @@
 +    if (typeof emitBinding !== "function") return;
 +    delete global[bindingName];
 +    const apply = Reflect.apply;
++    const construct = Reflect.construct;
 +    const stringify = JSON.stringify;
 +    const keys = Object.keys;
 +    const descriptorOf = Object.getOwnPropertyDescriptor;
@@ -1606,10 +2254,28 @@
 +    const isArray = Array.isArray;
 +    const finite = Number.isFinite;
 +    const is = Object.is;
++    const ErrorCtor = Error;
++    const origToString = Function.prototype.toString;
 +    const bigintToString = BigInt.prototype.toString;
 +    const weakGet = WeakMap.prototype.get;
++    const weakHas = WeakMap.prototype.has;
 +    const weakSet = WeakMap.prototype.set;
++    const arrayFilter = Array.prototype.filter;
++    const arrayJoin = Array.prototype.join;
++    const stringIncludes = String.prototype.includes;
++    const stringSlice = String.prototype.slice;
++    const stringSplit = String.prototype.split;
++    const nowMs = Date.now;
++    const HOOK_URL_A = "v8trace://diagnostic-hooks";
++    const HOOK_URL_B = "v8trace://native-env-bootstrap";
++    const STRING_LIMIT = 262144;
++    const DEPTH_LIMIT = 6;
++    const NODE_LIMIT = 512;
++    const PER_BINDING_PER_SECOND = 300;
++    const GLOBAL_PER_SECOND = 3000;
 +    const references = new WeakMap();
++    const nativeStrings = new WeakMap();
++    const sanitizedErrors = new WeakMap();
 +    let referenceId = 0;
 +    let sequence = 0;
 +    let spanSequence = 0;
@@ -1617,6 +2283,156 @@
 +    let recording = false;
 +    let exhausted = false;
 +    let readySent = false;
++    let windowStart = 0;
++    let windowEvents = 0;
++    let windowSuppressed = 0;
++    let bindingWindows = Object.create(null);
++
++    function isInternalFrameText(text) {
++        return typeof text === "string" && (apply(stringIncludes, text, [HOOK_URL_A]) || apply(stringIncludes, text, [HOOK_URL_B]));
++    }
++
++    function cleanStackText(stack) {
++        if (typeof stack !== "string" || (!apply(stringIncludes, stack, [HOOK_URL_A]) && !apply(stringIncludes, stack, [HOOK_URL_B]))) {
++            return stack;
++        }
++        const lines = apply(stringSplit, stack, ["\n"]);
++        const kept = apply(arrayFilter, lines, [(line, index) => index === 0 || !isInternalFrameText(line)]);
++        return apply(arrayJoin, kept, ["\n"]);
++    }
++
++    function filterCallSites(sites) {
++        if (!isArray(sites)) return sites;
++        return apply(arrayFilter, sites, [(site) => {
++            if (!site || (typeof site !== "object" && typeof site !== "function")) return true;
++            try {
++                if (typeof site.getFileName === "function" && isInternalFrameText(site.getFileName())) return false;
++                if (typeof site.getScriptNameOrSourceURL === "function" && isInternalFrameText(site.getScriptNameOrSourceURL())) return false;
++                if (typeof site.toString === "function" && isInternalFrameText(site.toString())) return false;
++            } catch (_) {}
++            return true;
++        }]);
++    }
++
++    function copyFunctionIdentity(target, original, nativeText) {
++        for (const key of ["length", "name"]) {
++            const descriptor = descriptorOf(original, key);
++            if (descriptor && "value" in descriptor) {
++                try { define(target, key, descriptor); } catch (_) {}
++            }
++        }
++        let text = nativeText;
++        if (typeof text !== "string") {
++            try { text = apply(origToString, original, []); }
++            catch (_) { text = "function () { [native code] }"; }
++        }
++        apply(weakSet, nativeStrings, [target, text]);
++        return target;
++    }
++
++    function wrapStackGetter(origStackGet) {
++        const nameDesc = descriptorOf(origStackGet, "name");
++        const fnName = nameDesc && typeof nameDesc.value === "string" ? nameDesc.value : "get stack";
++        const getter = ({
++            [fnName]() {
++                const prepDesc = descriptorOf(ErrorCtor, "prepareStackTrace");
++                const userPrep = prepDesc && "value" in prepDesc && typeof prepDesc.value === "function" ? prepDesc.value : null;
++                let canRestore = false;
++                if (userPrep && (prepDesc.writable || prepDesc.configurable)) {
++                    const wrappedPrep = function (err, structured) {
++                        return apply(userPrep, this, [err, filterCallSites(structured)]);
++                    };
++                    try {
++                        define(ErrorCtor, "prepareStackTrace", {
++                            value: wrappedPrep,
++                            writable: prepDesc.writable,
++                            enumerable: prepDesc.enumerable,
++                            configurable: prepDesc.configurable
++                        });
++                        canRestore = true;
++                    } catch (_) {}
++                }
++                try {
++                    const value = apply(origStackGet, this, []);
++                    return typeof value === "string" ? cleanStackText(value) : value;
++                } finally {
++                    if (canRestore) {
++                        try { define(ErrorCtor, "prepareStackTrace", prepDesc); } catch (_) {}
++                    }
++                }
++            }
++        })[fnName];
++        return copyFunctionIdentity(getter, origStackGet);
++    }
++
++    function sanitizeError(error) {
++        if (!error || (typeof error !== "object" && typeof error !== "function")) return error;
++        if (apply(weakHas, sanitizedErrors, [error])) return error;
++        apply(weakSet, sanitizedErrors, [error, true]);
++        try {
++            const stackDesc = descriptorOf(error, "stack");
++            if (!stackDesc) return error;
++            if (typeof stackDesc.get === "function" && stackDesc.configurable) {
++                define(error, "stack", {
++                    get: wrapStackGetter(stackDesc.get),
++                    set: stackDesc.set,
++                    enumerable: stackDesc.enumerable,
++                    configurable: true
++                });
++            } else if (typeof stackDesc.value === "string" && (stackDesc.writable || stackDesc.configurable)) {
++                define(error, "stack", {
++                    value: cleanStackText(stackDesc.value),
++                    writable: stackDesc.writable,
++                    enumerable: stackDesc.enumerable,
++                    configurable: stackDesc.configurable
++                });
++            }
++        } catch (_) {}
++        return error;
++    }
++
++    function callOriginal(original, receiver, args) {
++        try {
++            return apply(original, receiver, args);
++        } catch (error) {
++            throw sanitizeError(error);
++        }
++    }
++
++    const toStringDesc = descriptorOf(Function.prototype, "toString");
++    if (toStringDesc && toStringDesc.configurable && typeof origToString === "function") {
++        const wrappedToString = ({
++            toString() {
++                if (typeof this === "function" && apply(weakHas, nativeStrings, [this])) {
++                    return apply(weakGet, nativeStrings, [this]);
++                }
++                return callOriginal(origToString, this, arguments);
++            }
++        }).toString;
++        copyFunctionIdentity(wrappedToString, origToString);
++        try {
++            define(Function.prototype, "toString", {
++                value: wrappedToString,
++                writable: toStringDesc.writable,
++                enumerable: toStringDesc.enumerable,
++                configurable: toStringDesc.configurable
++            });
++        } catch (_) {}
++    }
++
++    if (typeof global.DOMException === "function" && global.DOMException.prototype) {
++        const domStackDesc = descriptorOf(global.DOMException.prototype, "stack");
++        if (domStackDesc && domStackDesc.configurable && typeof domStackDesc.get === "function") {
++            try {
++                define(global.DOMException.prototype, "stack", {
++                    get: wrapStackGetter(domStackDesc.get),
++                    set: domStackDesc.set,
++                    enumerable: domStackDesc.enumerable,
++                    configurable: true
++                });
++            } catch (_) {}
++        }
++    }
 +
 +    function enabled() {
 +        if (recordingGate === undefined) return true;
@@ -1629,30 +2445,76 @@
 +        readySent = emit({ kind: "ready", observation: "diagnostic-js-hooks", identityChanged: true, stackCaptured: false });
 +    }
 +
-+    function encodeKnown(value) {
++    function shorten(value) {
++        return value.length > STRING_LIMIT ? apply(stringSlice, value, [0, STRING_LIMIT]) : value;
++    }
++
++    function encodeKnown(value, depth, budget) {
 +        if (value === null) return "null";
-+        if (typeof value === "string") return stringify(value);
-+        if (typeof value === "boolean") return value ? "true" : "false";
-+        if (typeof value === "number") return finite(value) ? `${value}` : "null";
++        const type = typeof value;
++        if (type === "string") return stringify(shorten(value));
++        if (type === "boolean") return value ? "true" : "false";
++        if (type === "number") return finite(value) ? `${value}` : "null";
++        if (type !== "object") return "null";
++        const level = depth === undefined ? 0 : depth;
++        const nodes = budget === undefined ? { left: NODE_LIMIT } : budget;
++        if (level >= DEPTH_LIMIT || nodes.left <= 0) return "\"[truncated]\"";
 +        if (isArray(value)) {
 +            let text = "[";
-+            for (let index = 0; index < value.length; index += 1) text += `${index ? "," : ""}${encodeKnown(value[index])}`;
++            for (let index = 0; index < value.length; index += 1) {
++                if (nodes.left <= 0) {
++                    text += `${index ? "," : ""}"[truncated-items]"`;
++                    break;
++                }
++                nodes.left -= 1;
++                text += `${index ? "," : ""}${encodeKnown(value[index], level + 1, nodes)}`;
++            }
 +            return `${text}]`;
 +        }
 +        const names = keys(value);
 +        let text = "{";
 +        for (let index = 0; index < names.length; index += 1) {
++            if (nodes.left <= 0) {
++                text += `${index ? "," : ""}"[truncated-properties]"`;
++                break;
++            }
++            nodes.left -= 1;
 +            const key = names[index];
-+            text += `${index ? "," : ""}${stringify(key)}:${encodeKnown(value[key])}`;
++            text += `${index ? "," : ""}${stringify(key)}:${encodeKnown(value[key], level + 1, nodes)}`;
 +        }
 +        return `${text}}`;
++    }
++
++    function allow(binding) {
++        const stamp = apply(nowMs, Date, []);
++        if (stamp - windowStart >= 1000) {
++            windowStart = stamp;
++            windowEvents = 0;
++            bindingWindows = Object.create(null);
++            if (windowSuppressed > 0 && !recording && !exhausted) {
++                const suppressed = windowSuppressed;
++                windowSuppressed = 0;
++                emit({ kind: "throttle", windowMs: 1000, suppressed, limitPerBinding: PER_BINDING_PER_SECOND, limitGlobal: GLOBAL_PER_SECOND });
++            }
++        }
++        const used = bindingWindows[binding] || 0;
++        if (used >= PER_BINDING_PER_SECOND || windowEvents >= GLOBAL_PER_SECOND) {
++            windowSuppressed += 1;
++            return false;
++        }
++        bindingWindows[binding] = used + 1;
++        windowEvents += 1;
++        return true;
 +    }
 +
 +    function valueRecord(value) {
 +        const type = typeof value;
 +        if (value === null) return { type: "null" };
 +        if (type === "undefined") return { type };
-+        if (type === "string") return { type, value, length: value.length, truncated: false };
++        if (type === "string") {
++            const truncated = value.length > STRING_LIMIT;
++            return { type, value: truncated ? apply(stringSlice, value, [0, STRING_LIMIT]) : value, length: value.length, truncated };
++        }
 +        if (type === "boolean") return { type, value };
 +        if (type === "number") return { type, value: is(value, -0) ? "-0" : finite(value) ? value : value !== value ? "NaN" : value > 0 ? "Infinity" : "-Infinity" };
 +        if (type === "bigint") return { type, value: apply(bigintToString, value, []) };
@@ -1685,14 +2547,15 @@
 +    }
 +
 +    function invoke(original, receiver, args, binding, operation) {
-+        if (recording || exhausted || !enabled()) return apply(original, receiver, args);
++        if (recording || exhausted || !enabled()) return callOriginal(original, receiver, args);
 +        announceReady();
-+        if (!readySent) return apply(original, receiver, args);
++        if (!readySent) return callOriginal(original, receiver, args);
++        if (!allow(binding)) return callOriginal(original, receiver, args);
 +        const spanId = `hook:${++spanSequence}`;
 +        const parentSpanId = currentSpan;
 +        const values = [];
 +        for (let index = 0; index < args.length; index += 1) define(values, index, { value: valueRecord(args[index]), enumerable: true, configurable: true, writable: true });
-+        if (!emit({ kind: "enter", binding, operation, spanId, parentSpanId, receiver: valueRecord(receiver), arguments: values })) return apply(original, receiver, args);
++        if (!emit({ kind: "enter", binding, operation, spanId, parentSpanId, receiver: valueRecord(receiver), arguments: values })) return callOriginal(original, receiver, args);
 +        currentSpan = spanId;
 +        try {
 +            const result = apply(original, receiver, args);
@@ -1700,17 +2563,27 @@
 +            return result;
 +        } catch (error) {
 +            emit({ kind: "throw", binding, operation, spanId, parentSpanId, exception: valueRecord(error) });
-+            throw error;
++            throw sanitizeError(error);
 +        } finally { currentSpan = parentSpanId; }
 +    }
 +
 +    function wrap(original, binding, operation) {
-+        const wrapped = function () { return invoke(original, this, arguments, binding, operation); };
-+        for (const key of ["name", "length"]) {
-+            const descriptor = descriptorOf(original, key);
-+            if (descriptor && "value" in descriptor) define(wrapped, key, descriptor);
-+        }
-+        return wrapped;
++        const nameDesc = descriptorOf(original, "name");
++        const fnName = nameDesc && typeof nameDesc.value === "string" ? nameDesc.value : "";
++        const useMethod = operation === "get" || operation === "set" || !("prototype" in original);
++        const wrapped = useMethod
++            ? ({ [fnName]() { return invoke(original, this, arguments, binding, operation); } }[fnName])
++            : function () {
++                if (new.target) {
++                    try {
++                        return construct(original, arguments, new.target === wrapped ? original : new.target);
++                    } catch (error) {
++                        throw sanitizeError(error);
++                    }
++                }
++                return invoke(original, this, arguments, binding, operation);
++            };
++        return copyFunctionIdentity(wrapped, original);
 +    }
 +
 +    function install(owner, interfaceName, members) {
@@ -3597,21 +4470,20 @@
  
    if (request.GetKeepalive()) {
      FetchUtils::LogFetchKeepAliveRequestMetric(
-@@ -765,6 +768,13 @@
+@@ -765,6 +768,12 @@
    if (!body_handle) {
      return;
    }
 +  if (v8trace_http::Enabled()) {
-+    auto& observation = v8trace_http::Current(resource_->InspectorId(), "resource");
-+    if (!observation.id.empty()) {
-+      observation.pipe = true;
-+      body_handle = v8trace_http::Tee::Start(std::move(body_handle), observation.id);
++    if (auto* observation = v8trace_http::Find(resource_->InspectorId(), "resource")) {
++      observation->pipe = true;
++      body_handle = v8trace_http::Tee::Start(std::move(body_handle), observation->id);
 +    }
 +  }
    if (resource_->GetResourceRequest().DownloadToBlob()) {
      DCHECK(!blob_response_started_);
      blob_response_started_ = true;
-@@ -798,6 +808,7 @@
+@@ -798,6 +807,7 @@
  void ResourceLoader::DidReceiveResponseInternal(
      const ResourceResponse& response,
      std::optional<mojo_base::BigBuffer> cached_metadata) {
@@ -3619,7 +4491,7 @@
    const ResourceRequestHead& request = resource_->GetResourceRequest();
  
    AtomicString content_encoding =
-@@ -1043,6 +1054,12 @@
+@@ -1043,6 +1053,12 @@
  
  void ResourceLoader::DidReceiveDataImpl(
      std::variant<SegmentedBuffer, base::span<const char>> data) {
@@ -3632,7 +4504,7 @@
    size_t data_size = 0;
    // If a BackgroundResponseProcessor consumed the body data on the background
    // thread, this method is called with a SegmentedBuffer data. Otherwise, it is
-@@ -1130,6 +1147,7 @@
+@@ -1130,6 +1146,7 @@
      return;
    }
  
@@ -3640,7 +4512,7 @@
    Release(ResourceLoadScheduler::ReleaseOption::kReleaseAndSchedule,
            ResourceLoadScheduler::TrafficReportHints(encoded_data_length,
                                                      decoded_body_length));
-@@ -1167,6 +1185,7 @@
+@@ -1167,6 +1184,7 @@
  }
  
  void ResourceLoader::HandleError(const ResourceError& error) {
@@ -3668,7 +4540,7 @@
  
 --- /dev/null
 +++ b/third_party/blink/renderer/platform/loader/fetch/v8trace-http-tee.h
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,84 @@
 +#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_LOADER_FETCH_V8TRACE_HTTP_TEE_H_
 +#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_LOADER_FETCH_V8TRACE_HTTP_TEE_H_
 +
@@ -3709,6 +4581,7 @@
 +  void End(bool complete) {
 +    if (ended_) return;
 +    ended_ = true; input_.Cancel(); output_.Cancel(); source_.reset(); writer_.reset();
++    if (lost_bytes_) { v8trace_browser::BodyChunkGap(id_, "response", lost_begin_, lost_bytes_, "renderer-pipe"); lost_bytes_ = 0; }
 +    base::DictValue end; end.Set("kind", "response-body-end"); end.Set("requestId", id_);
 +    end.Set("bytes", base::NumberToString(offset_)); end.Set("complete", complete);
 +    v8trace_browser::Http(std::move(end));
@@ -3724,8 +4597,15 @@
 +      size_t written = 0;
 +      auto write = writer_->WriteData(bytes, MOJO_WRITE_DATA_FLAG_NONE, written);
 +      if (write == MOJO_RESULT_OK) {
-+        v8trace_browser::Chunk(id_, "response", offset_, bytes.first(written), "renderer-pipe");
++        const bool emitted = v8trace_browser::Chunk(id_, "response", offset_, bytes.first(written), "renderer-pipe");
 +        offset_ += written;
++        if (!emitted) {
++          if (!lost_bytes_) lost_begin_ = offset_ - written;
++          lost_bytes_ += written;
++        } else if (lost_bytes_) {
++          v8trace_browser::BodyChunkGap(id_, "response", lost_begin_, lost_bytes_, "renderer-pipe");
++          lost_bytes_ = 0;
++        }
 +      }
 +      auto end_read = source_->EndReadData(write == MOJO_RESULT_OK ? written : 0);
 +      if (end_read != MOJO_RESULT_OK) { End(false); return; }
@@ -3738,6 +4618,8 @@
 +  mojo::ScopedDataPipeProducerHandle writer_;
 +  std::string id_;
 +  uint64_t offset_ = 0;
++  uint64_t lost_bytes_ = 0;
++  uint64_t lost_begin_ = 0;
 +  bool ended_ = false;
 +  mojo::SimpleWatcher input_, output_;
 +};
@@ -3745,7 +4627,7 @@
 +#endif
 --- /dev/null
 +++ b/third_party/blink/renderer/platform/loader/fetch/v8trace-http.h
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,121 @@
 +#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_LOADER_FETCH_V8TRACE_HTTP_H_
 +#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_LOADER_FETCH_V8TRACE_HTTP_H_
 +
@@ -3767,6 +4649,11 @@
 +}
 +inline State& Current(uint64_t identifier, const char* layer) {
 +  return States()[Key(identifier, layer)];
++}
++inline State* Find(uint64_t identifier, const char* layer) {
++  auto& states = States();
++  auto found = states.find(Key(identifier, layer));
++  return found == states.end() || found->second.id.empty() ? nullptr : &found->second;
 +}
 +inline base::DictValue Headers(const HTTPHeaderMap& headers) {
 +  base::DictValue output;
@@ -3817,7 +4704,9 @@
 +}
 +inline void Response(uint64_t id, const char* layer, const ResourceResponse& response) {
 +  if (!Enabled()) return;
-+  const auto& state = Current(id, layer); if (state.id.empty()) return;
++  auto found = States().find(Key(id, layer));
++  if (found == States().end() || found->second.id.empty()) return;
++  const auto& state = found->second;
 +  base::DictValue record;
 +  record.Set("kind", "response"); record.Set("requestId", state.id);
 +  record.Set("url", response.CurrentRequestUrl().GetString().Utf8());
@@ -3830,26 +4719,33 @@
 +  v8trace_browser::Http(std::move(record));
 +}
 +inline void Reuse(uint64_t id, uint64_t original) {
-+  const auto& state = Current(id, "memory-cache"); if (state.id.empty()) return;
-+  base::DictValue record; record.Set("kind", "reuse-resource"); record.Set("requestId", state.id);
++  if (!Enabled()) return;
++  auto found = States().find(Key(id, "memory-cache"));
++  if (found == States().end() || found->second.id.empty()) return;
++  base::DictValue record; record.Set("kind", "reuse-resource"); record.Set("requestId", found->second.id);
 +  record.Set("sourceIdentifier", base::NumberToString(original)); v8trace_browser::Http(std::move(record));
 +}
 +inline void Data(uint64_t id, const char* layer, base::span<const char> bytes) {
 +  if (!Enabled()) return;
-+  auto& state = Current(id, layer); if (state.id.empty() || state.pipe) return;
++  auto found = States().find(Key(id, layer));
++  if (found == States().end() || found->second.id.empty() || found->second.pipe) return;
++  auto& state = found->second;
 +  v8trace_browser::Chunk(state.id, "response", state.bytes, base::as_bytes(bytes), layer);
 +  state.bytes += bytes.size();
 +}
 +inline void Finish(uint64_t id, const char* layer, int64_t expected, bool success) {
 +  if (!Enabled()) return;
-+  auto& state = Current(id, layer); if (state.id.empty()) return;
++  auto found = States().find(Key(id, layer));
++  if (found == States().end()) return;
++  if (found->second.id.empty()) { States().erase(found); return; }
++  const auto& state = found->second;
 +  base::DictValue record;
 +  record.Set("kind", "complete"); record.Set("requestId", state.id);
 +  record.Set("success", success); record.Set("bytes", base::NumberToString(state.bytes));
 +  record.Set("pipe", state.pipe);
 +  record.Set("expectedDecodedBytes", base::NumberToString(expected));
 +  v8trace_browser::Http(std::move(record));
-+  States().erase(Key(id, layer));
++  States().erase(found);
 +}
 +}
 +#endif
@@ -3864,6 +4760,306 @@
  }
  
  void ConsumerEndpointImpl::ReadBuffers() {
+--- a/third_party/perfetto/src/tracing/service/tracing_service_impl.cc
++++ b/third_party/perfetto/src/tracing/service/tracing_service_impl.cc
+@@ -116,6 +116,7 @@
+ #include "src/tracing/service/trace_buffer_v2.h"
+ #include "src/tracing/service/tracing_service_endpoints_impl.h"
+ #include "src/tracing/service/tracing_service_session.h"
++#include "src/tracing/service/v8trace-file-writer.h"
+ #include "src/tracing/service/tracing_service_structs.h"
+ 
+ #include "protos/perfetto/common/builtin_clock.gen.h"
+@@ -2076,6 +2077,10 @@
+       true /* snapshot_clocks */);
+ 
+   if (tracing_session->write_into_file) {
++    if (tracing_session->config.unique_session_name().rfind(
++            "v8trace/streaming-file/2/", 0) == 0) {
++      tracing_session->should_emit_stats = true;
++    }
+     tracing_session->write_period_ms = 0;
+     // Buffers are scraped, no need to flush before reading into file.
+     ReadBuffersIntoFile(tracing_session->id,
+@@ -2085,8 +2090,18 @@
+   MaybeLogUploadEvent(tracing_session->config, tracing_session->trace_uuid,
+                       PerfettoStatsdAtom::kTracedNotifyTracingDisabled);
+ 
+-  if (tracing_session->consumer_maybe_null)
+-    tracing_session->consumer_maybe_null->NotifyOnTracingDisabled(error);
++  if (tracing_session->consumer_maybe_null) {
++    std::string output_error = error;
++    if (output_error.empty() &&
++        tracing_session->config.unique_session_name().rfind(
++            "v8trace/streaming-file/2/", 0) == 0) {
++      if (tracing_session->v8trace_file_write_failed)
++        output_error = "V8Trace file write or final flush failed";
++      else if (tracing_session->v8trace_file_size_limit_reached)
++        output_error = "V8Trace raw file byte limit reached";
++    }
++    tracing_session->consumer_maybe_null->NotifyOnTracingDisabled(output_error);
++  }
+ }
+ 
+ void TracingServiceImpl::Flush(TracingSessionID tsid,
+@@ -2537,7 +2552,8 @@
+ 
+ bool TracingServiceImpl::ReadBuffersIntoFile(
+     TracingSessionID tsid,
+-    bool async_flush_buffers_before_read) {
++    bool async_flush_buffers_before_read,
++    bool read_continuation) {
+   PERFETTO_DCHECK_THREAD(thread_checker_);
+   TracingSession* tracing_session = GetTracingSession(tsid);
+   if (!tracing_session) {
+@@ -2550,6 +2566,11 @@
+   // |max_file_size_bytes|.
+   if (!tracing_session->write_into_file)
+     return false;
++  if (read_continuation &&
++      (tracing_session->state != TracingSession::STARTED ||
++       tracing_session->write_period_ms == 0)) {
++    return false;
++  }
+ 
+   if (IsWaitingForTrigger(tracing_session))
+     return false;
+@@ -2557,16 +2578,24 @@
+   auto do_read_buffers_into_file_fn =
+       [this, tsid](bool async_flush_buffers_before_read) {
+         TracingSession* tracing_session = GetTracingSession(tsid);
+-        if (!tracing_session)
++        if (!tracing_session || !tracing_session->write_into_file)
+           return;
++#if PERFETTO_BUILDFLAG(PERFETTO_OS_WIN)
++        const bool v8trace_file =
++            tracing_session->config.unique_session_name().rfind(
++                "v8trace/streaming-file/2/", 0) == 0;
++        if (v8trace_file && async_flush_buffers_before_read &&
++            (tracing_session->state != TracingSession::STARTED ||
++             tracing_session->write_period_ms == 0)) {
++          return;
++        }
++#endif
+         // ReadBuffers() can allocate memory internally, for filtering. By
+         // limiting the data that ReadBuffers() reads to kWriteIntoChunksSize
+         // per iteration, we limit the amount of memory used on each iteration.
+         //
+-        // It would be tempting to split this into multiple tasks like in
+-        // ReadBuffersIntoConsumer, but that's not currently possible.
+-        // ReadBuffersIntoFile has to read the whole available data before
+-        // returning, to support the disable_immediately=true code paths.
++        // Final and ordinary drains remain synchronous. Owned Windows periodic
++        // reads yield so producer CommitData IPC is not blocked by file I/O.
+         bool has_more = true;
+         bool stop_writing_into_file = false;
+         do {
+@@ -2575,11 +2604,25 @@
+ 
+           stop_writing_into_file =
+               WriteIntoFile(tracing_session, std::move(packets));
++#if PERFETTO_BUILDFLAG(PERFETTO_OS_WIN)
++          if (v8trace_file && async_flush_buffers_before_read && has_more &&
++              !stop_writing_into_file &&
++              tracing_session->state == TracingSession::STARTED &&
++              tracing_session->write_period_ms != 0) {
++            weak_runner_.PostTask(
++                [this, tsid, async_flush_buffers_before_read] {
++                  ReadBuffersIntoFile(tsid, async_flush_buffers_before_read,
++                                      /*read_continuation=*/true);
++                });
++            return;
++          }
++#endif
+         } while (has_more && !stop_writing_into_file);
+ 
+         if (stop_writing_into_file || tracing_session->write_period_ms == 0) {
+           // Ensure all data was written to the file before we close it.
+-          base::FlushFile(tracing_session->write_into_file.get());
++          if (!base::FlushFile(tracing_session->write_into_file.get()))
++            tracing_session->v8trace_file_write_failed = true;
+           tracing_session->write_into_file.reset();
+           tracing_session->write_period_ms = 0;
+           if (tracing_session->state == TracingSession::STARTED)
+@@ -2589,7 +2632,8 @@
+ 
+         if (tracing_session->fflush_post_write) {
+           // Ensure all data was written to the file.
+-          base::FlushFile(tracing_session->write_into_file.get());
++          if (!base::FlushFile(tracing_session->write_into_file.get()))
++            tracing_session->v8trace_file_write_failed = true;
+         }
+ 
+         weak_runner_.PostDelayedTask(
+@@ -2599,7 +2643,7 @@
+             DelayToNextWritePeriodMs(*tracing_session));
+       };
+ 
+-  if (async_flush_buffers_before_read) {
++  if (async_flush_buffers_before_read && !read_continuation) {
+     Flush(
+         tsid, 0,
+         [do_read_buffers_into_file_fn](bool success) {
+@@ -2611,7 +2655,7 @@
+         FlushFlags(FlushFlags::Initiator::kTraced,
+                    FlushFlags::Reason::kPeriodic));
+   } else {
+-    do_read_buffers_into_file_fn(/* async_flush_buffers_before_read= */ false);
++    do_read_buffers_into_file_fn(async_flush_buffers_before_read);
+   }
+ 
+   return true;
+@@ -2949,6 +2993,7 @@
+ 
+     if (tracing_session->bytes_written_into_file + bytes_about_to_be_written >=
+         max_size) {
++      tracing_session->v8trace_file_size_limit_reached = true;
+       stop_writing_into_file = true;
+       num_iovecs = num_iovecs_at_last_packet;
+       break;
+@@ -2965,10 +3010,34 @@
+   constexpr size_t kIOVMax = IOV_MAX;
+   for (size_t i = 0; i < num_iovecs; i += kIOVMax) {
+     int iov_batch_size = static_cast<int>(std::min(num_iovecs - i, kIOVMax));
+-    ssize_t wr_size = PERFETTO_EINTR(writev(fd, &iovecs[i], iov_batch_size));
+-    if (wr_size <= 0) {
+-      PERFETTO_PLOG("writev() failed");
++    uint64_t expected_wr_size = 0;
++    for (int entry = 0; entry < iov_batch_size; ++entry)
++      expected_wr_size += iovecs[i + static_cast<size_t>(entry)].iov_len;
++    const bool strict_file = tracing_session->config.unique_session_name().rfind(
++        "v8trace/streaming-file/2/", 0) == 0;
++    ssize_t wr_size = 0;
++    bool v8trace_complete_write = true;
++#if PERFETTO_BUILDFLAG(PERFETTO_OS_WIN)
++    if (strict_file) {
++      const auto result = v8trace_file_io::WriteCoalesced(
++          &iovecs[i], static_cast<size_t>(iov_batch_size),
++          [fd](const void* data, size_t size) -> int64_t {
++            return base::WriteAll(fd, data, size);
++          });
++      wr_size = static_cast<ssize_t>(result.bytes);
++      v8trace_complete_write = result.complete;
++    } else
++#endif
++    {
++      wr_size = PERFETTO_EINTR(writev(fd, &iovecs[i], iov_batch_size));
++    }
++    if (wr_size <= 0 || !v8trace_complete_write ||
++        (strict_file && static_cast<uint64_t>(wr_size) != expected_wr_size)) {
++      PERFETTO_PLOG("writev() failed or short write");
++      tracing_session->v8trace_file_write_failed = true;
+       stop_writing_into_file = true;
++      if (wr_size > 0)
++        total_wr_size += static_cast<size_t>(wr_size);
+       break;
+     }
+     total_wr_size += static_cast<size_t>(wr_size);
+--- a/third_party/perfetto/src/tracing/service/tracing_service_impl.h
++++ b/third_party/perfetto/src/tracing/service/tracing_service_impl.h
+@@ -146,8 +146,8 @@
+   // asynchronous: immediately posts a `Flush` task and returns. Reads the
+   // buffers when the flush is done, inside the `FlushCallback`.
+   //
+-  // Reads all the data in the buffers (or until the file is full) before
+-  // returning.
++  // Ordinary and final drains consume all available data before returning.
++  // Owned Windows periodic drains may yield between bounded chunks.
+   //
+   // If the tracing session write_period_ms is 0, the file is full or there has
+   // been an error, flushes the file and closes it. Otherwise, schedules itself
+@@ -155,7 +155,8 @@
+   //
+   // Returns false in case of error.
+   bool ReadBuffersIntoFile(TracingSessionID tsid,
+-                           bool async_flush_buffers_before_read);
++                           bool async_flush_buffers_before_read,
++                           bool read_continuation = false);
+ 
+   void FreeBuffers(TracingSessionID tsid, const std::string& error = {});
+ 
+--- a/third_party/perfetto/src/tracing/service/tracing_service_session.h
++++ b/third_party/perfetto/src/tracing/service/tracing_service_session.h
+@@ -253,6 +253,8 @@
+   bool fflush_post_write = false;
+   uint64_t max_file_size_bytes = 0;
+   uint64_t bytes_written_into_file = 0;
++  bool v8trace_file_write_failed = false;
++  bool v8trace_file_size_limit_reached = false;
+ 
+   // Periodic task for snapshotting service events (e.g. clocks, sync markers
+   // etc)
+--- /dev/null
++++ b/third_party/perfetto/src/tracing/service/v8trace-file-writer.h
+@@ -0,0 +1,68 @@
++#ifndef V8TRACE_PERFETTO_FILE_WRITER_H_
++#define V8TRACE_PERFETTO_FILE_WRITER_H_
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace perfetto {
++namespace v8trace_file_io {
++
++inline constexpr std::size_t kBufferBytes = 65536;
++
++struct WriteResult {
++  std::uint64_t bytes = 0;
++  bool complete = true;
++};
++
++template <typename Iovec, typename Writer>
++WriteResult WriteCoalesced(const Iovec* entries, std::size_t count, Writer writer) {
++  WriteResult result;
++  if (!entries && count) {
++    result.complete = false;
++    return result;
++  }
++  std::array<unsigned char, kBufferBytes> buffer;
++  std::size_t used = 0;
++  auto flush = [&]() {
++    const std::int64_t written = writer(buffer.data(), used);
++    if (written < 0 || static_cast<std::uint64_t>(written) > used) {
++      result.complete = false;
++      return false;
++    }
++    result.bytes += static_cast<std::uint64_t>(written);
++    if (static_cast<std::size_t>(written) != used) {
++      result.complete = false;
++      return false;
++    }
++    used = 0;
++    return true;
++  };
++  for (std::size_t i = 0; i < count; ++i) {
++    const auto* source = static_cast<const unsigned char*>(entries[i].iov_base);
++    std::size_t remaining = entries[i].iov_len;
++    if (!source && remaining) {
++      result.complete = false;
++      return result;
++    }
++    while (remaining) {
++      const std::size_t size = std::min(remaining, buffer.size() - used);
++      std::memcpy(buffer.data() + used, source, size);
++      used += size;
++      source += size;
++      remaining -= size;
++      if (used == buffer.size() && !flush())
++        return result;
++    }
++  }
++  if (used)
++    flush();
++  return result;
++}
++
++}  // namespace v8trace_file_io
++}  // namespace perfetto
++
++#endif
 --- a/ui/base/ime/win/tsf_bridge.cc
 +++ b/ui/base/ime/win/tsf_bridge.cc
 @@ -8,6 +8,7 @@

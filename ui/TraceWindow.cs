@@ -18,6 +18,16 @@ namespace V8Trace {
         readonly Dictionary<string, CheckBox> channels = new Dictionary<string, CheckBox>();
         readonly List<Dictionary<string, object>> previews = new List<Dictionary<string, object>>();
         readonly Timer timer = new Timer { Interval = 200 };
+        readonly Timer filterDebounce = new Timer { Interval = 180 };
+        readonly List<Button> browseButtons = new List<Button>();
+        Button vmpProbeBrowseButton;
+        readonly CheckBox pointerInjectionOption = new CheckBox { Name = "PointerInjectionOption", Text = "启用 Win32 真实指针点击过盾（无 CDP / 无页面脚本）", AutoSize = true };
+        readonly ComboBox pointerClickAutoInput = new ComboBox { Name = "PointerClickAutoInput", DropDownStyle = ComboBoxStyle.DropDownList };
+        readonly TextBox profileSeedInput = new TextBox { Name = "ProfileSeedInput" };
+        readonly CheckBox interpretOnlyOption = new CheckBox { Name = "InterpretOnlyOption", Text = "强制纯 Ignition 解释执行（关闭 Sparkplug / Maglev / TurboFan）", AutoSize = true };
+        readonly CheckBox gpuInProcessOption = new CheckBox { Name = "GpuInProcessOption", Text = "强制 GPU 同进程软件合成（仅桌面截图探针需要，默认关闭保隐蔽）", AutoSize = true };
+        readonly NumericUpDown nativeFlushMs = Number("NativeFlushPeriodInput", 0, 0, 60000);
+        readonly NumericUpDown maxDetailEvents = Number("MaxDetailEventsInput", 0, 0, 10000000);
         readonly TextBox url = new TextBox { Name = "UrlInput", Text = "https://example.test/" };
         readonly TextBox chrome = new TextBox { Name = "ChromeInput" };
         readonly TextBox output = new TextBox { Name = "OutputInput" };
@@ -113,7 +123,9 @@ namespace V8Trace {
         bool previewRenderPending;
         bool recordingAvailable, recordingReady, recordingPaused, recordingSettled, stoppingCapture;
         long recordingGeneration = -1, recordingMilliseconds = -1;
-        string recordingRequestId, captureRequestId;
+        string recordingRequestId, acceptedRecordingRequestId, captureRequestId;
+        bool suppressGridSelection, companionSyncing;
+        DateTime closingDeadline;
 
         public TraceWindow() : this(ThemePreferences.DefaultPath) { }
         public TraceWindow(string themeSettingsFile) {
@@ -129,9 +141,14 @@ namespace V8Trace {
             BuildWindow();
             BuildConfigurationTab();
             FinishCyberWindow();
-            chrome.Text = FindChrome();
+            var bundledChrome = FindOpcodeChrome();
+            chrome.Text = bundledChrome ?? FindChrome();
+            if (bundledChrome != null) {
+                transport.SelectedIndex = 1;
+            }
             NewOutput();
             start.Enabled = false;
+            filterDebounce.Tick += (sender, args) => { filterDebounce.Stop(); RenderEvents(); };
             timer.Tick += (sender, args) => { Pump(); McpTick(); };
             Shown += (sender, args) => {
                 try { worker.Start(Path.GetDirectoryName(typeof(TraceWindow).Assembly.Location)); }
@@ -139,7 +156,7 @@ namespace V8Trace {
                 timer.Start();
             };
             FormClosing += ClosingWindow;
-            FormClosed += (sender, args) => { timer.Stop(); themeAnimation.Stop(); themeAnimation.Dispose(); CancelLogScan(); if (compactMetricFont != null) compactMetricFont.Dispose(); if (fullMetricFont != null) fullMetricFont.Dispose(); mcpService.Dispose(); worker.Dispose(); };
+            FormClosed += (sender, args) => { timer.Stop(); timer.Dispose(); filterDebounce.Stop(); filterDebounce.Dispose(); themeAnimation.Stop(); themeAnimation.Dispose(); logToolTip.Dispose(); CancelLogScan(); if (compactMetricFont != null) compactMetricFont.Dispose(); if (fullMetricFont != null) fullMetricFont.Dispose(); mcpService.Dispose(); worker.Dispose(); };
         }
 
         static NumericUpDown Number(string name, decimal value, decimal min, decimal max) {
@@ -174,12 +191,15 @@ namespace V8Trace {
         void Row(TableLayoutPanel table, Control control, int height) {
             int index = table.RowCount++; table.RowStyles.Add(new RowStyle(SizeType.Absolute, height)); control.Dock = DockStyle.Fill; table.Controls.Add(control, 0, index);
         }
-        void Field(TableLayoutPanel table, string label, Control input, Action browse = null) {
+        Button Field(TableLayoutPanel table, string label, Control input, Action browse = null) {
             Row(table, new Label { Text = label, ForeColor = ink, TextAlign = ContentAlignment.BottomLeft }, 28);
-            if (browse == null) { Row(table, input, 32); return; }
+            if (browse == null) { Row(table, input, 32); return null; }
             var row = new TableLayoutPanel { ColumnCount = 2, Dock = DockStyle.Fill, Margin = new Padding(0) };
             row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 58)); input.Dock = DockStyle.Fill; row.Controls.Add(input, 0, 0);
-            var button = new Button { Text = "浏览", Dock = DockStyle.Fill, Margin = new Padding(4, 0, 0, 0) }; button.Click += (sender, args) => browse(); row.Controls.Add(button, 1, 0); Row(table, row, 32);
+            var button = new Button { Text = "浏览", Dock = DockStyle.Fill, Margin = new Padding(4, 0, 0, 0) }; button.Click += (sender, args) => browse();
+            if (ReferenceEquals(table.TopLevelControl, this) || table.Parent != null) browseButtons.Add(button);
+            row.Controls.Add(button, 1, 0); Row(table, row, 32);
+            return button;
         }
         void Channel(TableLayoutPanel table, string key, string text, bool enabled) {
             var box = new CheckBox { Name = "Channel_" + key, Text = text, Checked = enabled, AutoSize = true };
@@ -209,7 +229,13 @@ namespace V8Trace {
             preset.Items.Add("自定义 / 手动勾选"); preset.SelectedIndex = 0;
             Row(settings, new Label { Text = "定向组合：目标脚本 URL / 文件名 glob（每行一条）", ForeColor = ink, TextAlign = ContentAlignment.BottomLeft }, 28);
             Row(settings, presetScriptScope, 55);
-            presetScriptScope.TextChanged += (sender, args) => ShowPreset();
+            presetScriptScope.TextChanged += (sender, args) => {
+                if (!applyingPreset && activePreset != null && RequiresScriptScope(preset.SelectedItem as ScenarioChoice) && HasConcreteScriptScope(presetScriptScope.Text)) {
+                    applyingPreset = true;
+                    try { detailRules["detailScriptInclude"].Text = presetScriptScope.Text.Trim(); } finally { applyingPreset = false; }
+                }
+                ShowPreset();
+            };
             Row(settings, presetStatus, 36); Row(settings, presetHint, 112);
             preset.SelectedIndexChanged += (sender, args) => ShowPreset();
             applyPreset.Click += (sender, args) => ApplyPreset();
@@ -225,7 +251,7 @@ namespace V8Trace {
             Row(settings, recordingControl, 30); Row(settings, startPaused, 30);
             Field(settings, "自动分段窗口（秒，0=关闭；随停随开时按窗口切分，防止环缓冲写满丢 chunk）", nativeWindow);
             Row(settings, new Label { Text = "暂停只停止记录，不暂停网页；可反复恢复，暂停时间不计入采集时长。非 CDP 需新版定制 Chromium。恢复不补录暂停期间日志。", ForeColor = Color.FromArgb(100, 112, 125) }, 66);
-            recordingControl.CheckedChanged += (sender, args) => { startPaused.Enabled = !busy && recordingControl.Checked; if (!recordingControl.Checked) startPaused.Checked = false; };
+            recordingControl.CheckedChanged += (sender, args) => { startPaused.Enabled = !busy && recordingControl.Checked; nativeWindow.Enabled = !busy && recordingControl.Checked; if (!recordingControl.Checked) { startPaused.Checked = false; nativeWindow.Value = 0; } };
             Row(settings, new Label { Text = "选择采集项目", ForeColor = accent, Font = new Font(Font, FontStyle.Bold), TextAlign = ContentAlignment.BottomLeft }, 36);
             Channel(settings, "http", "HTTP / 请求与响应 body", true);
             Channel(settings, "redirectBodies", "重定向正文补读 / 定制浏览器（最多 5 秒）", false);
@@ -246,17 +272,40 @@ namespace V8Trace {
             Channel(settings, "indexedDB", "IndexedDB / 原生事务、请求、键与序列化值", false);
             Channel(settings, "cookies", "Cookie / JS 可见读写与原生存储变更", false);
             Channel(settings, "storage", "Storage / 原生读写、删除及跨窗口通知", false);
-            foreach (var key in new[] { "webSocket", "indexedDB", "cookies", "storage" }) channels[key].CheckedChanged += (sender, args) => { if (!applyingPreset && channels[key].Checked) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; } };
+            foreach (var key in new[] { "webSocket", "indexedDB", "cookies", "storage" }) channels[key].CheckedChanged += (sender, args) => { if (!applyingPreset && channels[key].Checked && String.IsNullOrWhiteSpace(chrome.Text)) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; } };
             Row(settings, new Label { Text = "以上四个专项通道在 CDP / 非 CDP 模式均由定制内核记录，不替换页面方法。WebSocket 是解码后内容；外部 Blob/文件句柄缺口单独记录。", ForeColor = Color.FromArgb(100, 112, 125) }, 66);
             Channel(settings, "wasm", "WASM / 实际指令与带类型栈值", false);
             Channel(settings, "wasmModules", "WASM 模块字节 / 动态与网络输入（不强制 DrumBrake）", false);
             Channel(settings, "objectSnapshots", "对象快照 / 自有属性、数组及访问器描述", false);
             Channel(settings, "correlations", "关联证据 / 调用、源码与网络（含边界）", false);
-            foreach (string key in new[] { "jsCallDetail", "nativeDetail", "wasm", "wasmModules" }) channels[key].CheckedChanged += (sender, args) => { if (!applyingPreset && channels[key].Checked) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; } };
-            channels["redirectBodies"].CheckedChanged += (sender, args) => { if (!applyingPreset && channels["redirectBodies"].Checked) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; } };
-            foreach (string key in new[] { "http", "scripts", "hooks", "consoleEvents", "exceptionEvents" }) channels[key].CheckedChanged += (sender, args) => { if (!applyingPreset && activeTransport == "native" && channels[key].Checked) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; } };
+            foreach (string key in new[] { "jsCallDetail", "nativeDetail", "wasm", "wasmModules" }) channels[key].CheckedChanged += (sender, args) => { if (!applyingPreset && channels[key].Checked && String.IsNullOrWhiteSpace(chrome.Text)) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; } };
+            channels["redirectBodies"].CheckedChanged += (sender, args) => { if (!applyingPreset && !changingTransport && !companionSyncing && channels["redirectBodies"].Checked) { companionSyncing = true; try { channels["http"].Checked = true; } finally { companionSyncing = false; } if (String.IsNullOrWhiteSpace(chrome.Text)) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; } } };
+            foreach (string key in new[] { "domTrace", "cryptoTrace" }) channels[key].CheckedChanged += (sender, args) => {
+                if (!applyingPreset && !changingTransport && !companionSyncing && channels[key].Checked) {
+                    companionSyncing = true;
+                    try { channels["httpRootTrace"].Checked = true; channels["http"].Checked = true; if (activeTransport == "native") channels["redirectBodies"].Checked = true; }
+                    finally { companionSyncing = false; }
+                    if (String.IsNullOrWhiteSpace(chrome.Text)) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; }
+                }
+            };
+            channels["httpRootTrace"].CheckedChanged += (sender, args) => {
+                if (!applyingPreset && !changingTransport && !companionSyncing && channels["httpRootTrace"].Checked) {
+                    companionSyncing = true;
+                    try { channels["http"].Checked = true; if (activeTransport == "native") channels["redirectBodies"].Checked = true; }
+                    finally { companionSyncing = false; }
+                    if (String.IsNullOrWhiteSpace(chrome.Text)) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; }
+                }
+            };
+            channels["correlations"].CheckedChanged += (sender, args) => {
+                if (!applyingPreset && !changingTransport && !companionSyncing && channels["correlations"].Checked) {
+                    companionSyncing = true;
+                    try { channels["jsCallDetail"].Checked = true; channels["scripts"].Checked = true; channels["http"].Checked = true; }
+                    finally { companionSyncing = false; }
+                }
+            };
+            foreach (string key in new[] { "http", "scripts", "hooks", "consoleEvents", "exceptionEvents" }) channels[key].CheckedChanged += (sender, args) => { if (!applyingPreset && activeTransport == "native" && channels[key].Checked && String.IsNullOrWhiteSpace(chrome.Text)) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; } };
             Channel(settings, "opcode", "Opcode / 原生 Ignition 指令与寄存器", false);
-            channels["opcode"].CheckedChanged += (sender, args) => { if (!applyingPreset && channels["opcode"].Checked) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; } };
+            channels["opcode"].CheckedChanged += (sender, args) => { if (!applyingPreset && channels["opcode"].Checked && String.IsNullOrWhiteSpace(chrome.Text)) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; } };
             Row(settings, new Label { Text = "Opcode、逐次 JSCall、Native 参数及 WASM 指令需对应定制 Chromium。原生诊断关闭 JS 优化；WASM 使用 DrumBrake。采样与性能事件为独立选项。", ForeColor = Color.FromArgb(114, 80, 38) }, 64);
             var options = SettingsPanel(advanced);
             Row(options, headless, 34); Row(options, raw, 34);
@@ -269,6 +318,20 @@ namespace V8Trace {
             Field(options, "单个值图属性 / 元素上限", objectProperties);
             Row(options, new Label { Text = "对象快照搭配逐次 JSCall、Native 或 WASM。读取自有存储，不执行 getter / Proxy；达到值图预算会标记边界，调用与 Opcode 记录保持独立。", ForeColor = Color.FromArgb(100, 112, 125) }, 80);
             Field(options, "案例导出新目录（可留空）", exportOutput);
+            Row(options, interpretOnlyOption, 34);
+            Row(options, pointerInjectionOption, 34);
+            pointerClickAutoInput.Items.AddRange(new object[] { "自动识别并点击 Turnstile 复选框 (turnstile-checkbox)", "仅截图观察不自动点击 (none)" }); pointerClickAutoInput.SelectedIndex = 0;
+            Field(options, "指针自动点击策略", pointerClickAutoInput);
+            Row(options, gpuInProcessOption, 34);
+            Field(options, "预热 Profile 种子目录（可留空，复制 Cookie / 过盾态至新采集目录）", profileSeedInput, () => { using (var dialog = new FolderBrowserDialog { Description = "选择预热浏览器 Profile 目录" }) if (dialog.ShowDialog(this) == DialogResult.OK) profileSeedInput.Text = DisplayLocalPath(dialog.SelectedPath); });
+            Field(options, "Perfetto 周期刷盘毫秒（0=默认，建议高流量设为 250 防尾包丢失）", nativeFlushMs);
+            Field(options, "详情通道独立事件上限（0=跟随总事件预算）", maxDetailEvents);
+            pointerInjectionOption.CheckedChanged += (sender, args) => { if (!applyingPreset && pointerInjectionOption.Checked) gpuInProcessOption.Checked = true; CustomizePreset(); };
+            foreach (var box in new[] { interpretOnlyOption, gpuInProcessOption }) box.CheckedChanged += (sender, args) => CustomizePreset();
+            pointerClickAutoInput.SelectedIndexChanged += (sender, args) => CustomizePreset();
+            profileSeedInput.TextChanged += (sender, args) => CustomizePreset();
+            nativeFlushMs.ValueChanged += (sender, args) => CustomizePreset();
+            maxDetailEvents.ValueChanged += (sender, args) => CustomizePreset();
             Row(options, new Label { Text = "表达式轮询返回 true 后停止。Header、Cookie 和字符串原样记录。预算耗尽会明确保存缺口；界面预览截断不影响完整磁盘记录。", ForeColor = Color.FromArgb(100, 112, 125) }, 80);
             transport.SelectedIndexChanged += (sender, args) => ChangeTransport();
             BuildEnvironmentProbes();
@@ -320,7 +383,7 @@ namespace V8Trace {
             var tab = new TabPage("已确认 VM 探针") { Name = "VmpProbeTab" }; config.TabPages.Add(tab); var panel = SettingsPanel(tab);
             Channel(panel, "vmpProbe", "启用明确确认后的原生 JSVM 状态点位", false);
             Row(panel, new Label { Text = "先通过 Opcode / vmp-discover 定位候选，再核对 dispatcher、点位和活跃存储。描述必须 confirmed=true，并同时核验原始 UTF-16 源码及函数字节码 SHA-256；不猜未知 VM 的 opcode 语义，也不改原脚本。", ForeColor = ink }, 110);
-            Field(panel, "已确认描述文件（UTF-8 JSON）", vmpProbeFile, () => { using (var dialog = new OpenFileDialog { Filter = "VM 描述|*.json" }) if (dialog.ShowDialog(this) == DialogResult.OK) vmpProbeFile.Text = DisplayLocalPath(dialog.FileName); });
+            vmpProbeBrowseButton = Field(panel, "已确认描述文件（UTF-8 JSON）", vmpProbeFile, () => { using (var dialog = new OpenFileDialog { Filter = "VM 描述|*.json" }) if (dialog.ShowDialog(this) == DialogResult.OK) vmpProbeFile.Text = DisplayLocalPath(dialog.FileName); });
             Field(panel, "值图最大层数", vmpDepth); Field(panel, "值图节点数", vmpNodes); Field(panel, "值图属性数", vmpProperties); Field(panel, "TypedArray 单次字节预算（MiB）", vmpTypedMiB); Field(panel, "活跃帧预算", vmpMaxActive);
             Row(panel, new Label { Text = "记录虚拟 PC / opcode / 已确认的操作数、栈和寄存器，支持参数、解释器寄存器及 Context 槽。异常、错版/错点位和预算缺口会单独记录。该模式保持解释执行，但无需同时开启全量 Opcode；仍有逐指令检查开销。", ForeColor = ink }, 125);
             channels["vmpProbe"].CheckedChanged += (sender, args) => { if (channels["vmpProbe"].Checked) { channels["scripts"].Checked = true; var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; } };
@@ -340,7 +403,7 @@ namespace V8Trace {
             Row(panel, envExcludeInternal, 32);
             envUnknownSource.Items.AddRange(new object[] { "保留来源未知", "排除来源未知" }); envUnknownSource.SelectedIndex = 0;
             Field(panel, "来源未知处理", envUnknownSource);
-            foreach (var key in new[] { "envAbsentProbe", "envInterfaceProbe", "envHostMutation", "envInventory" }) channels[key].CheckedChanged += (sender, args) => { if (!applyingPreset) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; } };
+            foreach (var key in new[] { "envAbsentProbe", "envInterfaceProbe", "envHostMutation", "envInventory" }) channels[key].CheckedChanged += (sender, args) => { if (!applyingPreset && channels[key].Checked && String.IsNullOrWhiteSpace(chrome.Text)) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; } };
             envScriptInclude.TextChanged += (sender, args) => CustomizePreset(); envScriptExclude.TextChanged += (sender, args) => CustomizePreset();
             envUnknownSource.SelectedIndexChanged += (sender, args) => CustomizePreset(); envExcludeInternal.CheckedChanged += (sender, args) => CustomizePreset(); envInventoryProperties.ValueChanged += (sender, args) => CustomizePreset();
         }
@@ -400,8 +463,15 @@ namespace V8Trace {
                     decimal value = Convert.ToDecimal(options[item.Key]);
                     if (item.Key == "maxBytes" || item.Key == "maxBodyBytes" || item.Key == "writeBufferBytes") value /= 1048576;
                     if (item.Key == "writeBatchBytes") value /= 1024;
-                    item.Value.Value = value;
+                    item.Value.Value = Math.Max(item.Value.Minimum, Math.Min(item.Value.Maximum, value));
                 }
+                if (nativeWindow.Value > 0 && nativeWindow.Value >= duration.Value) nativeWindow.Value = 0;
+                interpretOnlyOption.Checked = options.ContainsKey("interpretOnly") && Convert.ToBoolean(options["interpretOnly"]);
+                pointerInjectionOption.Checked = options.ContainsKey("pointerInjection") && Convert.ToBoolean(options["pointerInjection"]);
+                gpuInProcessOption.Checked = options.ContainsKey("gpuInProcess") && Convert.ToBoolean(options["gpuInProcess"]);
+                pointerClickAutoInput.SelectedIndex = Value(options, "pointerClickAuto") == "none" ? 1 : 0;
+                nativeFlushMs.Value = options.ContainsKey("nativeFlushPeriodMs") ? Math.Max(nativeFlushMs.Minimum, Math.Min(nativeFlushMs.Maximum, Convert.ToDecimal(options["nativeFlushPeriodMs"]))) : 0;
+                maxDetailEvents.Value = options.ContainsKey("maxDetailEvents") ? Math.Max(maxDetailEvents.Minimum, Math.Min(maxDetailEvents.Maximum, Convert.ToDecimal(options["maxDetailEvents"]))) : 0;
                 jsCallValues.Checked = Convert.ToBoolean(options["jsCallValues"]);
                 foreach (var item in detailRules) item.Value.Text = Value(options, item.Key);
                 if (RequiresScriptScope(choice)) detailRules["detailScriptInclude"].Text = presetScriptScope.Text.Trim();
@@ -420,8 +490,10 @@ namespace V8Trace {
             finally { applyingPreset = false; }
         }
         void CustomizePreset() {
-            if (applyingPreset || changingTransport || busy || activePreset == null) return;
-            presetStatus.Text = "当前：自定义（基于 " + activePreset + "）";
+            if (applyingPreset || changingTransport || companionSyncing || busy || activePreset == null) return;
+            var previousPreset = activePreset;
+            activePreset = null;
+            presetStatus.Text = "当前：自定义（已脱离预设 " + previousPreset + "）";
         }
 
         void ChangeTransport() {
@@ -435,7 +507,10 @@ namespace V8Trace {
                 if (modeSelections.TryGetValue(activeTransport, out saved)) {
                     foreach (var item in channels) item.Value.Checked = saved[item.Key];
                 } else {
-                    foreach (var item in channels) item.Value.Checked = item.Key == "nativeTimeline" || item.Key == "netLog";
+                    foreach (var item in channels) item.Value.Checked = item.Key == "http" || item.Key == "redirectBodies" || item.Key == "scripts" || item.Key == "consoleEvents" || item.Key == "exceptionEvents" || item.Key == "netLog";
+                }
+                if (activeTransport == "native" && String.IsNullOrWhiteSpace(chrome.Text)) {
+                    var native = FindOpcodeChrome(); if (native != null) chrome.Text = native;
                 }
                 raw.Checked = activeTransport == "cdp" && savedRaw;
                 ApplyTransportAvailability();
@@ -484,7 +559,7 @@ namespace V8Trace {
             var tools = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(0, 7, 0, 0), WrapContents = false };
             category.Items.AddRange(new object[] { "全部", "http", "script", "env", "jscall", "native", "opcode", "wasm", "lifecycle", "console", "exception", "websocket", "indexeddb", "cookie", "storage", "wasm-module", "vmp" }); category.SelectedIndex = 0;
             tools.Controls.Add(category); tools.Controls.Add(new Label { Text = "筛选", AutoSize = true, Margin = new Padding(8, 7, 3, 0) }); tools.Controls.Add(filter); tools.Controls.Add(refresh);
-            category.SelectedIndexChanged += (sender, args) => RenderEvents(); filter.TextChanged += (sender, args) => RenderEvents(); refresh.Click += (sender, args) => ReadEvents(); right.Controls.Add(tools, 0, 1);
+            category.SelectedIndexChanged += (sender, args) => RenderEvents(); filter.TextChanged += (sender, args) => { filterDebounce.Stop(); filterDebounce.Start(); }; refresh.Click += (sender, args) => ReadEvents(); right.Controls.Add(tools, 0, 1);
             var tabs = new CyberWorkspaceTabs { Dock = DockStyle.Fill, Name = "EvidenceTabs" }; var logTab = new TabPage("实时事件 / 详情"); var summaryTab = new TabPage("采集摘要 / 缺口");
             var evidenceNavigation = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0), Name = "EvidenceNavigation" };
             foreach (var item in new[] { new Button { Name = "EvidenceLiveTab", Text = "实时事件 / 详情", Width = 142, Height = 30, Tag = 0 }, new Button { Name = "EvidenceSummaryTab", Text = "采集摘要 / 缺口", Width = 142, Height = 30, Tag = 1 } }) { var button = item; button.Click += delegate { tabs.SelectedIndex = (int)button.Tag; }; evidenceNavigation.Controls.Add(button); }
@@ -573,7 +648,7 @@ namespace V8Trace {
             grid.Columns.Add("Kind", "事件"); grid.Columns[2].Width = 165; grid.Columns.Add("Target", "Session / Context"); grid.Columns[3].Width = 120;
             grid.Columns.Add("Sequence", "序号"); grid.Columns[4].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
             grid.SelectionChanged += (sender, args) => {
-                if (grid.SelectedRows.Count == 0) return;
+                if (suppressGridSelection || grid.SelectedRows.Count == 0) return;
                 var record = grid.SelectedRows[0].Tag as Dictionary<string, object>;
                 if (record == null) return;
                 details.Text = Value(record, "detail") + (Value(record, "truncated") == "True" ? "\n\n[界面预览已截断，完整事件见日志文件]" : "");
@@ -587,6 +662,13 @@ namespace V8Trace {
                     { "objectDepth", (int)objectDepth.Value }, { "objectNodes", (int)objectNodes.Value }, { "objectProperties", (int)objectProperties.Value },
                     { "maxEvents", (int)maxEvents.Value }, { "maxBytes", (long)maxMiB.Value * 1024 * 1024 }, { "maxBodyBytes", (long)bodyMiB.Value * 1024 * 1024 }, { "nativeWindowSeconds", (int)nativeWindow.Value } };
                 options["chunkSpool"] = chunkSpool.Checked; options["streamTCP"] = streamTCP.Checked;
+                options["interpretOnly"] = interpretOnlyOption.Checked;
+                options["pointerInjection"] = pointerInjectionOption.Checked;
+                if (pointerInjectionOption.Checked) options["pointerClickAuto"] = pointerClickAutoInput.SelectedIndex == 1 ? "none" : "turnstile-checkbox";
+                if (gpuInProcessOption.Checked) { options["gpuInProcess"] = true; options["gpuSoftwareComposite"] = true; }
+                if (!String.IsNullOrWhiteSpace(profileSeedInput.Text)) options["profileSeed"] = ResolveLocalPath(profileSeedInput.Text);
+                if (nativeFlushMs.Value > 0) options["nativeFlushPeriodMs"] = (int)nativeFlushMs.Value;
+                if (maxDetailEvents.Value > 0) options["maxDetailEvents"] = (int)maxDetailEvents.Value;
                 options["vmpProbeFile"] = String.IsNullOrWhiteSpace(vmpProbeFile.Text) ? "" : ResolveLocalPath(vmpProbeFile.Text);
                 options["vmpDepth"] = (int)vmpDepth.Value; options["vmpNodes"] = (int)vmpNodes.Value; options["vmpProperties"] = (int)vmpProperties.Value; options["vmpTypedArrayBytes"] = (long)vmpTypedMiB.Value * 1048576; options["vmpMaxActive"] = (int)vmpMaxActive.Value;
                 var requiredCapabilities = new List<string>();
@@ -608,8 +690,7 @@ namespace V8Trace {
                 options["detailExcludeInternal"] = false;
                 options["detailUnknownSource"] = "include";
                 options["nativeKinds"] = "all";
-                if (detailFiltering.Checked) {
-                    if (!channels["jsCallDetail"].Checked && !channels["nativeDetail"].Checked) throw new InvalidOperationException("调用过滤需要启用逐次 JSCall 或 Native 参数采集。");
+                if (detailFiltering.Checked && (channels["jsCallDetail"].Checked || channels["nativeDetail"].Checked)) {
                     foreach (var item in detailRules) if (!item.Key.StartsWith("jsValue", StringComparison.Ordinal) || (channels["jsCallDetail"].Checked && jsCallValues.Checked)) options[item.Key] = item.Value.Text;
                     options["detailExcludeInternal"] = detailExcludeInternal.Checked;
                     options["detailUnknownSource"] = detailUnknownSource.SelectedIndex == 0 ? "exclude" : "include";
@@ -624,6 +705,13 @@ namespace V8Trace {
         void StartCapture() {
             if (logsDeleting) return;
             try {
+                if (detailFiltering.Checked && !channels["jsCallDetail"].Checked && !channels["nativeDetail"].Checked)
+                    throw new InvalidOperationException("调用过滤需要启用逐次 JSCall 或 Native 参数采集。");
+                try {
+                    var currentOut = ResolveLocalPath(output.Text);
+                    var leaf = Path.GetFileName(currentOut.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                    if (Directory.Exists(currentOut) && leaf != null && leaf.StartsWith("capture-", StringComparison.OrdinalIgnoreCase)) NewOutput();
+                } catch (ArgumentException) { }
                 var options = CaptureOptions();
                 if (!studioAvailable) throw new InvalidOperationException("界面与 C++ 内核版本不一致；请一同更新便携目录后再采集。");
                 RequestPreflight(options, true);
@@ -634,20 +722,25 @@ namespace V8Trace {
             try {
                 previews.Clear(); RenderEvents(); details.Clear(); summaryText.Clear(); started = DateTime.UtcNow; captureDirectory = null;
                 ClearViewer();
-                recordingReady = false; recordingPaused = startPaused.Checked; recordingGeneration = -1; recordingMilliseconds = -1; recordingSettled = false; stoppingCapture = false; recordingRequestId = null;
+                recordingReady = false; recordingPaused = startPaused.Checked; recordingGeneration = -1; recordingMilliseconds = -1; recordingSettled = false; stoppingCapture = false; recordingRequestId = null; acceptedRecordingRequestId = null;
                 SetBusy(true); phase.Text = "正在启动 Chrome…"; guidedStatus.Text = "采集中；结束后先检查摘要 / 缺口，再显式导出案例。"; captureRequestId = worker.Send("start", new Dictionary<string, object> { { "options", options } });
             } catch (Exception error) { SetBusy(false); ShowError(error.Message); }
         }
         void SetBusy(bool value) {
             busy = value; start.Enabled = ready && !value; stop.Enabled = value; load.Enabled = !value;
-            if (!value) { recordingReady = false; stoppingCapture = false; recordingRequestId = null; captureRequestId = null; }
+            if (!value) { recordingReady = false; stoppingCapture = false; recordingRequestId = null; acceptedRecordingRequestId = null; captureRequestId = null; }
             pauseRecording.Enabled = value && recordingReady && recordingRequestId == null;
             recordingControl.Enabled = !value && recordingAvailable; startPaused.Enabled = !value && recordingAvailable && recordingControl.Checked;
+            nativeWindow.Enabled = !value && recordingControl.Checked;
             tcpSend.Enabled = ready && tcpAvailable && !value && captureDirectory != null;
             tcpHost.Enabled = tcpPort.Enabled = tcpToken.Enabled = tcpAfterCapture.Enabled = chunkSpool.Enabled = streamTCP.Enabled = !value && tcpAvailable;
             export.Enabled = !value && captureDirectory != null; open.Enabled = captureDirectory != null; refresh.Enabled = !value && captureDirectory != null;
             foreach (var channel in channels.Values) channel.Enabled = !value;
-            foreach (Control control in new Control[] { url, chrome, output, duration, maxEvents, maxMiB, bodyMiB, writeBufferMiB, writeBatchKiB, headless, raw, until, exportOutput, transport, objectDepth, objectNodes, objectProperties, preset, presetScriptScope }) control.Enabled = !value;
+            foreach (var btn in browseButtons) btn.Enabled = !value;
+            foreach (Control control in new Control[] { url, chrome, output, duration, maxEvents, maxMiB, bodyMiB, writeBufferMiB, writeBatchKiB, headless, raw, until, exportOutput, transport, objectDepth, objectNodes, objectProperties, preset, presetScriptScope,
+                closureBindings, closureScopes, closureBindingsLimit, closureDepth, closureNodes, closureProperties,
+                envScriptInclude, envScriptExclude, envExcludeInternal, envUnknownSource, envInventoryProperties,
+                pointerInjectionOption, pointerClickAutoInput, profileSeedInput, interpretOnlyOption, gpuInProcessOption, nativeFlushMs, maxDetailEvents }) control.Enabled = !value;
             ShowPreset();
             generateCasePrompt.Enabled = ready && !closing && casePromptRequestId == null && casePromptChoice.SelectedItem is ScenarioChoice;
             ApplyTransportAvailability();
@@ -666,12 +759,12 @@ namespace V8Trace {
         }
         void RecordingMessage(Dictionary<string, object> message) {
             var id = Value(message, "id"); var type = Value(message, "type");
-            if (!busy || (id != captureRequestId && id != recordingRequestId)) return;
+            if (!busy || (id != captureRequestId && id != recordingRequestId && id != acceptedRecordingRequestId)) return;
             if (type == "recording-control-error") { recordingRequestId = null; pauseRecording.Enabled = recordingReady; pauseRecording.Text = recordingPaused ? "开启采集" : "暂停采集"; ShowError(Value(message, "error")); return; }
             long generation = Count(message, "generation"); bool pending = Value(message, "pending") == "True";
             if (generation < recordingGeneration || (generation == recordingGeneration && recordingSettled && pending)) return;
             recordingGeneration = generation; recordingSettled = !pending; recordingPaused = Value(message, "paused") == "True"; recordingReady = Value(message, "ready") == "True" && !stoppingCapture;
-            if (!pending) recordingRequestId = null;
+            if (!pending) { acceptedRecordingRequestId = id; recordingRequestId = null; }
             pauseRecording.Enabled = recordingReady && !pending; pauseRecording.Text = pending ? (recordingPaused ? "开启中…" : "暂停中…") : recordingPaused ? "开启采集" : "暂停采集";
             if (message.ContainsKey("recordingActiveMilliseconds")) recordingMilliseconds = Count(message, "recordingActiveMilliseconds");
             var state = Value(message, "state"); phase.Text = state == "paused" ? "已暂停采集 · 浏览器继续运行" : state == "recording" ? "采集中" : state == "pausing" ? "正在暂停并刷盘…" : state == "resuming" ? "正在开启采集…" : state == "finished" ? "采集已停止，正在保存…" : state;
@@ -683,7 +776,9 @@ namespace V8Trace {
             finally { if (--messagePumpDepth == 0 && previewRenderPending) { previewRenderPending = false; RenderEvents(); } }
             if (busy && captureRequestId != null) elapsed.Text = (recordingMilliseconds >= 0 ? TimeSpan.FromMilliseconds(recordingMilliseconds) : DateTime.UtcNow - started).ToString(@"hh\:mm\:ss");
             if (worker.OutputDrained && !closing && !exitedReported) { exitedReported = true; ready = false; SetBusy(false); ShowError("采集内核已退出；已有证据保留在日志目录。请重新启动软件。"); }
-            if (closing && worker.OutputDrained && !mcpService.Active) { closing = false; Close(); }
+            if (closing && ((worker.OutputDrained && !mcpService.Active) || DateTime.UtcNow >= closingDeadline)) {
+                worker.ForceStop(); mcpService.Dispose(); closing = false; Close();
+            }
         }
         void HandleMessage(Dictionary<string, object> message) {
             var type = Value(message, "type");
@@ -729,7 +824,15 @@ namespace V8Trace {
                 footer.Text = "界面显示最近 1000 条预览；完整日志保留在目录中 · 预览跳过 " + Count(message, "droppedPreviews") + " 条（非采集丢失） · UI 排队 " + Count(queue, "pendingMessages") + " 条 / " + (Count(queue, "pendingUtf16Bytes") / 1048576.0).ToString("N1") + " MiB UTF-16";
             } else if (type == "events") {
                 if (Value(message, "replace") == "True") previews.Clear();
-                object items; if (message.TryGetValue("events", out items)) foreach (var item in (System.Collections.IEnumerable)items) { var record = item as Dictionary<string, object>; if (record != null) previews.Add(record); }
+                object items;
+                if (message.TryGetValue("events", out items)) foreach (var item in (System.Collections.IEnumerable)items) {
+                    var record = item as Dictionary<string, object>;
+                    if (record != null) {
+                        DateTime parsedTime;
+                        record["_uiStamp"] = DateTime.TryParse(Value(record, "observedAt"), out parsedTime) ? parsedTime.ToLocalTime().ToString("HH:mm:ss.fff") : "";
+                        previews.Add(record);
+                    }
+                }
                 if (previews.Count > 1000) previews.RemoveRange(0, previews.Count - 1000); RenderEvents();
                 if (Value(message, "replace") == "True") { SetBusy(false); phase.Text = "日志尾部已读取"; }
             } else if (type == "completed" || type == "inspected") {
@@ -742,18 +845,20 @@ namespace V8Trace {
                 tcpStatus.Text = "连接中断，准备续传：" + Value(message, "error");
             } else if (type == "transferred") {
                 SetBusy(false); tcpStatus.Text = "完整传输并通过 SHA-256 校验"; phase.Text = "TCP 传输完成 · 本地证据保留";
-                summaryText.Text = Pretty(ObjectValue(message, "summary"));
+                var transferSummary = Pretty(ObjectValue(message, "summary"));
+                if (summaryText.TextLength > 0) AppendBounded(summaryText, "\n\nTCP 传输回执：\n" + transferSummary);
+                else summaryText.Text = transferSummary;
             } else if (type == "exported") { SetBusy(false); guidedStatus.Text = "案例已导出；按原始引用与完整性核对，后续入口仍需配置。"; phase.Text = "案例已导出 · 入口待配置"; summaryText.Text = "导出目录：" + Value(message, "output") + "\n\n" + Pretty(ObjectValue(message, "summary")); }
-            else if (type == "stopping") { if (busy) { stoppingCapture = true; phase.Text = "停止请求已发送，正在保存…"; stop.Enabled = false; recordingReady = false; pauseRecording.Enabled = false; } }
+            else if (type == "stopping") { if (busy && studioRequestId == null) { stoppingCapture = true; phase.Text = "停止请求已发送，正在保存…"; stop.Enabled = false; recordingReady = false; pauseRecording.Enabled = false; } }
             else if (type == "error") { var summary = ObjectValue(message, "summary"); if (summary != null) { captureDirectory = Value(message, "output"); ShowSummary(summary); } SetBusy(false); ShowError(Value(message, "error")); }
-            else if (type == "worker-stderr") { summaryText.AppendText("\n内核输出：" + Value(message, "error")); }
+            else if (type == "worker-stderr") { AppendBounded(summaryText, "\n内核输出：" + Value(message, "error")); }
         }
 
         void SendTcp() {
             if (!tcpAvailable || busy || captureDirectory == null) return;
             try {
                 var options = new Dictionary<string, object> { { "host", tcpHost.Text.Trim() }, { "port", (int)tcpPort.Value } };
-                if (!String.IsNullOrWhiteSpace(tcpToken.Text)) options["tokenFile"] = Path.GetFullPath(tcpToken.Text.Trim());
+                if (!String.IsNullOrWhiteSpace(tcpToken.Text)) options["tokenFile"] = ResolveLocalPath(tcpToken.Text);
                 worker.Send("tcp-send", new Dictionary<string, object> { { "capture", captureDirectory }, { "options", options } });
                 started = DateTime.UtcNow; SetBusy(true); phase.Text = "C++ TCP 传输中"; tcpStatus.Text = "正在校验、压缩并传输；本地证据保留";
             } catch (Exception error) { SetBusy(false); ShowError(error.Message); }
@@ -767,13 +872,37 @@ namespace V8Trace {
             guidedStatus.Text = Value(summary, "captureConclusion") == "failed" ? "采集失败，先核对摘要与保留证据；不自动重试。" :
                 Value(summary, "integrityConclusion") == "partial" ? "存在关键缺口：先检查诊断与原始记录，再决定重采或导出。" : "证据状态以摘要为准；可查看或导出，采集结束不等于网站业务成功。";
         }
+        static void AppendBounded(RichTextBox box, string text) {
+            if (String.IsNullOrEmpty(text)) return;
+            if (box.TextLength + text.Length > 262144) {
+                var current = box.Text;
+                var keep = Math.Min(current.Length, 131072);
+                box.Text = "[早期诊断输出已裁剪]\n" + current.Substring(current.Length - keep) + text;
+                return;
+            }
+            box.AppendText(text);
+        }
+        static string DecodePreviewBytes(byte[] raw) {
+            if (raw == null || raw.Length == 0) return "";
+            bool hasZero = false;
+            int oddZeros = 0, pairs = raw.Length / 2;
+            for (int i = 0; i < raw.Length; ++i) {
+                if (raw[i] == 0) { hasZero = true; if ((i & 1) == 1) ++oddZeros; }
+            }
+            if (!hasZero) return Encoding.UTF8.GetString(raw);
+            if ((raw.Length >= 2 && raw[0] == 0xFF && raw[1] == 0xFE) || (pairs >= 4 && oddZeros * 4 >= pairs * 3 && (raw.Length & 1) == 0)) {
+                var utf16 = Encoding.Unicode.GetString(raw);
+                return utf16.Replace('\0', '\u2400');
+            }
+            return Encoding.UTF8.GetString(raw).Replace('\0', '\u2400');
+        }
         string Pretty(object value) {
-            var text = json.Serialize(value); var result = new StringBuilder(); int depth = 0; bool quoted = false, escaped = false;
+            var text = json.Serialize(value); var result = new StringBuilder(text.Length + text.Length / 4 + 32); int depth = 0; bool quoted = false, escaped = false;
             foreach (char ch in text) {
                 if (quoted) { result.Append(ch); if (escaped) escaped = false; else if (ch == '\\') escaped = true; else if (ch == '"') quoted = false; continue; }
                 if (ch == '"') { quoted = true; result.Append(ch); }
                 else if (ch == '{' || ch == '[') { result.Append(ch); depth++; result.AppendLine(); result.Append(' ', depth * 2); }
-                else if (ch == '}' || ch == ']') { depth--; result.AppendLine(); result.Append(' ', depth * 2); result.Append(ch); }
+                else if (ch == '}' || ch == ']') { depth--; result.AppendLine(); result.Append(' ', Math.Max(0, depth) * 2); result.Append(ch); }
                 else if (ch == ',') { result.Append(ch); result.AppendLine(); result.Append(' ', depth * 2); }
                 else if (ch == ':') result.Append(": "); else result.Append(ch);
             }
@@ -784,17 +913,41 @@ namespace V8Trace {
             var previous = grid.SelectedRows.Count > 0 ? grid.SelectedRows[0] : null;
             string selectedSequence = previous != null ? Value(previous.Tag as Dictionary<string, object>, "seq") : "";
             bool following = previous == null || previous.Index == grid.Rows.Count - 1;
-            string selected = category.SelectedItem as string ?? "全部"; var search = filter.Text; grid.Rows.Clear();
-            foreach (var record in previews) {
-                if (selected != "全部" && Value(record, "category") != selected) continue;
-                if (search.Length > 0 && Value(record, "detail").IndexOf(search, StringComparison.OrdinalIgnoreCase) < 0) continue;
-                DateTime time; string stamp = DateTime.TryParse(Value(record, "observedAt"), out time) ? time.ToLocalTime().ToString("HH:mm:ss.fff") : "";
-                string session = Value(record, "sessionId"); if (session.Length > 8) session = session.Substring(0, 8);
-                int index = grid.Rows.Add(stamp, Value(record, "category"), Value(record, "kind"), session + " / " + Value(record, "contextId"), Value(record, "seq")); grid.Rows[index].Tag = record;
+            string selected = category.SelectedItem as string ?? "全部"; var search = filter.Text;
+            suppressGridSelection = true;
+            grid.SuspendLayout();
+            try {
+                grid.Rows.Clear();
+                var rows = new List<DataGridViewRow>(previews.Count);
+                foreach (var record in previews) {
+                    if (selected != "全部" && Value(record, "category") != selected) continue;
+                    if (search.Length > 0 && Value(record, "detail").IndexOf(search, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    string stamp = Value(record, "_uiStamp");
+                    if (stamp.Length == 0) {
+                        DateTime time; stamp = DateTime.TryParse(Value(record, "observedAt"), out time) ? time.ToLocalTime().ToString("HH:mm:ss.fff") : "";
+                        record["_uiStamp"] = stamp;
+                    }
+                    string session = Value(record, "sessionId"); if (session.Length > 8) session = session.Substring(0, 8);
+                    var builtRow = new DataGridViewRow();
+                    builtRow.CreateCells(grid, stamp, Value(record, "category"), Value(record, "kind"), session + " / " + Value(record, "contextId"), Value(record, "seq"));
+                    builtRow.Tag = record;
+                    rows.Add(builtRow);
+                }
+                if (rows.Count > 0) grid.Rows.AddRange(rows.ToArray());
+                if (grid.Rows.Count > 0) {
+                    var row = following ? grid.Rows[grid.Rows.Count - 1] : grid.Rows.Cast<DataGridViewRow>().FirstOrDefault(item => Value(item.Tag as Dictionary<string, object>, "seq") == selectedSequence) ?? grid.Rows[0];
+                    grid.ClearSelection(); row.Selected = true;
+                    if (WindowState != FormWindowState.Minimized && grid.Visible && grid.DisplayRectangle.Height > grid.ColumnHeadersHeight + 4) {
+                        try { grid.FirstDisplayedScrollingRowIndex = row.Index; } catch (InvalidOperationException) { }
+                    }
+                }
+            } finally {
+                grid.ResumeLayout(true);
+                suppressGridSelection = false;
             }
-            if (grid.Rows.Count > 0) {
-                var row = following ? grid.Rows[grid.Rows.Count - 1] : grid.Rows.Cast<DataGridViewRow>().FirstOrDefault(item => Value(item.Tag as Dictionary<string, object>, "seq") == selectedSequence) ?? grid.Rows[0];
-                grid.ClearSelection(); row.Selected = true; grid.FirstDisplayedScrollingRowIndex = row.Index;
+            if (grid.Rows.Count > 0 && grid.SelectedRows.Count > 0) {
+                var selectedRecord = grid.SelectedRows[0].Tag as Dictionary<string, object>;
+                if (selectedRecord != null) details.Text = Value(selectedRecord, "detail") + (Value(selectedRecord, "truncated") == "True" ? "\n\n[界面预览已截断，完整事件见日志文件]" : "");
             } else details.Clear();
         }
         void BeginEvidenceCommand(string command, string status, Dictionary<string, object> fields) {
@@ -805,7 +958,11 @@ namespace V8Trace {
         void LoadCapture() { if (logsDeleting) return; using (var dialog = new OpenFileDialog { Filter = "采集摘要|summary.json", Title = "选择已有采集包的 summary.json" }) if (dialog.ShowDialog(this) == DialogResult.OK) BeginEvidenceCommand("inspect", "正在载入采集摘要…", new Dictionary<string, object> { { "capture", Path.GetDirectoryName(dialog.FileName) } }); }
         void OpenDirectory() { if (captureDirectory != null && Directory.Exists(captureDirectory)) Process.Start(new ProcessStartInfo(captureDirectory) { UseShellExecute = true }); }
         void ExportCapture() {
+            if (String.IsNullOrEmpty(captureDirectory)) { ShowError("请先完成采集或载入已有采集包。"); return; }
             var destination = exportOutput.Text.Trim();
+            if (destination.Length > 0 && Directory.Exists(ResolveLocalPath(destination))) {
+                destination = destination + "-" + DateTime.Now.ToString("HHmmss-fff");
+            }
             if (destination.Length == 0) {
                 using (var dialog = new FolderBrowserDialog { Description = "选择案例导出根目录，将自动创建新的导出子目录" }) {
                     if (dialog.ShowDialog(this) != DialogResult.OK) return;
@@ -837,11 +994,21 @@ namespace V8Trace {
         }
         void ShowError(string error) { phase.Text = "操作错误 · 查看摘要"; summaryText.AppendText("\n错误：" + error + "\n"); footer.Text = error; }
         void ClosingWindow(object sender, FormClosingEventArgs args) {
+            if (args.CloseReason == CloseReason.WindowsShutDown || args.CloseReason == CloseReason.TaskManagerClosing) {
+                CancelLogScan(); if (logDeleteCancellation != null) logDeleteCancellation.Cancel();
+                worker.ForceStop(); mcpService.Dispose(); return;
+            }
             if (StopLogCleanupForClose(args)) return;
             if (worker.OutputDrained && !mcpService.Active) return;
-            if (busy && !closing && MessageBox.Show(this, "任务正在运行。停止并保留已有证据后退出？", "退出 V8 Trace", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) { args.Cancel = true; return; }
+            if (closing) {
+                if (DateTime.UtcNow >= closingDeadline || MessageBox.Show(this, "后台进程仍在收尾，是否立即强制退出（已有落盘证据会保留）？", "强制退出 V8 Trace", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning) == DialogResult.OK) {
+                    worker.ForceStop(); mcpService.Dispose(); closing = false; return;
+                }
+                args.Cancel = true; return;
+            }
+            if (busy && MessageBox.Show(this, "任务正在运行。停止并保留已有证据后退出？", "退出 V8 Trace", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) { args.Cancel = true; return; }
             args.Cancel = true;
-            if (!closing) { closing = true; UpdateThemeAnimation(); phase.Text = "正在保存并退出…"; StopMcp(); if (worker.Alive) Send("shutdown"); }
+            closing = true; closingDeadline = DateTime.UtcNow.AddSeconds(8); UpdateThemeAnimation(); phase.Text = "正在保存并退出…"; StopMcp(); if (worker.Alive) Send("shutdown");
         }
     }
 

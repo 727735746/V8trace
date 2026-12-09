@@ -42,6 +42,7 @@ Json run_import(const fs::path& root, Json events, bool values = true, Json over
   return summary;
 }
 bool gap(const Json& summary, std::string reason) { for (auto& item : summary.at("gaps")) if (str(item, "reason") == reason) return true; return false; }
+bool notice(const Json& summary, std::string reason) { for (auto& item : summary.at("notices")) if (str(item, "reason") == reason) return true; return false; }
 Json* gap_record(Json& summary, std::string reason) { for (auto& item : summary.at("gaps")) if (str(item, "reason") == reason) return &item; return nullptr; }
 void ledger_checks() {
   using namespace v8trace_call_ledger;
@@ -238,7 +239,9 @@ int main() {
     check(run_import(root, Json::array({dictionary(), call(1, "entry", "1", false), call(2, "return", "1", false), stats(1, 2)})).at("criticalGapCount") > 0, "full-value omission rejected");
     check(run_import(root, Json::array({call(1, "entry", "1"), stats(1, 1)})).at("criticalGapCount") > 0, "missing dictionary rejected");
     check(run_import(root, Json::array({dictionary(), dictionary("1", "changed"), call(1, "entry", "1"), stats(1, 1)})).at("criticalGapCount") > 0, "conflicting dictionary rejected");
-    check(gap(run_import(root, Json::array({dictionary(), call(1, "entry", "1")})), "jscall-writer-stats-missing"), "missing final receipt rejected");
+    { auto no_receipt = run_import(root, Json::array({dictionary(), call(1, "entry", "1")}));
+      check(notice(no_receipt, "jscall-writer-stats-missing") && !gap(no_receipt, "jscall-writer-stats-missing"),
+            "a missing final receipt without any other producer receipt stays a notice: every call event was decoded, only the counter receipt is absent"); }
     check(gap(run_import(root, Json::array({dictionary(), call(1, "entry", "1"), stats(1, 2)})), "jscall-writer-count-mismatch"), "missing tail record rejected");
     check(gap(run_import(root, Json::array({dictionary(), call(1, "entry", "1"), stats(1, 1, false)})), "jscall-writer-nonfinal"), "racing stop remains incomplete");
     auto corrupt = call(1, "entry", "1"); corrupt["args"]["values"] = "{";

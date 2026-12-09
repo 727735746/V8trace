@@ -44,13 +44,22 @@ namespace V8Trace {
             panel.Controls.Add(actions, 0, 2); panel.Controls.Add(mcpStatus, 0, 3); panel.Controls.Add(mcpConfiguration, 0, 4); tab.Controls.Add(panel);
             mcpConfiguration.Text = "先选择日志根目录，再启动本地 MCP。\n\n客户端工具：\nopen_file → get_file_status → search_lines / read_lines / export_lines → close_file\n\nv8trace_open_capture → v8trace_query → v8trace_read_evidence\n\n复制配置只生成配置文本，不自动修改全局 MCP 设置。\nstdio 客户端自启独立进程，不需要先启动此 HTTP 服务。"; return tab;
         }
-        object McpClientConfiguration(string transport) {
+        object McpClientConfiguration(string transport, bool maskSecret) {
             var config = new Dictionary<string, object>();
-            if (transport == "http") { config["url"] = "http://127.0.0.1:" + mcpPort.Value + "/mcp"; config["headers"] = new Dictionary<string, object> { { "Authorization", "Bearer " + McpService.Token(ResolveLocalPath(mcpToken.Text)) } }; }
+            if (transport == "http") {
+                var secret = McpService.Token(ResolveLocalPath(mcpToken.Text));
+                config["url"] = "http://127.0.0.1:" + mcpPort.Value + "/mcp";
+                config["headers"] = new Dictionary<string, object> { { "Authorization", "Bearer " + (maskSecret ? "********" : secret) } };
+            }
             else { config["command"] = Path.Combine(ApplicationRoot, "runtime", "v8trace-runtime.exe"); config["args"] = new[] { "mcp", "--transport", "stdio", "--source-root", ResolveLocalPath(mcpSource.Text), "--index-dir", ResolveLocalPath(mcpIndex.Text) + "-stdio", "--export-root", ResolveLocalPath(mcpExports.Text) }; }
             return new Dictionary<string, object> { { "mcpServers", new Dictionary<string, object> { { "v8trace", config } } } };
         }
-        void CopyMcpConfiguration(string transport) { var text = Pretty(McpClientConfiguration(transport)); mcpConfiguration.Text = text; Clipboard.SetText(text); mcpStatus.Text = "已复制 " + transport + " 配置。配置按当前软件位置生成，移动目录后重新复制。"; }
+        void CopyMcpConfiguration(string transport) {
+            var clipText = Pretty(McpClientConfiguration(transport, false));
+            mcpConfiguration.Text = Pretty(McpClientConfiguration(transport, transport == "http"));
+            Clipboard.SetText(clipText);
+            mcpStatus.Text = "已复制 " + transport + " 配置（界面已掩码令牌，剪贴板含完整配置）。移动目录后请重新复制。";
+        }
         void StartMcp() { if (logsDeleting) return; mcpReady = false; mcpService.Start(ApplicationRoot, ResolveLocalPath(mcpSource.Text), ResolveLocalPath(mcpIndex.Text), ResolveLocalPath(mcpExports.Text), ResolveLocalPath(mcpToken.Text), (int)mcpPort.Value); mcpStatus.Text = "正在启动 C++ MCP，等待真实监听回执…"; McpControls(); }
         void StopMcp() { if (!mcpService.Active) return; mcpReady = false; mcpService.RequestStop(); mcpStatus.Text = "正在停止自有 MCP 服务并取消待完成查询…"; McpControls(); }
         void McpControls() { bool active = mcpService.Active; mcpStart.Enabled = !active && !closing && !logsDeleting; mcpStop.Enabled = active && !closing; mcpStop.AccessibleDescription = mcpReady ? "结束当前 C++ MCP 服务" : "取消启动或停止当前 C++ MCP 服务"; foreach (Control input in new Control[] { mcpSource, mcpIndex, mcpExports, mcpToken, mcpPort }) input.Enabled = !active && !logsDeleting; foreach (var name in new[] { "McpBrowseSource", "McpCurrentCapture", "McpTokenButton" }) foreach (Control control in Controls.Find(name, true)) control.Enabled = !active && !logsDeleting; }
@@ -61,8 +70,8 @@ namespace V8Trace {
                     if (type == "mcp-ready") { mcpReady = true; mcpStatus.Text = "已监听 " + Value(message, "endpoint") + " · " + Value(message, "tools") + " 个 C++ 工具"; }
                     else if (type == "mcp-stopped") { mcpReady = false; mcpStatus.Text = Value(message, "forced") == "True" ? "服务超时后已结束自有进程；缓存下次核验，原始日志保留。" : "MCP 服务已停止；原始日志与可复用索引保留。"; }
                     else if (type == "mcp-exited") { mcpReady = false; mcpStatus.Text = "MCP 进程退出，code=" + Value(message, "code") + "。请核对端口及下方诊断。"; }
-                    else { mcpConfiguration.AppendText("\n" + line); mcpStatus.Text = "MCP 诊断：" + Value(message, "error"); }
-                } catch { mcpConfiguration.AppendText("\n" + line); }
+                    else { AppendBounded(mcpConfiguration, "\n" + line); mcpStatus.Text = "MCP 诊断：" + Value(message, "error"); }
+                } catch { AppendBounded(mcpConfiguration, "\n" + line); }
             }
             McpControls();
         }

@@ -23,6 +23,7 @@ struct DiskIndex::Impl {
       if (sqlite3_open_v2(reinterpret_cast<const char*>(name.c_str()), &database, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, vfs) != SQLITE_OK) fail("Open index");
       sqlite3_extended_result_codes(database, 1);
       sqlite3_db_config(database, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, nullptr);
+      sqlite3_busy_timeout(database, 5000);
     } catch (...) { close(); cleanup(); throw; }
   }
   [[noreturn]] void fail(std::string_view operation) const { throw std::runtime_error(std::string(operation) + ": " + (database ? sqlite3_errmsg(database) : "SQLite allocation failed")); }
@@ -39,7 +40,12 @@ struct DiskIndex::Impl {
   Prepared& prepare(std::string_view sql) {
     auto key = std::string(sql); auto found = cache.find(key);
     if (found == cache.end()) {
-      if (cache.size() >= 64) throw std::runtime_error("Index prepared-statement budget exceeded");
+      if (cache.size() >= 64) {
+        auto idle = std::find_if(cache.begin(), cache.end(), [](const auto& item) { return !item.second.busy; });
+        if (idle == cache.end()) throw std::runtime_error("Index prepared-statement budget exceeded");
+        sqlite3_finalize(idle->second.statement);
+        cache.erase(idle);
+      }
       sqlite3_stmt* statement = nullptr;
       if (sqlite3_prepare_v3(database, key.c_str(), -1, SQLITE_PREPARE_PERSISTENT, &statement, nullptr) != SQLITE_OK) fail("Prepare index query");
       found = cache.emplace(std::move(key), Prepared{statement, false}).first;
@@ -49,7 +55,7 @@ struct DiskIndex::Impl {
   }
 };
 DiskIndex::DiskIndex(const fs::path& owner) : impl_(std::make_unique<Impl>(owner)) {
-  exec("PRAGMA cache_size=-8192; PRAGMA temp_store=FILE; PRAGMA mmap_size=0; PRAGMA journal_mode=DELETE; PRAGMA synchronous=NORMAL; PRAGMA trusted_schema=OFF; BEGIN");
+  exec("PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536; PRAGMA mmap_size=0; PRAGMA trusted_schema=OFF; BEGIN");
 }
 DiskIndex::~DiskIndex() = default;
 void DiskIndex::exec(std::string_view sql) {
@@ -65,6 +71,7 @@ void DiskIndex::each(std::string_view sql, const Json& parameters, const Sink& v
   for (auto& value : parameters) {
     ++index; int status;
     if (value.is_null()) status = sqlite3_bind_null(statement, index);
+    else if (value.is_boolean()) status = sqlite3_bind_int(statement, index, value.get<bool>() ? 1 : 0);
     else if (value.is_number_unsigned()) {
       if (value.get<uint64_t>() > INT64_MAX) throw std::runtime_error("Index numeric parameter exceeds int64; encode identities as BLOB");
       status = sqlite3_bind_int64(statement, index, int64_t(value.get<uint64_t>()));
@@ -111,7 +118,7 @@ void DiskIndex::release_queries() {
 }
 Json DiskIndex::stats() const {
   int current = 0, high = 0; sqlite3_db_status(impl_->database, SQLITE_DBSTATUS_CACHE_USED, &current, &high, 0);
-  return {{"protocol", "v8trace/disk-index/1"}, {"sqliteVersion", sqlite3_libversion()}, {"cacheBudgetBytes", 8388608}, {"cacheUsedBytes", current}, {"maximumValueBytes", sqlite3_limit(impl_->database, SQLITE_LIMIT_LENGTH, -1)}, {"mmap", false}, {"tempStore", "file"}, {"queries", impl_->queries}, {"rowsRead", impl_->rows}, {"fullScanSteps", impl_->full_scan_steps}, {"maximumRowBytes", impl_->maximum_row_bytes}, {"databaseBytes", fs::file_size(impl_->directory / "index.sqlite")}, {"cleanup", "owned-directory-only"}};
+  return {{"protocol", "v8trace/disk-index/1"}, {"sqliteVersion", sqlite3_libversion()}, {"cacheBudgetBytes", 67108864}, {"cacheUsedBytes", current}, {"maximumValueBytes", sqlite3_limit(impl_->database, SQLITE_LIMIT_LENGTH, -1)}, {"mmap", false}, {"tempStore", "memory"}, {"queries", impl_->queries}, {"rowsRead", impl_->rows}, {"fullScanSteps", impl_->full_scan_steps}, {"maximumRowBytes", impl_->maximum_row_bytes}, {"databaseBytes", fs::file_size(impl_->directory / "index.sqlite")}, {"cleanup", "owned-directory-only"}};
 }
 
 JsonArrayOutput::JsonArrayOutput(const fs::path& file, std::string_view prefix) : output_(file, std::ios::binary | std::ios::trunc) {

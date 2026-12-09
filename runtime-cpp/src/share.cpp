@@ -64,7 +64,7 @@ fs::path local_path(const fs::path& input) {
     for (const auto& part : input) require_share(part != "..", "Sharing paths must not contain parent traversal");
     auto value = fs::absolute(input).lexically_normal();
     auto root = value.root_name().native(); require_share(root.size() == 2 && root[1] == L':' && value.has_root_directory(), "Sharing copy requires a local drive path");
-    for (const auto& part : value.relative_path()) { auto name = part.native(); require_share(name.find_first_of(L":*?\"<>|") == name.npos && !name.empty() && name.back() != L'.' && name.back() != L' ', "Invalid sharing path component"); }
+    for (const auto& part : value.relative_path()) { auto name = part.native(); require_share(name.find_first_of(L":*?\"<>|") == name.npos && !name.empty() && name.back() != L'.' && name.back() != L' ' && !is_windows_device_stem(utf8(part)), "Invalid sharing path component"); }
     return value;
 }
 class Directories {
@@ -149,14 +149,15 @@ Plan scan(const fs::path& source, const Json& settings, Directories& directories
         auto attributes = GetFileAttributesW(io_path(it->path()).c_str()); require_share(attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT), "Sharing source reparse entry rejected");
         auto relative = local_path(it->path()).lexically_relative(plan.source); names += utf8(relative).size(); require_share(names <= path_budget, "Sharing inventory path bytes exceed budget");
         if (attributes & FILE_ATTRIBUTE_DIRECTORY) directories.lock(it->path());
-        else { Input input(it->path()); require_share(input.bytes <= UINT64_MAX - plan.bytes, "Sharing source byte total overflows"); plan.files.push_back({relative, {{"sourcePath", utf8(relative)}, {"sourceBytes", input.bytes}, {"sourceSha256", input.hash(cancel)}}}); plan.bytes += input.bytes; }
+        else { Input input(it->path()); require_share(input.bytes <= UINT64_MAX - plan.bytes, "Sharing source byte total overflows"); plan.files.push_back({relative, {{"sourcePath", utf8(relative)}, {"sourceBytes", input.bytes}}}); plan.bytes += input.bytes; }
     }
     require_share(std::any_of(plan.files.begin(), plan.files.end(), [](const File& f) { return f.relative == "summary.json" || f.relative == "export.summary.json"; }), "Choose a capture or original export with a root summary");
     std::sort(plan.files.begin(), plan.files.end(), [](const File& a, const File& b) { return a.relative < b.relative; });
     size_t processed_files = 0;
     for (auto& file : plan.files) {
         check_cancel(cancel); Input input(plan.source / file.relative);
-        require_share(input.bytes == file.report.at("sourceBytes").get<uint64_t>() && input.hash(cancel) == str(file.report, "sourceSha256"), "Sharing source changed during preview");
+        require_share(input.bytes == file.report.at("sourceBytes").get<uint64_t>(), "Sharing source changed during preview");
+        file.report["sourceSha256"] = input.hash(cancel);
         auto examples = plan.examples;
         try { file.report.update(process(input, file.relative, plan.settings, plan.examples, nullptr, cancel)); }
         // Out-of-memory is a runtime resource failure, not a content verdict. Letting the
@@ -164,13 +165,43 @@ Plan scan(const fs::path& source, const Json& settings, Directories& directories
         // between the first scan and the post-copy verification scan (observed under CTest
         // memory pressure: the 62s run failed while 35-38s standalone runs passed).
         catch (const std::bad_alloc&) { throw; }
-        catch (const std::exception& error) { check_cancel(cancel); plan.examples = std::move(examples); file.report.update({{"disposition", "omitted"}, {"reason", std::string("JSON coverage: ") + error.what()}, {"fieldCounts", Json::object()}, {"records", 0}}); }
+        catch (const std::exception& error) { check_cancel(cancel); plan.examples = std::move(examples); file.report.update({{"disposition", "omitted"}, {"reason", std::string("JSON coverage: ") + sanitize_utf8(error.what())}, {"fieldCounts", Json::object()}, {"records", 0}}); }
         for (auto it = file.report["fieldCounts"].begin(); it != file.report["fieldCounts"].end(); ++it) plan.counts[it.key()] = field(plan.counts, it.key(), 0).get<uint64_t>() + it.value().get<uint64_t>();
         ++processed_files; if (progress && (processed_files == 1 || processed_files % 64 == 0 || processed_files == plan.files.size())) progress({{"files", processed_files}, {"source", utf8(file.relative)}});
     }
     Json snapshot = Json::array(); for (const auto& file : plan.files) snapshot.push_back(file.report);
     plan.binding = sha256(dump(Json{{"protocol", "v8trace/share-preview-binding/1"}, {"source", utf8(plan.source)}, {"settings", plan.settings}, {"files", snapshot}, {"coverage", coverage()}}));
     return plan;
+}
+void verify_source_snapshot(const Plan& plan, Directories& directories, const std::atomic_bool* cancel) {
+    uint64_t entries = 0, names = 0;
+    std::vector<std::pair<fs::path, uint64_t>> current;
+    current.reserve(plan.files.size());
+    for (fs::recursive_directory_iterator it(plan.source), end; it != end; ++it) {
+        check_cancel(cancel); require_share(++entries <= file_budget, "Sharing inventory exceeds 20000 entries");
+        auto attributes = GetFileAttributesW(io_path(it->path()).c_str()); require_share(attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT), "Sharing source reparse entry rejected");
+        auto relative = local_path(it->path()).lexically_relative(plan.source); names += utf8(relative).size(); require_share(names <= path_budget, "Sharing inventory path bytes exceed budget");
+        if (attributes & FILE_ATTRIBUTE_DIRECTORY) directories.lock(it->path());
+        else { Input input(it->path()); current.emplace_back(std::move(relative), input.bytes); }
+    }
+    std::sort(current.begin(), current.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    if (current.size() != plan.files.size()) {
+        const std::string message = "Sharing source inventory changed during copy; partial destination retained (entry count " + std::to_string(plan.files.size()) + " -> " + std::to_string(current.size()) + ")";
+        require_share(false, message.c_str());
+    }
+    for (size_t at = 0; at < plan.files.size(); ++at) {
+        check_cancel(cancel);
+        const auto& expected = plan.files[at];
+        if (current[at].first != expected.relative) {
+            const std::string message = "Sharing source inventory changed during copy; partial destination retained (entry mismatch at " + utf8(expected.relative) + ")";
+            require_share(false, message.c_str());
+        }
+        Input input(plan.source / expected.relative);
+        if (input.bytes != expected.report.at("sourceBytes").get<uint64_t>() || input.hash(cancel) != str(expected.report, "sourceSha256")) {
+            const std::string message = "Sharing source inventory changed during copy; partial destination retained (content changed at " + utf8(expected.relative) + ")";
+            require_share(false, message.c_str());
+        }
+    }
 }
 Json report(const Plan& plan) {
     Json dispositions = Json::object(), sample = Json::array();
@@ -229,21 +260,13 @@ Json create_share_copy(const fs::path& source, const fs::path& destination, cons
             }
             files.push_back(item); if (progress && (files.size() == 1 || files.size() % 64 == 0 || files.size() == plan.files.size())) progress({{"copiedFiles", files.size()}, {"source", utf8(file.relative)}});
         }
-        check_cancel(cancel); auto final = scan(source, settings, directories, {}, cancel);
-        if (final.binding != plan.binding) {
-            std::string detail = final.files.size() == plan.files.size() ? "same entry count; report payload differs" : ("entry count " + std::to_string(plan.files.size()) + " -> " + std::to_string(final.files.size()));
-            for (size_t at = 0; at < plan.files.size() && at < final.files.size(); ++at) {
-                if (dump(plan.files[at].report) != dump(final.files[at].report)) { detail = "first difference at " + utf8(plan.files[at].relative) + ": " + str(plan.files[at].report, "disposition") + " -> " + str(final.files[at].report, "disposition"); break; }
-            }
-            const std::string message = "Sharing source inventory changed during copy; partial destination retained (" + detail + ")";
-            require_share(false, message.c_str());
-        }
+        check_cancel(cancel); verify_source_snapshot(plan, directories, cancel);
         auto manifest = report(plan); manifest["protocol"] = "v8trace/sharing-copy/1"; manifest["state"] = "complete-derived-copy"; manifest["createdAt"] = now(); manifest["output"] = utf8(output); manifest["sourceSnapshotVerified"] = true; manifest["files"] = std::move(files);
         std::string manifest_hash;
         { Output file(output / "share.manifest.json"); file.write(dump(manifest, 2) + "\n"); file.finish(); manifest_hash = file_sha256(io_path(file.file)); }
         return {{"protocol", "v8trace/sharing-copy/1"}, {"state", "complete-derived-copy"}, {"output", utf8(output)}, {"manifestSha256", manifest_hash}, {"sourcePreviewBinding", plan.binding}, {"originalsModified", false}, {"coverage", coverage()}};
     } catch (const std::exception& error) {
-        try { Output failed(output / "share.failed.json"); failed.write(dump(Json{{"protocol", "v8trace/sharing-copy/1"}, {"state", cancel && cancel->load() ? "cancelled" : "failed"}, {"error", error.what()}, {"source", utf8(plan.source)}, {"previewBinding", plan.binding}, {"originalsModified", false}, {"partialDestinationRetained", true}}) + "\n"); failed.finish(); } catch (...) {}
+        try { Output failed(output / "share.failed.json"); failed.write(dump(Json{{"protocol", "v8trace/sharing-copy/1"}, {"state", cancel && cancel->load() ? "cancelled" : "failed"}, {"error", sanitize_utf8(error.what())}, {"source", utf8(plan.source)}, {"previewBinding", plan.binding}, {"originalsModified", false}, {"partialDestinationRetained", true}}) + "\n"); failed.finish(); } catch (...) {}
         throw;
     }
 #else

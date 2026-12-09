@@ -2,7 +2,7 @@
   "protocol": "v8trace/edition-source-boundary/1",
   "edition": "community",
   "status": "runtime-compile-source-boundary-passed",
-  "commandsSha256": "215b6c2e985413aeea671876b40ea639550c5f2ae4c6e1ba3bbced119f4718ac",
+  "commandsSha256": "851d7c78b7db166ea78b007adb0c60f1e2123284a50b3d98d1640208ea03af26",
   "coreSources": [
     {
       "path": "runtime-cpp/src/browser_import.cpp",

@@ -83,7 +83,7 @@ class Server final {
       require(setsockopt(listener_,SOL_SOCKET,SO_REUSEADDR,&enabled,sizeof(enabled))==0,"Configure MCP listener failed");
 #endif
       sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(uint16_t(service_.config().port));require(ix::inet_pton(AF_INET,service_.config().bind.c_str(),&address.sin_addr)==1,"Invalid MCP listener address");require(::bind(listener_,reinterpret_cast<sockaddr*>(&address),sizeof(address))==0,"MCP port is already in use or bind failed");require(::listen(listener_,16)==0,"Listen for MCP failed");ix::SocketConnect::configure(listener_);return {true,{}};
-    }catch(const std::exception& error){return {false,error.what()};}
+    }catch(const std::exception& error){return {false,sanitize_utf8(error.what())};}
   }
   void run(){
     while(!stop_){
@@ -134,7 +134,7 @@ class Server final {
           }
         }
       }
-    }catch(const HttpFailure& error){*cancel=true;if(error.status&&!stream){rejected=true;response(*socket,error.status,dump(mcp_error(nullptr,-32600,error.what())),stop_,error.status==401?"WWW-Authenticate: Bearer realm=\"v8trace-mcp\"\r\n":error.status==405?"Allow: POST\r\n":"");}}
+    }catch(const HttpFailure& error){*cancel=true;if(error.status&&!stream){rejected=true;response(*socket,error.status,dump(mcp_error(nullptr,-32600,sanitize_utf8(error.what()))),stop_,error.status==401?"WWW-Authenticate: Bearer realm=\"v8trace-mcp\"\r\n":error.status==405?"Allow: POST\r\n":"");}}
     catch(const std::exception&){*cancel=true;if(!stream)response(*socket,500,dump(mcp_error(nullptr,-32603,"MCP transport failed")),stop_);}
     *cancel=true;if(job.valid())job.wait();if(rejected)drain_rejected(*socket,stop_);socket->close();
   }

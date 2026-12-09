@@ -222,6 +222,22 @@ class BindingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Archive directory/file mode differs'):
             a.bind_archive(self.binding, file)
 
+    def test_file_digest_cache_and_prior_dependency_reuse(self):
+        sample = self.root / 'cache-sample.bin'
+        sample.write_bytes(b'alpha-123')
+        first = a.file_digest(sample)
+        self.assertEqual(a.file_digest(sample), first)
+        sample.write_bytes(b'alpha-123-mutated')
+        self.assertNotEqual(a.file_digest(sample), first)
+        reused = a.dependency_snapshot(self.build, prior=self.deps_file)
+        self.assertEqual(reused, a.read_json(self.deps_file))
+        dep_input = self.root / 'dependency-json/source.txt'
+        original = dep_input.read_bytes()
+        dep_input.write_bytes(original + b'-tampered')
+        with self.assertRaises(ValueError):
+            a.dependency_snapshot(self.build, prior=self.deps_file)
+        dep_input.write_bytes(original)
+
 
 ETError = a.ET.ParseError
 

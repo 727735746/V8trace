@@ -36,7 +36,8 @@ namespace V8Trace {
         string logLastCleanup;
         string logRootHint;
         int logAutoHops;
-        string logJumpTarget;
+        string logJumpTarget, logSuggestedChild;
+        int logCleanableCount, logCheckedCount;
         readonly System.Windows.Forms.Timer logRootDebounce = new System.Windows.Forms.Timer { Interval = 450 };
         readonly System.Windows.Forms.Timer logEnsureTimer = new System.Windows.Forms.Timer { Interval = 900 };
         int logEnsureTicks;
@@ -111,6 +112,12 @@ namespace V8Trace {
             logGrid.RowTemplate.Height = LogRowHeight(logGrid);
             logGrid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
             logGrid.ColumnHeadersHeight = Math.Max(34, logGrid.Font.Height + 18);
+            logGrid.ShowCellToolTips = true;
+            logGrid.CellToolTipTextNeeded += delegate(object sender, DataGridViewCellToolTipTextNeededEventArgs args) {
+                if (args.RowIndex < 0 || args.RowIndex >= logGrid.Rows.Count) return;
+                var tipItem = logGrid.Rows[args.RowIndex].Tag as LogStorageItem;
+                if (tipItem != null) args.ToolTipText = tipItem.Path + "\n" + tipItem.State;
+            };
             list.Controls.Add(logGrid); list.Controls.Add(logEmpty); panel.Controls.Add(list, 0, 5);
             var operations = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = true, Padding = new Padding(0, 12, 0, 0), Margin = new Padding(0) };
             recycleLogs.Margin = new Padding(0, 4, 14, 0); operations.Controls.Add(recycleLogs);
@@ -133,9 +140,9 @@ namespace V8Trace {
             logEnsureTimer.Tick += delegate { logEnsureTimer.Stop(); TryEnsureLogList(); };
             panel.Disposed += delegate { logRootDebounce.Stop(); logRootDebounce.Dispose(); logEnsureTimer.Stop(); logEnsureTimer.Dispose(); };
             logRoot.KeyDown += delegate(object sender, KeyEventArgs args) { if (args.KeyCode == Keys.Enter) { args.SuppressKeyPress = true; RefreshLogs(); } };
-            logSelectAll.CheckedChanged += delegate { var wanted = logSelectAll.Checked; logSelectAll.StateText = wanted ? "已全选" : "未全选"; logSelectAll.AccessibleDescription = logSelectAll.Checked ? "已勾选全部可清理条目；再次点击可清空勾选。" : "未勾选全部可清理条目；点击后勾选全部可清理条目。"; if (logRowsChanging) return; if (logsDeleting) { logStatus.Text = "正在清理，完成后再试全选。"; logStatus.ForeColor = CyberPalette.Danger; logToolTip.SetToolTip(logStatus, logStatus.Text); logRowsChanging = true; try { logSelectAll.Checked = false; } finally { logRowsChanging = false; } return; } if (logSnapshot == null || logsScanning) { logSelectAllAfterScan = wanted; logStatus.Text = wanted ? "正在统计日志目录；完成后自动勾选全部可清理项。" : "已取消自动全选；统计完成后保持未勾选。"; logStatus.ForeColor = CyberPalette.Cyan; logToolTip.SetToolTip(logStatus, logStatus.Text); UpdateLogActions(); logSelectAll.StateText = wanted ? "待应用 · 统计中…" : "已取消自动全选"; if (logSnapshot == null && !logsScanning) RefreshLogs(); return; } if (!AnyCleanable(logSnapshot)) { logRowsChanging = true; try { logSelectAll.Checked = false; } finally { logRowsChanging = false; } if (!String.IsNullOrEmpty(logJumpTarget) && NavigateToLogTarget(logJumpTarget, "已进入可清理子目录，统计完成后自动全选。", true)) return; ShowLogBlockedHint(); return; } logRowsChanging = true; foreach (DataGridViewRow row in logGrid.Rows) { var rowItem = row.Tag as LogStorageItem; if (rowItem != null && rowItem.CanClean) row.Cells[0].Value = wanted; } logRowsChanging = false; foreach (DataGridViewRow row in logGrid.Rows) ApplyLogRowHighlight(row); UpdateLogActions(); ShowLogSelectionState(); logGrid.InvalidateColumn(0); };
+            logSelectAll.CheckedChanged += delegate { var wanted = logSelectAll.Checked; logSelectAll.StateText = wanted ? "已全选" : "未全选"; logSelectAll.AccessibleDescription = logSelectAll.Checked ? "已勾选全部可清理条目；再次点击可清空勾选。" : "未勾选全部可清理条目；点击后勾选全部可清理条目。"; if (logRowsChanging) return; if (logsDeleting) { logStatus.Text = "正在清理，完成后再试全选。"; logStatus.ForeColor = CyberPalette.Danger; logToolTip.SetToolTip(logStatus, logStatus.Text); logRowsChanging = true; try { logSelectAll.Checked = false; } finally { logRowsChanging = false; } return; } if (logSnapshot == null || logsScanning) { logSelectAllAfterScan = wanted; logStatus.Text = wanted ? "正在统计日志目录；完成后自动勾选全部可清理项。" : "已取消自动全选；统计完成后保持未勾选。"; logStatus.ForeColor = CyberPalette.Cyan; logToolTip.SetToolTip(logStatus, logStatus.Text); UpdateLogActions(); logSelectAll.StateText = wanted ? "待应用 · 统计中…" : "已取消自动全选"; if (logSnapshot == null && !logsScanning) RefreshLogs(); return; } if (!AnyCleanable(logSnapshot)) { logRowsChanging = true; try { logSelectAll.Checked = false; } finally { logRowsChanging = false; } if (!String.IsNullOrEmpty(logJumpTarget) && NavigateToLogTarget(logJumpTarget, "已进入可清理子目录，统计完成后自动全选。", true)) return; ShowLogBlockedHint(); return; } logRowsChanging = true; logGrid.SuspendLayout(); try { foreach (DataGridViewRow row in logGrid.Rows) { var rowItem = row.Tag as LogStorageItem; if (rowItem != null && rowItem.CanClean) row.Cells[0].Value = wanted; } logCheckedCount = wanted ? logCleanableCount : 0; foreach (DataGridViewRow row in logGrid.Rows) ApplyLogRowHighlight(row); } finally { logGrid.ResumeLayout(false); logRowsChanging = false; } UpdateLogActions(); ShowLogSelectionState(); logGrid.Invalidate(); };
             logGrid.CurrentCellDirtyStateChanged += delegate { if (logGrid.IsCurrentCellDirty) logGrid.CommitEdit(DataGridViewDataErrorContexts.Commit); };
-            logGrid.CellValueChanged += delegate(object sender, DataGridViewCellEventArgs args) { if (!logRowsChanging && args.RowIndex >= 0 && args.ColumnIndex == 0) { ApplyLogRowHighlight(logGrid.Rows[args.RowIndex]); UpdateLogActions(); } };
+            logGrid.CellValueChanged += delegate(object sender, DataGridViewCellEventArgs args) { if (!logRowsChanging && args.RowIndex >= 0 && args.ColumnIndex == 0) { RecountCheckedLogs(); ApplyLogRowHighlight(logGrid.Rows[args.RowIndex]); UpdateLogActions(); } };
             logGrid.CellMouseClick += delegate(object sender, DataGridViewCellMouseEventArgs args) {
                 if (args.RowIndex < 0 || args.Button != MouseButtons.Left || logsDeleting) return;
                 if (args.ColumnIndex == 0) { ToggleLogRow(logGrid.Rows[args.RowIndex]); return; }
@@ -196,21 +203,27 @@ namespace V8Trace {
             var size = Math.Max(14, Math.Min(Math.Min(38, Math.Max(30, logGrid.DeviceDpi / 4)), Math.Min(args.CellBounds.Height - 10, args.CellBounds.Width - 28)));
             var box = new Rectangle(args.CellBounds.Left + 12, args.CellBounds.Top + (args.CellBounds.Height - size) / 2, size, size);
             var idleFill = CyberPalette.Blend(CyberPalette.Input, CyberPalette.Text, 0.74);
+            // Unchecked reads as an empty neutral box: cyan is reserved for the checked state
+            // (accent bar, cyan fill, cyan ring, dark check). A cyan-tinted plus or border made the
+            // unchecked cell look selected, so unchecked now uses neutral ink and a neutral edge.
+            var idleInk = CyberPalette.Blend(CyberPalette.Text, CyberPalette.Input, 0.62);
+            var idleEdge = CyberPalette.Blend(CyberPalette.Text, CyberPalette.Border, 0.55);
             var fillColor = armed ? CyberPalette.Cyan : (lockedChecked ? CyberPalette.Blend(CyberPalette.Input, CyberPalette.Muted, 0.62) : idleFill);
             using (var fill = new SolidBrush(fillColor)) graphics.FillRectangle(fill, box);
             var hover = args.RowIndex == logHoverRow && item.CanClean;
-            var borderColor = !item.CanClean ? (lockedChecked ? CyberPalette.Blend(CyberPalette.Muted, CyberPalette.Cyan, 0.30f) : CyberPalette.Muted) : (armed || hover ? CyberPalette.Cyan : CyberPalette.Blend(CyberPalette.Text, CyberPalette.Cyan, 0.92f));
+            var hoverEdge = CyberPalette.Blend(CyberPalette.Text, CyberPalette.Border, 0.15f);
+            var borderColor = !item.CanClean ? (lockedChecked ? CyberPalette.Blend(CyberPalette.Muted, CyberPalette.Cyan, 0.30f) : CyberPalette.Muted) : (armed ? CyberPalette.Cyan : (hover ? hoverEdge : idleEdge));
             using (var border = new Pen(borderColor, item.CanClean ? (armed ? 3.2f : 2.8f) : (lockedChecked ? 2.0f : 1.6f))) graphics.DrawRectangle(border, box);
             if (armed) using (var ring = new Pen(Color.FromArgb(255, CyberPalette.Cyan), 2.8f)) graphics.DrawRectangle(ring, new Rectangle(box.Left - 4, box.Top - 4, box.Width + 8, box.Height + 8));
             if (item.CanClean && !armed) {
-                var plusColor = hover ? CyberPalette.Cyan : CyberPalette.Blend(CyberPalette.Text, CyberPalette.Cyan, 0.92f);
+                var plusColor = hover ? CyberPalette.Text : idleInk;
                 using (var plus = new Pen(plusColor, Math.Max(2.8f, size / 5f)) { StartCap = System.Drawing.Drawing2D.LineCap.Round, EndCap = System.Drawing.Drawing2D.LineCap.Round }) {
                     var centerX = box.Left + size / 2; var centerY = box.Top + size / 2; var arm = (int)(size * 0.36f);
                     graphics.DrawLine(plus, centerX - arm, centerY, centerX + arm, centerY);
                     graphics.DrawLine(plus, centerX, centerY - arm, centerX, centerY + arm);
                 }
             }
-            if (hover && !armed) using (var glow = new Pen(Color.FromArgb(120, CyberPalette.Cyan), 1f)) graphics.DrawRectangle(glow, new Rectangle(box.Left - 3, box.Top - 3, box.Width + 6, box.Height + 6));
+            if (hover && !armed) using (var glow = new Pen(Color.FromArgb(120, CyberPalette.Blend(CyberPalette.Text, CyberPalette.Border, 0.15f)), 1f)) graphics.DrawRectangle(glow, new Rectangle(box.Left - 3, box.Top - 3, box.Width + 6, box.Height + 6));
             if (armed) {
                 var left = box.Left; var top = box.Top; var ink = CyberPalette.ButtonText(CyberPalette.Cyan);
                 using (var check = new Pen(ink, Math.Max(2.6f, size / 6f)) { StartCap = System.Drawing.Drawing2D.LineCap.Round, EndCap = System.Drawing.Drawing2D.LineCap.Round, LineJoin = System.Drawing.Drawing2D.LineJoin.Round }) {
@@ -230,26 +243,30 @@ namespace V8Trace {
                 }
             }
             var labelText = !item.CanClean ? (selected ? "已锁定" : "受保护") : (armed ? "✔ 已勾选" : (hover ? "▶ 点此勾选" : "＋ 未勾选"));
-            var labelColor = !item.CanClean ? CyberPalette.Muted : (armed ? CyberPalette.ButtonText(CyberPalette.Cyan) : CyberPalette.Blend(CyberPalette.Text, CyberPalette.Cyan, 0.72f));
+            var labelColor = !item.CanClean ? CyberPalette.Muted : (armed ? CyberPalette.ButtonText(CyberPalette.Cyan) : CyberPalette.Text);
             var baseFont = row.InheritedStyle.Font ?? logGrid.Font;
             var labelFont = armed ? new Font(baseFont, FontStyle.Bold) : baseFont;
-            var chipWidth = Math.Min(132, Math.Max(0, args.CellBounds.Right - box.Right - 10));
-            if (chipWidth > 0) using (var chip = new SolidBrush(CyberPalette.Blend(CyberPalette.Input, armed ? CyberPalette.Cyan : CyberPalette.Text, armed ? 0.46 : 0.30))) graphics.FillRectangle(chip, new Rectangle(box.Right + 8, args.CellBounds.Top + 2, chipWidth, Math.Max(0, args.CellBounds.Height - 4)));
-            TextRenderer.DrawText(graphics, labelText, labelFont, new Rectangle(box.Right + 12, args.CellBounds.Top, Math.Max(0, args.CellBounds.Right - box.Right - 16), args.CellBounds.Height), labelColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
-            if (!ReferenceEquals(labelFont, baseFont)) labelFont.Dispose();
+            try {
+                var chipWidth = Math.Min(132, Math.Max(0, args.CellBounds.Right - box.Right - 10));
+                if (chipWidth > 0) using (var chip = new SolidBrush(CyberPalette.Blend(CyberPalette.Input, armed ? CyberPalette.Cyan : CyberPalette.Text, armed ? 0.46 : 0.30))) graphics.FillRectangle(chip, new Rectangle(box.Right + 8, args.CellBounds.Top + 2, chipWidth, Math.Max(0, args.CellBounds.Height - 4)));
+                TextRenderer.DrawText(graphics, labelText, labelFont, new Rectangle(box.Right + 12, args.CellBounds.Top, Math.Max(0, args.CellBounds.Right - box.Right - 16), args.CellBounds.Height), labelColor, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            } finally {
+                if (!ReferenceEquals(labelFont, baseFont)) labelFont.Dispose();
+            }
             graphics.SmoothingMode = oldMode; args.Handled = true;
         }
         void PaintLogSelectAllHeader(DataGridViewCellPaintingEventArgs args) {
             args.PaintBackground(args.CellBounds, true);
             var graphics = args.Graphics; var oldMode = graphics.SmoothingMode; graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-            var cleanable = logSnapshot == null ? 0 : logSnapshot.Items.Count(x => x.CanClean);
-            var checkedCount = CheckedLogs().Count;
+            var cleanable = logCleanableCount;
+            var checkedCount = logCheckedCount;
             var all = cleanable > 0 && checkedCount >= cleanable; var partial = checkedCount > 0 && !all;
             var size = Math.Max(12, Math.Min(22, Math.Min(args.CellBounds.Height - 10, args.CellBounds.Width - 28)));
             var box = new Rectangle(args.CellBounds.Left + 12, args.CellBounds.Top + Math.Max(2, (args.CellBounds.Height - size) / 2), size, size);
             using (var fill = new SolidBrush(all ? CyberPalette.Cyan : (partial ? CyberPalette.Blend(CyberPalette.Input, CyberPalette.Cyan, 0.42f) : CyberPalette.Blend(CyberPalette.Input, CyberPalette.Text, 0.74f)))) graphics.FillRectangle(fill, box);
-            using (var border = new Pen(all ? CyberPalette.Cyan : CyberPalette.Blend(CyberPalette.Text, CyberPalette.Cyan, 0.92f), all ? 3.0f : 2.6f)) graphics.DrawRectangle(border, box);
-            if (!all && !partial) using (var plus = new Pen(CyberPalette.Blend(CyberPalette.Text, CyberPalette.Cyan, 0.92f), Math.Max(2.2f, size / 6f)) { StartCap = System.Drawing.Drawing2D.LineCap.Round, EndCap = System.Drawing.Drawing2D.LineCap.Round }) {
+            var headerIdleEdge = CyberPalette.Blend(CyberPalette.Text, CyberPalette.Border, 0.55f);
+            using (var border = new Pen(all ? CyberPalette.Cyan : (partial ? CyberPalette.Blend(CyberPalette.Text, CyberPalette.Cyan, 0.92f) : headerIdleEdge), all ? 3.0f : 2.6f)) graphics.DrawRectangle(border, box);
+            if (!all && !partial) using (var plus = new Pen(CyberPalette.Blend(CyberPalette.Text, CyberPalette.Input, 0.62f), Math.Max(2.2f, size / 6f)) { StartCap = System.Drawing.Drawing2D.LineCap.Round, EndCap = System.Drawing.Drawing2D.LineCap.Round }) {
                 var centerX = box.Left + size / 2; var centerY = box.Top + size / 2; var arm = (int)(size * 0.32f);
                 graphics.DrawLine(plus, centerX - arm, centerY, centerX + arm, centerY);
                 graphics.DrawLine(plus, centerX, centerY - arm, centerX, centerY + arm);
@@ -288,8 +305,9 @@ namespace V8Trace {
                 return;
             }
             var cell = row.Cells[0]; var nowSelected = !Convert.ToBoolean(cell.Value ?? false); cell.Value = nowSelected;
+            RecountCheckedLogs();
             ApplyLogRowHighlight(row); logGrid.InvalidateColumn(0); UpdateLogActions(); ShowLogSelectionState();
-            logStatus.Text = (nowSelected ? "✔ 已勾选：" : "＋ 已取消：") + item.Name + " · 方框内青色对勾=已勾选，加号=未勾选"; logToolTip.SetToolTip(logStatus, logStatus.Text);
+            logStatus.Text = (nowSelected ? "✔ 已勾选 " : "＋ 已取消 ") + item.Name + " · 方框内青色对勾=已勾选，加号=未勾选"; logToolTip.SetToolTip(logStatus, logStatus.Text);
             logStatus.ForeColor = nowSelected ? CyberPalette.Cyan : CyberPalette.Muted;
         }
         bool NavigateToLogTarget(string target, string hint, bool selectAfter) {
@@ -387,14 +405,28 @@ namespace V8Trace {
             if (hop != null && !String.Equals(hop.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), StringComparison.OrdinalIgnoreCase)) { logRowsChanging = true; logRoot.Text = DisplayLocalPath(hop); logRowsChanging = false; root = hop; logRootHint = "当前目录受保护，已自动进入可清理子目录：" + hop; logStatus.Text = logRootHint; }
             var protectedPaths = ProtectedLogPaths(); var generation = logScanGeneration;
             logScanCancellation = new CancellationTokenSource(); var token = logScanCancellation.Token;
-            logSnapshot = null; logsScanning = true; logStatus.Text = "正在后台统计日志目录，界面保持响应…"; logSummary.Text = "SCANNING / 正在统计"; UpdateLogActions();
+            logSnapshot = null; logCleanableCount = 0; logCheckedCount = 0; logSuggestedChild = null;
+            logsScanning = true; logStatus.Text = "正在后台统计日志目录，界面保持响应…"; logSummary.Text = "SCANNING / 正在统计"; UpdateLogActions();
+            var appRoot = ApplicationRoot;
             Task.Factory.StartNew(delegate {
                 try {
                     var snapshot = logStorage.Scan(root, protectedPaths, token);
                     var autoHop = AutoLogRootCandidate(root, snapshot, protectedPaths, token);
+                    string preNavigable = null, preSuggested = null;
+                    if (String.IsNullOrEmpty(autoHop) && snapshot != null && !String.IsNullOrEmpty(snapshot.Root) && Directory.Exists(snapshot.Root)) {
+                        var hasClean = snapshot.Items.Any(x => x.CanClean);
+                        if (!hasClean && !snapshot.Truncated) {
+                            try { preNavigable = LogStorage.NavigableChild(appRoot, snapshot.Root, protectedPaths, token); } catch (OperationCanceledException) { throw; } catch (Exception) { preNavigable = null; }
+                        }
+                        if (snapshot.Truncated || !String.IsNullOrEmpty(snapshot.Warning)) {
+                            try { preSuggested = LogStorage.SuggestCleanableChild(appRoot, snapshot.Root, protectedPaths, token); } catch (OperationCanceledException) { throw; } catch (Exception) { preSuggested = null; }
+                        }
+                    }
                     OnLogUi(delegate {
                         if (generation != logScanGeneration || token.IsCancellationRequested) return;
                         logsScanning = false; logSnapshot = snapshot;
+                        logJumpTarget = !String.IsNullOrEmpty(preNavigable) && Directory.Exists(preNavigable) ? preNavigable : null;
+                        logSuggestedChild = !String.IsNullOrEmpty(preSuggested) && Directory.Exists(preSuggested) ? preSuggested : null;
                         if (!String.IsNullOrEmpty(autoHop)) { ApplyLogAutoHop(autoHop); UpdateLogActions(); return; }
                         RenderLogRows();
                     });
@@ -431,21 +463,42 @@ namespace V8Trace {
             logGrid.Visible = false; logEmpty.Visible = true; logEmpty.Text = "已自动切换目录\n\n正在读取…";
             RefreshLogs();
         }
-        void RenderLogRows() {
-            logRowsChanging = true; logHoverRow = -1; logGrid.Rows.Clear(); logSelectAll.Checked = false;
-            var cleanableCount = logSnapshot.Items.Count(x => x.CanClean);
-            foreach (var item in logSnapshot.Items) {
-                var stateText = item.State ?? "";
-                if (item.Directory && !item.CanClean && stateText.IndexOf("单击进入", StringComparison.Ordinal) < 0) stateText = stateText + " · 单击进入";
-                if (item.Nested) stateText = "子项可单独清理 · " + stateText;
-                var displayName = item.Nested ? "↳ " + item.Name : item.Name;
-                var index = logGrid.Rows.Add(false, displayName, item.Directory ? "目录" : "文件", item.SizeKnown ? LogBytes(item.Bytes) : "—", item.ModifiedUtc == DateTime.MinValue ? "—" : item.ModifiedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm"), stateText);
-                var row = logGrid.Rows[index]; row.Tag = item; row.Cells[0].ReadOnly = true;
-                foreach (DataGridViewCell cell in row.Cells) cell.ToolTipText = item.Path + "\n" + item.State;
-                if (!item.CanClean) row.DefaultCellStyle.ForeColor = CyberPalette.Muted;
-                ApplyLogRowHighlight(row);
+        void RecountCheckedLogs() {
+            int count = 0;
+            foreach (DataGridViewRow row in logGrid.Rows) {
+                var rowItem = row.Tag as LogStorageItem;
+                if (rowItem != null && rowItem.CanClean && Convert.ToBoolean(row.Cells[0].Value ?? false)) ++count;
             }
-            logRowsChanging = false;
+            logCheckedCount = count;
+        }
+        void RenderLogRows() {
+            logRowsChanging = true; logHoverRow = -1;
+            logGrid.SuspendLayout();
+            try {
+                logGrid.Rows.Clear(); logSelectAll.Checked = false;
+                logCleanableCount = logSnapshot.Items.Count(x => x.CanClean);
+                logCheckedCount = 0;
+                if (logSnapshot.Items.Count > 0) {
+                    var built = new DataGridViewRow[logSnapshot.Items.Count];
+                    for (int idx = 0; idx < logSnapshot.Items.Count; ++idx) {
+                        var item = logSnapshot.Items[idx];
+                        var stateText = item.State ?? "";
+                        if (item.Directory && !item.CanClean && stateText.IndexOf("单击进入", StringComparison.Ordinal) < 0) stateText = stateText + " · 单击进入";
+                        if (item.Nested) stateText = "子项可单独清理 · " + stateText;
+                        var displayName = item.Nested ? "↳ " + item.Name : item.Name;
+                        var row = new DataGridViewRow();
+                        row.CreateCells(logGrid, false, displayName, item.Directory ? "目录" : "文件", item.SizeKnown ? LogBytes(item.Bytes) : "—", item.ModifiedUtc == DateTime.MinValue ? "—" : item.ModifiedUtc.ToLocalTime().ToString("yyyy-MM-dd HH:mm"), stateText);
+                        row.Tag = item; row.Cells[0].ReadOnly = true;
+                        if (!item.CanClean) row.DefaultCellStyle.ForeColor = CyberPalette.Muted;
+                        built[idx] = row;
+                    }
+                    logGrid.Rows.AddRange(built);
+                }
+            } finally {
+                logGrid.ResumeLayout(true);
+                logRowsChanging = false;
+            }
+            var cleanableCount = logCleanableCount;
             var protectedCount = logSnapshot.Items.Count(x => !x.CanClean);
             var nestedCount = logSnapshot.Items.Count(x => x.Nested);
             logSummary.Text = (logSnapshot.Truncated ? "已列出 " : "共 ") + logSnapshot.Items.Count.ToString("N0") + " 项 · 已统计 " + LogBytes(logSnapshot.KnownBytes) + (nestedCount > 0 ? " · 展开可清理子项 " + nestedCount.ToString("N0") + " 项" : "") + (protectedCount > 0 ? " · 受保护 " + protectedCount.ToString("N0") + " 项（原因见状态列）" : "") + " · " + logSnapshot.Root;
@@ -455,20 +508,13 @@ namespace V8Trace {
             var truncatedList = logSnapshot.Truncated;
             var zeroCleanable = logSnapshot.Items.Count > 0 && cleanableCount == 0;
             var softWarning = hasWarning && !truncatedList && cleanableCount > 0;
-            // One navigation target shared by the banner button, the select-all/clear-all buttons and the
-            // header checkbox, so a directory with zero cleanable rows always has a working route out.
-            logJumpTarget = null;
-            if (cleanableCount == 0 && !truncatedList && !String.IsNullOrEmpty(logSnapshot.Root) && Directory.Exists(logSnapshot.Root)) {
-                try { logJumpTarget = LogStorage.NavigableChild(ApplicationRoot, logSnapshot.Root, ProtectedLogPaths(), CancellationToken.None); } catch (Exception) { logJumpTarget = null; }
-                if (!String.IsNullOrEmpty(logJumpTarget) && !Directory.Exists(logJumpTarget)) logJumpTarget = null;
-            }
             var showBanner = hasWarning || zeroCleanable || !String.IsNullOrEmpty(logJumpTarget);
             logWarningBar.Visible = showBanner;
             if (truncatedList) {
                 logWarningText.Text = "列表已截断 · " + warning;
                 logWarningText.ForeColor = Color.FromArgb(255, 228, 176); logWarningText.BackColor = Color.FromArgb(74, 52, 12);
                 logWarningBar.BackColor = Color.FromArgb(74, 52, 12);
-                var candidate = String.IsNullOrEmpty(logSnapshot.Root) ? null : LogStorage.SuggestCleanableChild(ApplicationRoot, logSnapshot.Root, ProtectedLogPaths(), CancellationToken.None);
+                var candidate = logSuggestedChild;
                 var jump = !String.IsNullOrEmpty(candidate) && Directory.Exists(candidate);
                 logWarningFix.Visible = true; logWarningFix.Enabled = !logsDeleting;
                 logWarningFix.Text = jump ? "进入 " + Path.GetFileName(candidate) + " 子目录" : "选择目录…"; logWarningFix.Tag = jump ? candidate : null;
@@ -479,7 +525,7 @@ namespace V8Trace {
                     : "根目录受保护 · 下列 " + cleanableCount.ToString("N0") + " 项仍可清理 · " + warning;
                 logWarningText.ForeColor = Color.FromArgb(255, 228, 176); logWarningText.BackColor = Color.FromArgb(74, 52, 12);
                 logWarningBar.BackColor = Color.FromArgb(74, 52, 12);
-                var candidate = String.IsNullOrEmpty(logSnapshot.Root) ? null : LogStorage.SuggestCleanableChild(ApplicationRoot, logSnapshot.Root, ProtectedLogPaths(), CancellationToken.None);
+                var candidate = logSuggestedChild;
                 var jump = !String.IsNullOrEmpty(candidate) && Directory.Exists(candidate);
                 logWarningFix.Visible = true; logWarningFix.Enabled = !logsDeleting;
                 logWarningFix.Text = jump ? "进入 " + Path.GetFileName(candidate) + " 子目录" : "选择目录…"; logWarningFix.Tag = jump ? candidate : null;
@@ -488,8 +534,7 @@ namespace V8Trace {
                 logWarningText.Text = "清理已锁定 · " + warning;
                 logWarningText.ForeColor = Color.FromArgb(255, 188, 198); logWarningText.BackColor = Color.FromArgb(92, 18, 30);
                 logWarningBar.BackColor = Color.FromArgb(92, 18, 30);
-                string candidate = logJumpTarget;
-                if (String.IsNullOrEmpty(candidate) && cleanableCount == 0 && !String.IsNullOrEmpty(logSnapshot.Root)) { try { candidate = LogStorage.SuggestCleanableChild(ApplicationRoot, logSnapshot.Root, ProtectedLogPaths(), CancellationToken.None); } catch (Exception) { candidate = null; } }
+                string candidate = !String.IsNullOrEmpty(logJumpTarget) ? logJumpTarget : logSuggestedChild;
                 if (String.IsNullOrEmpty(candidate) && !String.IsNullOrEmpty(logSnapshot.Root)) { candidate = logSnapshot.Items.Count == 0 ? NearestLogRoot(logSnapshot.Root) : LogStorage.SuggestChild(ApplicationRoot, logSnapshot.Root); if (candidate != null) { try { candidate = LogStorage.Canonical(candidate); } catch (Exception) { candidate = null; } } }
                 var jump = candidate != null && Directory.Exists(candidate);
                 logWarningFix.Visible = true; logWarningFix.Enabled = !logsDeleting;
@@ -530,6 +575,7 @@ namespace V8Trace {
                 if (cleanableCount > 0) {
                     logRowsChanging = true; logSelectAll.Checked = true;
                     foreach (DataGridViewRow row in logGrid.Rows) if (((LogStorageItem)row.Tag).CanClean) row.Cells[0].Value = true;
+                    logCheckedCount = cleanableCount;
                     logRowsChanging = false;
                     foreach (DataGridViewRow row in logGrid.Rows) ApplyLogRowHighlight(row);
                     logStatus.Text = "已自动进入可清理子目录并勾选 " + cleanableCount.ToString("N0") + " 项。"; logStatus.ForeColor = CyberPalette.Cyan;
@@ -564,7 +610,8 @@ namespace V8Trace {
             // A live capture must not grey out selection/cleanup: the current capture is already pinned by
             // ProtectedLogPaths and CleanupLogs reports the lock itself. Only scanning/deleting/closing disable.
             var idle = !logsScanning && !logsDeleting && !closing; var items = logSnapshot == null ? new List<LogStorageItem>() : logSnapshot.Items.Where(x => x.CanClean).ToList();
-            var selected = CheckedLogs().Count; logClearSelected.Text = "清理选中 (" + selected + ")";
+            RecountCheckedLogs();
+            var selected = logCheckedCount; logClearSelected.Text = "清理选中 (" + selected + ")";
             logSelectAll.Text = logsScanning ? "全选可清理项 (统计中…)" : (logSnapshot == null ? "全选可清理项 (待读取)" : "全选可清理项 (" + items.Count + ")"); logClearAll.Text = logsScanning ? "全部清理 (统计中…)" : (logSnapshot == null ? "全部清理 (待读取)" : "全部清理 (" + items.Count + ")");
             var allSelected = items.Count > 0 && selected >= items.Count;
             // Single source of truth for the header toggle: unchecking one row must drop the header off and
@@ -589,9 +636,9 @@ namespace V8Trace {
             var enterHint = emptyButNavigable ? ("本目录无可清理项；请点横幅「进入 " + (String.IsNullOrEmpty(jumpName) ? "子目录" : jumpName + " 子目录") + "」或直接单击目录行。") : null;
             logSelectAll.StateText = logsScanning ? (logSelectAllAfterScan ? "待应用 · 统计中…" : "统计中…") : (logsDeleting ? "清理中…" : (items.Count > 0 ? (allSelected ? ("已全选 " + selected + "/" + items.Count) : ("未全选 " + selected + "/" + items.Count)) : (lockedRoot ? "锁定" : (emptyButNavigable ? "请进子目录" : (logSnapshot != null && logSnapshot.Items.Count > 0 ? "无项" : "未载入")))));
             logClearSelected.Enabled = idle && logSnapshot != null && selected > 0;
-            // A zero-cleanable directory still gets one working route: both buttons stay enabled, consume
-            // logJumpTarget on click, and auto-select every cleanable row after the rescan.
-            var clickable = !logsDeleting && !closing && (logsScanning || (logSnapshot != null && !missingRoot));
+            // Scanning disables select/clear (the tooltip explains the scan gap). Both stay live only
+            // when the snapshot exposes a cleanable row or a navigable zero-cleanable child; fully locked roots stay disabled.
+            var clickable = !logsDeleting && !closing && !logsScanning && logSnapshot != null && !missingRoot && (items.Count > 0 || emptyButNavigable);
             logClearAll.Enabled = clickable;
             logClearLarge.Enabled = idle && logSnapshot != null && !logSnapshot.Truncated && items.Any(x => x.SizeKnown && x.Bytes > LogStorage.LargeBytes);
             logSelectAll.Enabled = clickable; recycleLogs.Enabled = idle;

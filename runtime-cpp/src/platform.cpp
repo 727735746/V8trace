@@ -40,20 +40,35 @@ std::wstring argument(std::string_view s) {
 }
 void check(bool good, std::string_view operation) { if (!good) throw std::runtime_error(std::string(operation) + ": Win32 " + std::to_string(GetLastError())); }
 #endif
+#ifdef _WIN32
+BCRYPT_ALG_HANDLE sha256_algorithm() {
+  static BCRYPT_ALG_HANDLE handle = [] {
+    BCRYPT_ALG_HANDLE value = nullptr;
+    if (BCryptOpenAlgorithmProvider(&value, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0 || !value)
+      throw std::runtime_error("SHA256 initialization failed");
+    return value;
+  }();
+  return handle;
+}
+#endif
 class Digest {
  public:
   Digest() {
 #ifdef _WIN32
-    if (BCryptOpenAlgorithmProvider(&algorithm_, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0 || BCryptCreateHash(algorithm_, &hash_, nullptr, 0, nullptr, 0, 0) < 0) throw std::runtime_error("SHA256 initialization failed");
+    if (BCryptCreateHash(sha256_algorithm(), &hash_, nullptr, 0, nullptr, 0, 0) < 0) throw std::runtime_error("SHA256 initialization failed");
 #elif defined(__APPLE__)
     CC_SHA256_Init(&context_);
 #else
-    context_ = EVP_MD_CTX_new(); if (!context_ || EVP_DigestInit_ex(context_, EVP_sha256(), nullptr) != 1) throw std::runtime_error("SHA256 initialization failed");
+    context_ = EVP_MD_CTX_new();
+    if (!context_ || EVP_DigestInit_ex(context_, EVP_sha256(), nullptr) != 1) {
+      if (context_) EVP_MD_CTX_free(context_);
+      throw std::runtime_error("SHA256 initialization failed");
+    }
 #endif
   }
   ~Digest() {
 #ifdef _WIN32
-    if (hash_) BCryptDestroyHash(hash_); if (algorithm_) BCryptCloseAlgorithmProvider(algorithm_, 0);
+    if (hash_) BCryptDestroyHash(hash_);
 #elif !defined(__APPLE__)
     EVP_MD_CTX_free(context_);
 #endif
@@ -80,7 +95,6 @@ class Digest {
   }
  private:
 #ifdef _WIN32
-  BCRYPT_ALG_HANDLE algorithm_ = nullptr;
   BCRYPT_HASH_HANDLE hash_ = nullptr;
 #elif defined(__APPLE__)
   CC_SHA256_CTX context_{};
@@ -164,24 +178,44 @@ void Process::start(const fs::path& executable, const std::vector<std::string>& 
   std::map<std::string, std::string> observations;
   for (auto& arg : args) for (auto [flag, name] : std::vector<std::pair<std::string, std::string>>{{"--v8-trace-object-depth=", "V8_TRACE_OBJECT_DEPTH"}, {"--v8-trace-object-nodes=", "V8_TRACE_OBJECT_NODES"}, {"--v8-trace-object-properties=", "V8_TRACE_OBJECT_PROPERTIES"}}) if (arg.starts_with(flag)) observations[name] = arg.substr(flag.size());
 #ifdef _WIN32
-  std::wstring environment; auto inherited = GetEnvironmentStringsW(); if (!inherited) throw std::runtime_error("Child environment lookup failed"); std::map<std::wstring, std::wstring> variables;
+  std::wstring environment;
+  auto inherited = GetEnvironmentStringsW();
+  if (!inherited) throw std::runtime_error("Child environment lookup failed");
+  struct EnvStringsGuard { LPWCH ptr; ~EnvStringsGuard() { if (ptr) FreeEnvironmentStringsW(ptr); } } env_guard{inherited};
+  std::map<std::wstring, std::wstring> variables;
   for (auto item = inherited; *item; item += wcslen(item) + 1) { std::wstring value(item); auto equal = value.find(L'=', value[0] == L'=' ? 1 : 0); if (equal == value.npos) continue; auto name = value.substr(0, equal); auto normalized = lower(utf8(name)); if (normalized != "v8_trace_object_depth" && normalized != "v8_trace_object_nodes" && normalized != "v8_trace_object_properties") variables[name] = value.substr(equal + 1); }
-  FreeEnvironmentStringsW(inherited); for (auto& [name, value] : observations) variables[wide(name)] = wide(value); for (auto& [name, value] : variables) { environment += name + L'=' + value; environment += L'\0'; } environment += L'\0';
+  FreeEnvironmentStringsW(inherited); env_guard.ptr = nullptr;
+  for (auto& [name, value] : observations) variables[wide(name)] = wide(value);
+  for (auto& [name, value] : variables) { environment += name + L'=' + value; environment += L'\0'; }
+  environment += L'\0';
+  struct HandleGuard {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    ~HandleGuard() { if (h != nullptr && h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+  };
   SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-  auto output = CreateFileW(stdout_file.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  auto error = CreateFileW(stderr_file.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  auto input = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, 0, nullptr);
-  if (output == INVALID_HANDLE_VALUE || error == INVALID_HANDLE_VALUE || input == INVALID_HANDLE_VALUE) { if (output != INVALID_HANDLE_VALUE) CloseHandle(output); if (error != INVALID_HANDLE_VALUE) CloseHandle(error); if (input != INVALID_HANDLE_VALUE) CloseHandle(input); throw std::runtime_error("Browser stdio open failed"); }
+  HandleGuard output{CreateFileW(stdout_file.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)};
+  HandleGuard error{CreateFileW(stderr_file.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)};
+  HandleGuard input{CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &security, OPEN_EXISTING, 0, nullptr)};
+  if (output.h == INVALID_HANDLE_VALUE || error.h == INVALID_HANDLE_VALUE || input.h == INVALID_HANDLE_VALUE) throw std::runtime_error("Browser stdio open failed");
   std::wstring command = argument(utf8(executable)); for (auto& arg : args) command += L" " + argument(arg);
-  STARTUPINFOEXW startup{}; startup.StartupInfo.cb = sizeof(startup); startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES; startup.StartupInfo.hStdInput = input; startup.StartupInfo.hStdOutput = output; startup.StartupInfo.hStdError = error;
+  STARTUPINFOEXW startup{}; startup.StartupInfo.cb = sizeof(startup); startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES; startup.StartupInfo.hStdInput = input.h; startup.StartupInfo.hStdOutput = output.h; startup.StartupInfo.hStdError = error.h;
   SIZE_T length = 0; InitializeProcThreadAttributeList(nullptr, 1, 0, &length); std::vector<unsigned char> storage(length); startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-  check(InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &length), "Initialize handle list"); HANDLE handles[] = {input, output, error};
+  check(InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &length), "Initialize handle list");
+  struct AttrListGuard { LPPROC_THREAD_ATTRIBUTE_LIST list; ~AttrListGuard() { if (list) DeleteProcThreadAttributeList(list); } } attr_guard{startup.lpAttributeList};
+  HANDLE handles[] = {input.h, output.h, error.h};
   check(UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof(handles), nullptr, nullptr), "Restrict inherited handles");
-  PROCESS_INFORMATION information{}; auto ok = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, environment.data(), directory.c_str(), &startup.StartupInfo, &information); auto code = GetLastError(); DeleteProcThreadAttributeList(startup.lpAttributeList); CloseHandle(input); CloseHandle(output); CloseHandle(error);
+  PROCESS_INFORMATION information{}; auto ok = CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, environment.data(), directory.c_str(), &startup.StartupInfo, &information); auto code = GetLastError();
   if (!ok) throw std::runtime_error("CreateProcess failed: " + std::to_string(code));
   impl_->process = information.hProcess; impl_->pid = information.dwProcessId; impl_->job = CreateJobObjectW(nullptr, nullptr);
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{}; limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-  if (!impl_->job || !SetInformationJobObject(impl_->job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) || !AssignProcessToJobObject(impl_->job, impl_->process)) { TerminateProcess(impl_->process, 1); CloseHandle(information.hThread); throw std::runtime_error("Owned browser job initialization failed"); }
+  if (!impl_->job || !SetInformationJobObject(impl_->job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) || !AssignProcessToJobObject(impl_->job, impl_->process)) {
+    TerminateProcess(impl_->process, 1);
+    CloseHandle(information.hThread);
+    CloseHandle(impl_->process); impl_->process = nullptr;
+    if (impl_->job) { CloseHandle(impl_->job); impl_->job = nullptr; }
+    impl_->pid = 0;
+    throw std::runtime_error("Owned browser job initialization failed");
+  }
   ResumeThread(information.hThread); CloseHandle(information.hThread);
 #else
   posix_spawn_file_actions_t actions; posix_spawn_file_actions_init(&actions);
@@ -273,8 +307,7 @@ void prepare_permissions(const fs::path& executable) {
   auto result = GetNamedSecurityInfoW(directory.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &acl, nullptr, &security);
   bool permitted = false;
   if (!result && acl) {
-    TRUSTEEW trustee{}; BuildTrusteeWithSidW(&trustee, sid); ACCESS_MASK effective = 0, inheritable = 0;
-    auto lookup = GetEffectiveRightsFromAclW(acl, &trustee, &effective);
+    ACCESS_MASK inheritable = 0;
     GENERIC_MAPPING mapping{FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
     for (DWORD index = 0; index < acl->AceCount; ++index) {
       void* entry = nullptr; if (!GetAce(acl, index, &entry)) break;
@@ -284,8 +317,8 @@ void prepare_permissions(const fs::path& executable) {
       if (!EqualSid(&allowed->SidStart, sid)) continue;
       auto mask = allowed->Mask; MapGenericMask(&mask, &mapping); inheritable |= mask;
     }
-    MapGenericMask(&effective, &mapping); auto required = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
-    permitted = !lookup && (effective & required) == required && (inheritable & required) == required;
+    auto required = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    permitted = (inheritable & required) == required;
   }
   if (!result && !permitted) { EXPLICIT_ACCESSW access{}; access.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE; access.grfAccessMode = GRANT_ACCESS; access.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT; access.Trustee.TrusteeForm = TRUSTEE_IS_SID; access.Trustee.ptstrName = reinterpret_cast<LPWSTR>(sid); result = SetEntriesInAclW(1, &access, acl, &updated); if (!result) result = SetNamedSecurityInfoW(const_cast<LPWSTR>(directory.c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, updated, nullptr); }
   if (updated) LocalFree(updated); if (security) LocalFree(security); LocalFree(sid); if (result) throw std::runtime_error("Browser LPAC ACL initialization failed: " + std::to_string(result));
@@ -846,9 +879,13 @@ PointerCheckbox pointer_detect_checkbox(const std::vector<uint8_t>& pixels, int 
 // title before and after the challenge, so release has to be read from pixels:
 // find 4-connected green components, keep square-ish ones inside the widget
 // size band, then prefer the one that sits where the checkbox used to be.
+static uint64_t pointer_last_pid = 0;
 static bool pointer_last_checkbox_valid = false;
 static int pointer_last_checkbox_x = 0;
 static int pointer_last_checkbox_y = 0;
+static uint64_t pointer_last_frame_hash = 0;
+static bool pointer_last_frame_valid = false;
+static int pointer_stale_streak = 0;
 struct PointerSuccess {
   bool found = false; bool usedHint = false;
   int x = 0, y = 0, width = 0, height = 0, pixels = 0, clusters = 0;
@@ -941,6 +978,15 @@ Json pointer_control(uint64_t process_id, std::string_view action, int x, int y,
   result["error"] = "pointer control requires Windows";
   return result;
 #else
+  if (process_id != pointer_last_pid) {
+    pointer_last_pid = process_id;
+    pointer_last_checkbox_valid = false;
+    pointer_last_checkbox_x = 0;
+    pointer_last_checkbox_y = 0;
+    pointer_last_frame_valid = false;
+    pointer_last_frame_hash = 0;
+    pointer_stale_streak = 0;
+  }
   auto target = pointer_find(DWORD(process_id));
   if (!target.window) { result["error"] = "pointer-window-not-found"; return result; }
   result["window"] = {{"handle", uint64_t(reinterpret_cast<uintptr_t>(target.window))}, {"className", target.klass}, {"title", target.title},
@@ -976,15 +1022,12 @@ Json pointer_control(uint64_t process_id, std::string_view action, int x, int y,
   result["activation"] = {{"attemptsEachMethod", {{"setforeground-window-pos", 5}, {"attached-focus", 1}, {"switch-to-this-window", 1}, {"alt-key-unlock", 1}}}, {"foregroundWindowAfterAttempt", uint64_t(reinterpret_cast<uintptr_t>(GetForegroundWindow()))}};
   if (action == "screenshot" || action == "frame") {
     pointer_dwm_flush();
-    static uint64_t last_frame_hash = 0;
-    static bool last_frame_valid = false;
-    static int stale_streak = 0;
     std::string method, error, effective; double nonwhite = 0.0, accepted_nonblank = 0.0, accepted_content = 0.0; bool ok = false;
     bool saw_stale = false, saw_blank = false, saw_flat = false; uint64_t frame_hash = 0;
     double last_nonblank = 0.0, last_dominant = 0.0; bool last_blank = false, last_flat = false; int blank_shots = 0, flat_shots = 0, rounds = 0;
     Json attempts = Json::array();
     const bool force_frame = action == "frame";
-    const auto fresh = [&](uint64_t hash) { if (force_frame) return true; return !(last_frame_valid && hash != 0 && hash == last_frame_hash); };
+    const auto fresh = [&](uint64_t hash) { if (force_frame) return true; return !(pointer_last_frame_valid && hash != 0 && hash == pointer_last_frame_hash); };
     const auto record = [&](const char* name, bool captured, bool stale, bool blank, bool flat, bool accepted, double ratio, double nonblank_ratio, double content_ratio, double dominant_ratio, int distinct_buckets, uint64_t hash, const std::string& candidate_error) {
       attempts.push_back({{"method", name}, {"captured", captured}, {"stale", stale}, {"blank", blank}, {"flat", flat}, {"accepted", accepted},
                           {"nonWhiteRatio", ratio}, {"nonBlankRatio", nonblank_ratio}, {"contentNonWhiteRatio", content_ratio},
@@ -1050,10 +1093,10 @@ Json pointer_control(uint64_t process_id, std::string_view action, int x, int y,
       }
     }
     const bool frame_stale = saw_stale;
-    if (ok) { last_frame_hash = frame_hash; last_frame_valid = true; }
-    stale_streak = frame_stale ? stale_streak + 1 : 0;
+    if (ok) { pointer_last_frame_hash = frame_hash; pointer_last_frame_valid = true; }
+    pointer_stale_streak = frame_stale ? pointer_stale_streak + 1 : 0;
     result["ok"] = ok; result["method"] = method; result["captureMethodEffective"] = effective;
-    result["frameStale"] = frame_stale; result["staleStreak"] = stale_streak; result["frameHash"] = pointer_hash_hex(frame_hash);
+    result["frameStale"] = frame_stale; result["staleStreak"] = pointer_stale_streak; result["frameHash"] = pointer_hash_hex(frame_hash);
     result["frameBlank"] = last_blank; result["frameBlankShots"] = blank_shots; result["frameFlat"] = last_flat; result["frameFlatShots"] = flat_shots; result["dominantBucketRatio"] = last_dominant; result["captureRounds"] = rounds;
     result["captureAttempts"] = attempts;
     result["file"] = utf8(output); result["nonWhiteRatio"] = nonwhite; result["nonBlankRatio"] = accepted_nonblank; result["contentNonWhiteRatio"] = accepted_content;

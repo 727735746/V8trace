@@ -90,6 +90,41 @@
  }
  #endif  // V8_TRACE_UNOPTIMIZED || V8_DUMPLING
  
+--- a/src/builtins/arm64/builtins-arm64.cc
++++ b/src/builtins/arm64/builtins-arm64.cc
+@@ -1296,6 +1296,8 @@
+ //
+ // The function builds an interpreter frame. See InterpreterFrameConstants in
+ // frame-constants.h for its layout.
++#include "src/runtime/v8trace-arm64.inc"
++
+ void Builtins::Generate_InterpreterEntryTrampoline(
+     MacroAssembler* masm, InterpreterEntryTrampolineMode mode) {
+   Register closure = x1;
+@@ -1459,6 +1461,7 @@
+   __ Ldr(kJavaScriptCallCodeStartRegister,
+          MemOperand(kInterpreterDispatchTableRegister, x1));
+   __ Call(kJavaScriptCallCodeStartRegister);
++  GenerateV8TraceNativeReturn(masm);
+ 
+   __ RecordComment("--- InterpreterEntryReturnPC point ---");
+   if (mode == InterpreterEntryTrampolineMode::kDefault) {
+@@ -2945,6 +2948,7 @@
+ // static
+ void Builtins::Generate_CallFunction(MacroAssembler* masm,
+                                      ConvertReceiverMode mode) {
++  GenerateV8TraceNativeEntry(masm, false);
+   ASM_LOCATION("Builtins::Generate_CallFunction");
+   // ----------- S t a t e -------------
+   //  -- x0 : the number of arguments
+@@ -3250,6 +3254,7 @@
+ 
+ // static
+ void Builtins::Generate_Construct(MacroAssembler* masm) {
++  GenerateV8TraceNativeEntry(masm, true);
+   // ----------- S t a t e -------------
+   //  -- x0 : the number of arguments
+   //  -- x1 : the constructor to call (can be any Object)
 --- a/src/builtins/builtins-utils.h
 +++ b/src/builtins/builtins-utils.h
 @@ -135,10 +135,11 @@
@@ -208,15 +243,16 @@
  }
 --- a/src/codegen/external-reference.cc
 +++ b/src/codegen/external-reference.cc
-@@ -3,6 +3,7 @@
+@@ -3,6 +3,8 @@
  // found in the LICENSE file.
  
  #include "src/codegen/external-reference.h"
 +#include "src/runtime/v8trace-detail.h"
++#include "src/runtime/v8trace-env.h"
  
  #include <optional>
  
-@@ -865,6 +866,36 @@
+@@ -865,6 +867,48 @@
    return ExternalReference(&v8_flags.log_or_trace_osr);
  }
  
@@ -238,6 +274,18 @@
 +  return ExternalReference(&v8_flags.trace_baseline_exec);
 +}
 +
++ExternalReference ExternalReference::address_of_v8trace_skip_table() {
++  return ExternalReference(v8trace::FastSkipTableAddress());
++}
++
++ExternalReference ExternalReference::address_of_v8trace_skip_gen() {
++  return ExternalReference(v8trace::FastSkipGenAddress());
++}
++
++ExternalReference ExternalReference::address_of_v8trace_env_pending() {
++  return ExternalReference(v8trace::EnvPendingCountAddress());
++}
++
 +ExternalReference ExternalReference::address_of_v8trace_vmp_flag() {
 +  return ExternalReference(&v8_flags.trace_vmp);
 +}
@@ -255,7 +303,7 @@
  }
 --- a/src/codegen/external-reference.h
 +++ b/src/codegen/external-reference.h
-@@ -97,6 +97,14 @@
+@@ -97,6 +97,17 @@
  #endif  // V8_ENABLE_REGEXP_DIAGNOSTICS
  
  #define EXTERNAL_REFERENCE_LIST(V)                                             \
@@ -263,6 +311,9 @@
 +  V(address_of_v8trace_jscall_flag, "v8trace jscall flag") \
 +  V(address_of_v8trace_ignition_flag, "v8trace ignition flag") \
 +  V(address_of_v8trace_baseline_flag, "v8trace baseline flag") \
++  V(address_of_v8trace_skip_table, "v8trace skip table") \
++  V(address_of_v8trace_skip_gen, "v8trace skip gen") \
++  V(address_of_v8trace_env_pending, "v8trace env pending") \
 +  V(address_of_v8trace_vmp_flag, "v8trace vmp flag") \
 +  V(address_of_v8trace_env_flag, "v8trace env flag") \
 +  V(address_of_v8trace_native_flag, "v8trace native flag") \
@@ -352,10 +403,11 @@
    if (has_exception()) {
      // A termination exception may have been thrown while preparing
      // {raw_exception}, e.g. by the near heap limit callback
-@@ -5002,6 +5010,10 @@
+@@ -5002,6 +5010,11 @@
  #endif  // V8_CPPGC_MICROTASK_QUEUE
  
  void Isolate::Deinit() {
++  v8trace::DetailIsolateDispose(this);
 +#ifdef V8_TRACE_UNOPTIMIZED
 +  v8trace::VmpIsolateDispose(this);
 +  v8trace::EnvIsolateDispose(this);
@@ -476,6 +528,24 @@
  DEFINE_DEVELOPER_FLAG(
      trace_unoptimized,
      "trace the bytecodes executed by all unoptimized execution")
+--- a/src/heap/heap.cc
++++ b/src/heap/heap.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "src/heap/heap.h"
++#include "src/runtime/v8trace-env.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -2207,6 +2208,7 @@
+ void Heap::PerformGarbageCollection(GarbageCollector collector,
+                                     GarbageCollectionReason gc_reason,
+                                     const char* collector_reason) {
++  v8trace::FastSkipGcScope v8trace_fast_skip_gc_scope;
+   if (IsYoungGenerationCollector(collector)) {
+     if (v8_flags.sticky_mark_bits) {
+       DCHECK_EQ(GarbageCollector::MINOR_MARK_SWEEPER, collector);
 --- a/src/inspector/v8-console.cc
 +++ b/src/inspector/v8-console.cc
 @@ -3,6 +3,7 @@
@@ -564,7 +634,7 @@
    TNode<IntPtrT> target_offset = Advance();
    TNode<WordT> target_bytecode = LoadBytecode(target_offset);
    DispatchToBytecodeWithOptionalStarLookahead(target_bytecode);
-@@ -1598,8 +1604,37 @@
+@@ -1598,8 +1604,105 @@
  }
  
  void InterpreterAssembler::TraceBytecode(Runtime::FunctionId function_id) {
@@ -577,20 +647,88 @@
 +  auto flag = [&](ExternalReference address) {
 +    return UncheckedCast<Word32T>(Load(MachineType::Uint8(), ExternalConstant(address)));
 +  };
-+  TNode<Word32T> enabled = Word32Or(flag(ExternalReference::address_of_v8trace_opcode_flag()),
++  TNode<Word32T> unfiltered = Word32Or(flag(ExternalReference::address_of_v8trace_opcode_flag()),
 +      Word32Or(flag(ExternalReference::address_of_v8trace_ignition_flag()),
 +               flag(ExternalReference::address_of_v8trace_baseline_flag())));
-+  enabled = Word32Or(enabled, flag(ExternalReference::address_of_v8trace_env_flag()));
-+  enabled = Word32Or(enabled, flag(ExternalReference::address_of_v8trace_vmp_flag()));
 +  const char* operation = Bytecodes::ToString(bytecode_);
-+  if (std::strncmp(operation, "Call", 4) == 0 || std::strncmp(operation, "Construct", 9) == 0)
-+    enabled = Word32Or(enabled, flag(ExternalReference::address_of_v8trace_native_flag()));
++  const bool call_or_construct = std::strncmp(operation, "Call", 4) == 0 || std::strncmp(operation, "Construct", 9) == 0;
++  if (call_or_construct)
++    unfiltered = Word32Or(unfiltered, flag(ExternalReference::address_of_v8trace_native_flag()));
 +  if (function_id == Runtime::kTraceUnoptimizedBytecodeEntry) {
 +    if (bytecode_ == Bytecode::kSuspendGenerator || bytecode_ == Bytecode::kResumeGenerator)
-+      enabled = Word32Or(enabled, flag(ExternalReference::address_of_v8trace_jscall_flag()));
++      unfiltered = Word32Or(unfiltered, flag(ExternalReference::address_of_v8trace_jscall_flag()));
 +  }
-+  Label observe(this), done(this);
-+  Branch(Word32NotEqual(enabled, Int32Constant(0)), &observe, &done);
++  bool env_bytecode = call_or_construct;
++  switch (bytecode_) {
++    case Bytecode::kLdaGlobal:
++    case Bytecode::kLdaGlobalInsideTypeof:
++    case Bytecode::kStaGlobal:
++    case Bytecode::kGetNamedProperty:
++    case Bytecode::kGetNamedPropertyFromSuper:
++    case Bytecode::kGetKeyedProperty:
++    case Bytecode::kGetEnumeratedKeyedProperty:
++    case Bytecode::kSetNamedProperty:
++    case Bytecode::kDefineNamedOwnProperty:
++    case Bytecode::kSetKeyedProperty:
++    case Bytecode::kDefineKeyedOwnProperty:
++    case Bytecode::kStaInArrayLiteral:
++    case Bytecode::kDefineKeyedOwnPropertyInLiteral:
++    case Bytecode::kDeletePropertyStrict:
++    case Bytecode::kDeletePropertySloppy:
++    case Bytecode::kTypeOf:
++    case Bytecode::kTestIn:
++    case Bytecode::kTestInstanceOf:
++    case Bytecode::kThrow:
++    case Bytecode::kReThrow:
++      env_bytecode = true;
++      break;
++    default:
++      break;
++  }
++  auto load_uptr = [&](TNode<RawPtrT> base, TNode<IntPtrT> offset) -> TNode<UintPtrT> {
++    if constexpr (kSystemPointerSize == 8) {
++      return UncheckedCast<UintPtrT>(AtomicLoad64<AtomicUint64>(AtomicMemoryOrder::kAcqRel, base, offset));
++    } else {
++      return AtomicLoad<UintPtrT>(AtomicMemoryOrder::kAcqRel, base, offset);
++    }
++  };
++  TNode<Word32T> filtered = flag(ExternalReference::address_of_v8trace_vmp_flag());
++  if (env_bytecode) {
++    filtered = Word32Or(filtered, flag(ExternalReference::address_of_v8trace_env_flag()));
++  } else if (function_id == Runtime::kTraceUnoptimizedBytecodeEntry) {
++    TNode<UintPtrT> pending = load_uptr(
++        ExternalConstant(ExternalReference::address_of_v8trace_env_pending()),
++        IntPtrConstant(0));
++    filtered = Word32Or(
++        filtered,
++        Word32And(Word32NotEqual(flag(ExternalReference::address_of_v8trace_env_flag()), Int32Constant(0)),
++                  WordNotEqual(pending, UintPtrConstant(0))));
++  }
++  Label check_filtered(this), check_skip(this), observe(this), done(this);
++  Branch(Word32NotEqual(unfiltered, Int32Constant(0)), &observe, &check_filtered);
++  BIND(&check_filtered);
++  Branch(Word32NotEqual(filtered, Int32Constant(0)), &check_skip, &done);
++  BIND(&check_skip);
++  {
++    TNode<IntPtrT> raw = BitcastTaggedToWord(LoadFullTagged(
++        LoadParentFramePointer(),
++        IntPtrConstant(Register::bytecode_array().ToOperand() * kSystemPointerSize)));
++    TNode<IntPtrT> idx = WordAnd(IntPtrAdd(WordShr(raw, 4), WordShr(raw, 19)), IntPtrConstant(65535));
++    TNode<IntPtrT> byte_offset = WordShl(idx, IntPtrConstant(kSystemPointerSizeLog2 + 1));
++    TNode<IntPtrT> gen_offset = IntPtrAdd(byte_offset, IntPtrConstant(kSystemPointerSize));
++    TNode<RawPtrT> table = ExternalConstant(ExternalReference::address_of_v8trace_skip_table());
++    TNode<UintPtrT> gen1 = load_uptr(table, gen_offset);
++    TNode<UintPtrT> slot_ptr = load_uptr(table, byte_offset);
++    TNode<UintPtrT> gen2 = load_uptr(table, gen_offset);
++    TNode<UintPtrT> cur_gen = load_uptr(
++        ExternalConstant(ExternalReference::address_of_v8trace_skip_gen()),
++        IntPtrConstant(0));
++    TNode<UintPtrT> expected_gen = WordShl(cur_gen, IntPtrConstant(1));
++    Branch(Word32And(WordEqual(slot_ptr, Unsigned(raw)),
++                     Word32And(WordEqual(gen1, expected_gen),
++                               WordEqual(gen1, gen2))),
++           &done, &observe);
++  }
 +  BIND(&observe);
 +  TNode<IntPtrT> prefix = BytecodeOffset();
 +  if (operand_scale() != OperandScale::kSingle && !Bytecodes::IsShortStar(bytecode_))
@@ -826,17 +964,53 @@
  
  void AdvanceToOffsetForTracing(
      interpreter::BytecodeArrayIterator& bytecode_iterator, int offset) {
-@@ -117,7 +137,8 @@
+@@ -117,7 +137,44 @@
  #ifdef V8_TRACE_UNOPTIMIZED
  
  RUNTIME_FUNCTION(Runtime_TraceUnoptimizedBytecodeEntry) {
 -  if (!v8_flags.trace_ignition && !v8_flags.trace_baseline_exec) {
++  if ((v8_flags.trace_env || v8_flags.trace_vmp) && !v8_flags.trace_opcode &&
++      !v8_flags.trace_ignition && !v8_flags.trace_baseline_exec) {
++    const auto v8trace_skip_gen = v8trace::ReadFastSkipGen();
++    if (!(v8_flags.trace_env && v8trace::EnvScriptAllowed(isolate, args[0])) &&
++        !(v8_flags.trace_vmp && v8trace::VmpBytecodeAllowed(isolate, args[0]))) {
++      if ((!v8_flags.trace_env || v8trace::EnvScriptDefinitelyRejected(isolate, args[0])) &&
++          (!v8_flags.trace_vmp || v8trace::VmpBytecodeDefinitelyRejected(isolate, args[0]))) {
++        v8trace::RecordFastSkip(args[0].ptr(), v8trace_skip_gen);
++      }
++      bool v8trace_need_detail = false;
++      if (v8_flags.trace_native_detail || v8_flags.trace_jscall_detail) {
++        auto v8trace_ba = CheckedCast<BytecodeArray>(args[0]);
++        int v8trace_off = args.smi_value_at(1) - BytecodeArray::kHeaderSize + kHeapObjectTag;
++        if (v8trace_off < 0 || v8trace_off >= v8trace_ba->length()) {
++          v8trace_need_detail = true;
++        } else {
++          auto v8trace_op = interpreter::Bytecodes::FromByte(v8trace_ba->get(v8trace_off));
++          if (interpreter::Bytecodes::IsDebugBreak(v8trace_op)) {
++            v8trace_need_detail = true;
++          } else {
++            const char* v8trace_op_name = interpreter::Bytecodes::ToString(v8trace_op);
++            if (v8_flags.trace_native_detail &&
++                (std::strncmp(v8trace_op_name, "Call", 4) == 0 || std::strncmp(v8trace_op_name, "Construct", 9) == 0)) {
++              v8trace_need_detail = true;
++            }
++            if (v8_flags.trace_jscall_detail &&
++                (v8trace_op == interpreter::Bytecode::kSuspendGenerator || v8trace_op == interpreter::Bytecode::kResumeGenerator)) {
++              v8trace_need_detail = true;
++            }
++          }
++        }
++      }
++      if (!v8trace_need_detail) return ReadOnlyRoots(isolate).undefined_value();
++    }
++  }
++
 +  if (!v8_flags.trace_ignition && !v8_flags.trace_baseline_exec &&
 +      !v8_flags.trace_opcode && !v8_flags.trace_native_detail && !v8_flags.trace_jscall_detail && !v8_flags.trace_env && !v8_flags.trace_vmp) {
      return ReadOnlyRoots(isolate).undefined_value();
    }
  
-@@ -125,7 +146,8 @@
+@@ -125,7 +182,8 @@
    UnoptimizedJSFrame* frame =
        reinterpret_cast<UnoptimizedJSFrame*>(frame_iterator.frame());
  
@@ -846,7 +1020,7 @@
      return ReadOnlyRoots(isolate).undefined_value();
    }
    if (frame->is_baseline() && !v8_flags.trace_baseline_exec) {
-@@ -133,14 +155,24 @@
+@@ -133,14 +191,24 @@
    }
  
    SealHandleScope shs(isolate);
@@ -874,11 +1048,44 @@
    if (offset == bytecode_iterator.current_offset()) {
      StdoutStream os;
  
-@@ -165,7 +197,20 @@
+@@ -165,7 +233,53 @@
  }
  
  RUNTIME_FUNCTION(Runtime_TraceUnoptimizedBytecodeExit) {
 -  if (!v8_flags.trace_ignition && !v8_flags.trace_baseline_exec) {
++  if ((v8_flags.trace_env || v8_flags.trace_vmp) && !v8_flags.trace_opcode &&
++      !v8_flags.trace_ignition && !v8_flags.trace_baseline_exec) {
++    const auto v8trace_skip_gen = v8trace::ReadFastSkipGen();
++    if (!(v8_flags.trace_env && v8trace::EnvScriptAllowed(isolate, args[0])) &&
++        !(v8_flags.trace_vmp && v8trace::VmpBytecodeAllowed(isolate, args[0]))) {
++      if ((!v8_flags.trace_env || v8trace::EnvScriptDefinitelyRejected(isolate, args[0])) &&
++          (!v8_flags.trace_vmp || v8trace::VmpBytecodeDefinitelyRejected(isolate, args[0]))) {
++        v8trace::RecordFastSkip(args[0].ptr(), v8trace_skip_gen);
++      }
++      if (v8_flags.trace_native_detail) {
++        auto v8trace_ba = CheckedCast<BytecodeArray>(args[0]);
++        int v8trace_off = args.smi_value_at(1) - BytecodeArray::kHeaderSize + kHeapObjectTag;
++        bool v8trace_call = v8trace_off < 0 || v8trace_off >= v8trace_ba->length();
++        if (!v8trace_call) {
++          auto v8trace_op = interpreter::Bytecodes::FromByte(v8trace_ba->get(v8trace_off));
++          const char* v8trace_op_name = interpreter::Bytecodes::ToString(v8trace_op);
++          v8trace_call = interpreter::Bytecodes::IsDebugBreak(v8trace_op) ||
++                         std::strncmp(v8trace_op_name, "Call", 4) == 0 ||
++                         std::strncmp(v8trace_op_name, "Construct", 9) == 0;
++        }
++        if (v8trace_call) {
++          JavaScriptStackFrameIterator it(isolate);
++          if (!it.done() && it.frame()->is_interpreted()) {
++            auto frame = reinterpret_cast<UnoptimizedJSFrame*>(it.frame());
++            int offset = args.smi_value_at(3) - BytecodeArray::kHeaderSize + kHeapObjectTag;
++            v8trace::NativeCallsiteComplete(isolate, frame, offset, args[2]);
++          }
++        }
++      }
++      return ReadOnlyRoots(isolate).undefined_value();
++    }
++  }
++
 +  if (!v8_flags.trace_ignition && !v8_flags.trace_baseline_exec &&
 +      !v8_flags.trace_opcode && !v8_flags.trace_native_detail && !v8_flags.trace_jscall_detail && !v8_flags.trace_env && !v8_flags.trace_vmp) {
 +    return ReadOnlyRoots(isolate).undefined_value();
@@ -896,7 +1103,7 @@
      return ReadOnlyRoots(isolate).undefined_value();
    }
  
-@@ -173,7 +218,8 @@
+@@ -173,7 +287,8 @@
    UnoptimizedJSFrame* frame =
        reinterpret_cast<UnoptimizedJSFrame*>(frame_iterator.frame());
  
@@ -906,7 +1113,7 @@
      return ReadOnlyRoots(isolate).undefined_value();
    }
    if (frame->is_baseline() && !v8_flags.trace_baseline_exec) {
-@@ -181,14 +227,29 @@
+@@ -181,14 +296,29 @@
    }
  
    SealHandleScope shs(isolate);
@@ -952,6 +1159,67 @@
  #else
  #define FOR_EACH_INTRINSIC_TRACE_UNOPTIMIZED(F, I)
  #endif
+--- /dev/null
++++ b/src/runtime/v8trace-arm64.inc
+@@ -0,0 +1,58 @@
++void GenerateV8TraceNativeReturn(MacroAssembler* masm) {
++  Label done;
++  __ Ldrb(x8, __ ExternalReferenceAsOperand(
++                  ExternalReference::address_of_v8trace_native_flag(), x9));
++  __ Cbz(x8, &done);
++  __ Push(x0, x1, x2, x3, x4, x5, x6, x7);
++  __ Push(x8, x9, x10, x11, x12, x13, x14, x15);
++  __ Push(x16, x17);
++  __ Push<MacroAssembler::kSignLR>(lr, padreg);
++  {
++    FrameScope scope(masm, StackFrame::MANUAL);
++    __ Mov(x1, x0);
++    __ Mov(x2, xzr);
++    __ Mov(x3, xzr);
++    __ Mov(x4, fp);
++    __ Mov(x5, xzr);
++    __ Mov(x6, 2);
++    __ Mov(kCArgRegs[0], ExternalReference::isolate_address());
++    __ CallCFunction(ExternalReference::v8trace_native_js_entry(), 7,
++                     SetIsolateDataSlots::kYes);
++  }
++  __ Pop<MacroAssembler::kAuthLR>(padreg, lr);
++  __ Pop(x17, x16);
++  __ Pop(x15, x14, x13, x12, x11, x10, x9, x8);
++  __ Pop(x7, x6, x5, x4, x3, x2, x1, x0);
++  __ Bind(&done);
++}
++
++void GenerateV8TraceNativeEntry(MacroAssembler* masm, bool construct) {
++  Label done;
++  __ Ldrb(x8, __ ExternalReferenceAsOperand(
++                  ExternalReference::address_of_v8trace_native_flag(), x9));
++  __ Cbz(x8, &done);
++  __ Push(x0, x1, x2, x3, x4, x5, x6, x7);
++  __ Push(x8, x9, x10, x11, x12, x13, x14, x15);
++  __ Push(x16, x17);
++  __ Push<MacroAssembler::kSignLR>(lr, padreg);
++  {
++    FrameScope scope(masm, StackFrame::MANUAL);
++    if (construct) {
++      __ Ldr(x5, MemOperand(sp, 16 * kSystemPointerSize));
++    } else {
++      __ Mov(x5, xzr);
++    }
++    __ Mov(x2, x0);
++    __ Add(x3, sp, Operand(20 * kSystemPointerSize));
++    __ Mov(x4, fp);
++    __ Mov(x6, construct ? 1 : 0);
++    __ Mov(kCArgRegs[0], ExternalReference::isolate_address());
++    __ CallCFunction(ExternalReference::v8trace_native_js_entry(), 7,
++                     SetIsolateDataSlots::kYes);
++  }
++  __ Pop<MacroAssembler::kAuthLR>(padreg, lr);
++  __ Pop(x17, x16);
++  __ Pop(x15, x14, x13, x12, x11, x10, x9, x8);
++  __ Pop(x7, x6, x5, x4, x3, x2, x1, x0);
++  __ Bind(&done);
++}
 --- /dev/null
 +++ b/src/runtime/v8trace-aux-inl.h
 @@ -0,0 +1,92 @@
@@ -1029,9 +1297,9 @@
 +  else { if (!v8_flags.trace_wasm_modules) return false; TRACE_EVENT_CATEGORY_GROUP_ENABLED(TRACE_DISABLED_BY_DEFAULT("v8.wasm-module"), &enabled); }
 +  return enabled;
 +}
-+void AuxSessionStart(uint32_t instance) { if (!AuxEnabled("vmp") && !AuxEnabled("wasm-module")) return; auto& owner = aux::TraceOwner(); std::lock_guard lock(owner.mutex); if (owner.instance != -1) return; owner.instance = instance; aux::Session().Start(); aux::Boundary("start"); }
-+void AuxSessionStop(uint32_t instance) { auto& owner = aux::TraceOwner(); std::lock_guard lock(owner.mutex); if (owner.instance == instance) { aux::Stop(); owner.instance = -1; } }
-+void AuxSessionShutdown() { auto& owner = aux::TraceOwner(); std::lock_guard lock(owner.mutex); if (owner.instance != -1) { aux::Stop(); owner.instance = -1; } }
++void AuxSessionStart(uint32_t instance) { BumpFastSkipGen(); if (!AuxEnabled("vmp") && !AuxEnabled("wasm-module")) return; auto& owner = aux::TraceOwner(); std::lock_guard lock(owner.mutex); if (owner.instance != -1) return; owner.instance = instance; aux::Session().Start(); aux::Boundary("start"); }
++void AuxSessionStop(uint32_t instance) { BumpFastSkipGen(); auto& owner = aux::TraceOwner(); std::lock_guard lock(owner.mutex); if (owner.instance == instance) { aux::Stop(); owner.instance = -1; } }
++void AuxSessionShutdown() { BumpFastSkipGen(); auto& owner = aux::TraceOwner(); std::lock_guard lock(owner.mutex); if (owner.instance != -1) { aux::Stop(); owner.instance = -1; } }
 +uint64_t WasmInput(Isolate* isolate, base::Vector<const uint8_t> bytes, const char* kind, uint64_t module, std::string_view url, int compilation) {
 +  if (!AuxEnabled("wasm-module")) return 0; auto id = AuxId(); aux::Chunks(id, 0, bytes);
 +  aux::Emit("wasm-module", [&](std::ostream& output) { output << ",\"kind\":\"module-bytes\",\"operationId\":\"" << id << "\",\"observation\":"; aux::Text(output, kind); output << ",\"moduleId\":\"" << module << "\",\"compilationId\":\"" << compilation << "\",\"byteCoverage\":\"complete-input\",\"urlEncoding\":\"original-utf8-bytes\",\"urlBase64\":\"" << aux::Base64(base::VectorOf(reinterpret_cast<const uint8_t*>(url.data()), url.size())) << '"'; aux::Wire(output, id, bytes.size()); aux::Identity(output, isolate); }); return id;
@@ -1097,17 +1365,46 @@
 +#endif
 --- /dev/null
 +++ b/src/runtime/v8trace-browser.h
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,130 @@
 +#ifndef V8_RUNTIME_V8TRACE_BROWSER_H_
 +#define V8_RUNTIME_V8TRACE_BROWSER_H_
 +
 +#include <span>
 +#include <unordered_map>
++#include <type_traits>
++#include "src/runtime/v8trace-sha256.h"
++#include "src/runtime/v8trace-script-intern-cache.h"
++#if defined(V8_USE_PERFETTO)
++#include "src/runtime/v8trace-wire-string-table.h"
++#endif
 +#include "src/api/api-inl.h"
 +#include "src/execution/frames-inl.h"
 +#include "src/runtime/v8trace-object-values.h"
 +
 +namespace v8::internal::v8trace {
++
++
++template <typename Context>
++inline void BrowserSource(std::ostream& out, Context& context, Tagged<String> source) {
++#if defined(V8_USE_PERFETTO)
++  std::ostringstream encoded;
++  JsonString(encoded, source);
++  const std::string literal = encoded.str();
++  v8trace_sha256::Hash hash;
++  for (unsigned char byte : literal) hash.Add(byte);
++  const std::string digest = hash.Finish();
++  const std::size_t iid = v8trace_wire::StringInternedData::Get(
++      &context, std::make_pair(digest, literal.size()), std::string_view(literal));
++  auto* annotation = context.event()->add_debug_annotations();
++  annotation->set_name("v8traceSourceJson");
++  annotation->set_string_value_iid(iid);
++  out << ",\"nativeSourceProtocol\":\"v8trace/native-script-interning/1\",\"nativeSourceJsonBytes\":"
++      << literal.size() << ",\"nativeSourceJsonSha256\":\"" << digest << '"';
++#else
++  out << ",\"source\":";
++  JsonString(out, source);
++#endif
++}
 +inline uint64_t BrowserSequence(const char* channel) {
 +  static thread_local std::unordered_map<std::string, uint64_t> sequences;
 +  return ++sequences[channel];
@@ -1131,27 +1428,29 @@
 +          if (IsSmi(id)) out << Cast<Smi>(id).value(); else out << "null";
 +        } else out << "null";
 +        out << ",\"objectObservation\":"; ObservationConfigJson(out);
-+        body(out); out << '}'; context.AddDebugAnnotation("record", out.str());
++        if constexpr (std::is_invocable_v<Body, std::ostream&, perfetto::EventContext&>) body(out, context);
++        else body(out);
++        out << '}'; context.AddDebugAnnotation("record", out.str());
 +      });
 +#endif
 +}
 +inline void BrowserScript(Isolate* isolate, Tagged<Script> script) {
 +  if (!IsString(script->source())) return;
-+  BrowserEvent("script", "disabled-by-default-v8.script", isolate, [&](std::ostream& out) {
++  BrowserEvent("script", "disabled-by-default-v8.script", isolate, [&](std::ostream& out, auto& context) {
 +    out << ",\"kind\":\"compiled-source\",\"scriptId\":" << script->id()
 +        << ",\"url\":";
 +    if (IsString(script->name())) JsonString(out, Cast<String>(script->name())); else out << "\"\"";
-+    out << ",\"source\":"; JsonString(out, Cast<String>(script->source()));
++    BrowserSource(out, context, Cast<String>(script->source()));
 +    out << ",\"lineOffset\":" << script->line_offset()
 +        << ",\"columnOffset\":" << script->column_offset()
 +        << ",\"isModule\":" << (script->origin_options().IsModule() ? "true" : "false");
 +  });
 +}
 +inline void BrowserCompileInput(Isolate* isolate, Tagged<String> source, Tagged<Object> name, const char* kind, bool is_module = false) {
-+  BrowserEvent("script", "disabled-by-default-v8.script", isolate, [&](std::ostream& out) {
++  BrowserEvent("script", "disabled-by-default-v8.script", isolate, [&](std::ostream& out, auto& context) {
 +    out << ",\"kind\":\"compile-input\",\"compilationKind\":\"" << kind << "\",\"scriptId\":null,\"url\":";
 +    if (IsString(name)) JsonString(out, Cast<String>(name)); else out << "\"\"";
-+    out << ",\"source\":"; JsonString(out, source);
++    BrowserSource(out, context, source);
 +    out << ",\"isModule\":" << (is_module ? "true" : "false");
 +  });
 +}
@@ -1184,13 +1483,15 @@
 +  auto* isolate = reinterpret_cast<Isolate*>(api_isolate);
 +  BrowserEvent("exception", "disabled-by-default-v8.exception", isolate, [&](std::ostream& out) {
 +    out << ",\"kind\":\"exception-thrown\",\"message\":";
-+    JsonString(out, *Utils::OpenDirectHandle(*message));
-+    out << ",\"url\":"; JsonString(out, *Utils::OpenDirectHandle(*url));
++    if (message.IsEmpty()) out << "\"\""; else JsonString(out, *Utils::OpenDirectHandle(*message));
++    out << ",\"url\":";
++    if (url.IsEmpty()) out << "\"\""; else JsonString(out, *Utils::OpenDirectHandle(*url));
 +    out << ",\"lineNumber\":" << line << ",\"columnNumber\":" << column
 +        << ",\"scriptId\":" << script_id << ",\"exception\":";
 +    if (value.IsEmpty()) out << "{\"type\":\"unobserved\"}";
 +    else ObservedValue(out, isolate, *Utils::OpenDirectHandle(*value));
-+    out << ",\"stack\":"; JsonString(out, *Utils::OpenDirectHandle(*stack));
++    out << ",\"stack\":";
++    if (stack.IsEmpty()) out << "\"\""; else JsonString(out, *Utils::OpenDirectHandle(*stack));
 +  });
 +}
 +}
@@ -1677,7 +1978,7 @@
 +#endif
 --- /dev/null
 +++ b/src/runtime/v8trace-detail-inl.h
-@@ -0,0 +1,521 @@
+@@ -0,0 +1,556 @@
 +#ifndef V8_RUNTIME_V8TRACE_DETAIL_INL_H_
 +#define V8_RUNTIME_V8TRACE_DETAIL_INL_H_
 +
@@ -1791,6 +2092,26 @@
 +
 +void DetailValue(std::ostream& out, Isolate* isolate, Tagged<Object> value) {
 +  ObservedValue(out, isolate, value);
++}
++
++void DetailIsolateDispose(Isolate* isolate) {
++  js_calls.erase(isolate);
++  native_sites.erase(isolate);
++  reconcile_needed.erase(isolate);
++}
++
++bool NativeTracingEnabled() {
++#if defined(V8_USE_PERFETTO)
++  bool enabled = false;
++  TRACE_EVENT_CATEGORY_GROUP_ENABLED(TRACE_DISABLED_BY_DEFAULT("v8.native"), &enabled);
++  if (!enabled) {
++    if (!native_sites.empty()) native_sites.clear();
++    return false;
++  }
++  return true;
++#else
++  return false;
++#endif
 +}
 +
 +bool JsTracingEnabled() {
@@ -1965,33 +2286,44 @@
 +}
 +
 +void JsException(Isolate* isolate, Tagged<Object> exception) {
-+  if (!v8_flags.trace_jscall_detail && !v8_flags.trace_native_detail) return;
-+  bool capture = v8_flags.trace_native_detail;
-+  for (const auto& item : js_calls[isolate]) capture = capture || item.second.values;
++  const bool jscall_on = v8_flags.trace_jscall_detail && JsTracingEnabled();
++  const bool native_on = v8_flags.trace_native_detail && NativeTracingEnabled();
++  if (!jscall_on && !native_on) return;
++  bool capture = native_on;
++  auto js_found = js_calls.find(isolate);
++  auto native_found = native_sites.find(isolate);
++  if (js_found != js_calls.end()) {
++    for (const auto& item : js_found->second) capture = capture || item.second.values;
++  }
++  if ((js_found == js_calls.end() || js_found->second.empty()) &&
++      (native_found == native_sites.end() || native_found->second.empty())) return;
 +  DisallowGarbageCollection no_gc;
 +  std::ostringstream out;
-+  out.imbue(std::locale::classic());
 +  if (capture) DetailValue(out, isolate, exception);
 +  else out << "{\"type\":\"not-captured\",\"reason\":\"call-structure-only\"}";
 +  reconcile_needed.insert(isolate);
-+  for (auto& item : js_calls[isolate]) item.second.exception = item.second.values ? out.str() : "{\"type\":\"not-captured\",\"reason\":\"call-structure-only\"}";
-+  if (v8_flags.trace_jscall_closure && JsTracingEnabled()) {
++  if (js_found != js_calls.end()) {
++    for (auto& item : js_found->second) item.second.exception = item.second.values ? out.str() : "{\"type\":\"not-captured\",\"reason\":\"call-structure-only\"}";
++  }
++  if (v8_flags.trace_jscall_closure && jscall_on && js_found != js_calls.end()) {
 +    CallWriteGuard guard;
 +    if (guard) for (JavaScriptStackFrameIterator frame(isolate); !frame.done(); frame.Advance()) {
-+      auto found = js_calls[isolate].find(frame.frame()->fp());
-+      if (found == js_calls[isolate].end()) continue;
-+      std::ostringstream lexical; lexical.imbue(std::locale::classic());
++      auto found = js_found->second.find(frame.frame()->fp());
++      if (found == js_found->second.end()) continue;
++      std::ostringstream lexical;
 +      ClosureSnapshot(lexical, isolate, frame.frame()->function(), "throw-observation-before-unwind");
 +      found->second.closure_at_throw = lexical.str();
 +    }
 +  }
-+  for (auto& item : native_sites[isolate]) item.second.exception = out.str();
++  if (native_found != native_sites.end()) {
++    for (auto& item : native_found->second) item.second.exception = out.str();
++  }
 +}
 +
 +void NativeCallsite(Isolate* isolate, UnoptimizedJSFrame* frame,
 +                    interpreter::BytecodeArrayIterator& iterator,
 +                    int dispatch_offset, Tagged<Object> accumulator) {
-+  if (!v8_flags.trace_native_detail) return;
++  if (!v8_flags.trace_native_detail || !NativeTracingEnabled()) return;
 +  if (reconcile_needed.contains(isolate)) Reconcile(isolate);
 +  auto& pending = native_sites[isolate];
 +  auto current = pending.find(frame->fp());
@@ -2026,8 +2358,10 @@
 +
 +void NativeCallsiteComplete(Isolate* isolate, UnoptimizedJSFrame* frame,
 +                            int offset, Tagged<Object> result) {
-+  if (!v8_flags.trace_native_detail) return;
-+  auto& pending = native_sites[isolate];
++  if (!v8_flags.trace_native_detail || !NativeTracingEnabled()) return;
++  auto sites_it = native_sites.find(isolate);
++  if (sites_it == native_sites.end()) return;
++  auto& pending = sites_it->second;
 +  auto found = pending.find(frame->fp());
 +  if (found == pending.end() || found->second.instruction != offset) return;
 +  auto call = found->second;
@@ -2043,8 +2377,10 @@
 +                   Address* argv, Address frame, Address new_target,
 +                   intptr_t construct) {
 +  if (construct == 2) {
-+    if (!v8_flags.trace_native_detail) return;
-+    auto& pending = native_sites[isolate];
++    if (!v8_flags.trace_native_detail || !NativeTracingEnabled()) return;
++    auto sites_it = native_sites.find(isolate);
++    if (sites_it == native_sites.end()) return;
++    auto& pending = sites_it->second;
 +    auto found = pending.find(frame);
 +    if (found == pending.end()) return;
 +    auto call = found->second;
@@ -2056,7 +2392,7 @@
 +    pending.erase(found);
 +    return;
 +  }
-+  if (!v8_flags.trace_native_detail || argc < 1) return;
++  if (!v8_flags.trace_native_detail || argc < 1 || !NativeTracingEnabled()) return;
 +  Tagged<Object> target(raw_target);
 +  if (!IsJSFunction(target)) return;
 +  auto shared = Cast<JSFunction>(target)->shared();
@@ -2084,7 +2420,7 @@
 +
 +uint64_t NativeCallbackEnter(Isolate* isolate, Address address,
 +                            v8::ExceptionContext type, const void* raw) {
-+  if (!v8_flags.trace_native_detail || !raw) return 0;
++  if (!v8_flags.trace_native_detail || !raw || !NativeTracingEnabled()) return 0;
 +  if (DetailFilter().active) {
 +  std::u16string filter_name;
 +  if (type == v8::ExceptionContext::kOperation || type == v8::ExceptionContext::kConstructor) {
@@ -2165,7 +2501,7 @@
 +uint64_t NativeArgumentsEnter(Isolate* isolate, const char* name, int count,
 +                              const std::function<Tagged<Object>(int)>& argument,
 +                              bool receiver) {
-+  if (!v8_flags.trace_native_detail || std::strncmp(name, "Runtime_Trace", 13) == 0) return 0;
++  if (!v8_flags.trace_native_detail || std::strncmp(name, "Runtime_Trace", 13) == 0 || !NativeTracingEnabled()) return 0;
 +  if (DetailFilter().active) {
 +  std::u16string filter_name;
 +  for (const unsigned char* ch = reinterpret_cast<const unsigned char*>(name); *ch; ++ch) filter_name.push_back(*ch);
@@ -2201,7 +2537,7 @@
 +#endif
 --- /dev/null
 +++ b/src/runtime/v8trace-detail.h
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,68 @@
 +#ifndef V8_RUNTIME_V8TRACE_DETAIL_H_
 +#define V8_RUNTIME_V8TRACE_DETAIL_H_
 +
@@ -2209,6 +2545,7 @@
 +#include <cstdint>
 +#include <iosfwd>
 +#include <optional>
++#include "src/flags/flags.h"
 +#include "src/runtime/v8trace-causality.h"
 +#include "include/v8-exception.h"
 +#include "src/objects/objects.h"
@@ -2222,6 +2559,7 @@
 +void DetailEvent(Isolate*, const char*, const std::function<void(std::ostream&)>&,
 +                 std::optional<CausalContext> = std::nullopt);
 +void DetailValue(std::ostream&, Isolate*, Tagged<Object>);
++void DetailIsolateDispose(Isolate*);
 +void JsCall(Isolate*, bool, Tagged<Object>);
 +void JsException(Isolate*, Tagged<Object>);
 +void JsInstruction(Isolate*, UnoptimizedJSFrame*, interpreter::BytecodeArrayIterator&,
@@ -2245,15 +2583,20 @@
 +  template <typename Arguments>
 +  NativeArgumentsScope(Isolate* isolate, const char* name, Arguments& args,
 +                       bool receiver = false)
-+      : isolate_(isolate), id_(NativeArgumentsEnter(isolate, name, args.length(),
-+                  [&](int index) { return args[index]; }, receiver)) {}
++      : isolate_(isolate),
++        id_(V8_UNLIKELY(v8_flags.trace_native_detail)
++                ? NativeArgumentsEnter(isolate, name, args.length(),
++                                       [&](int index) { return args[index]; }, receiver)
++                : 0) {}
 +  template <typename T>
 +  T Return(T value) {
-+    if constexpr (requires { value.x; value.y; }) {
-+      NativeArgumentsExit(isolate_, id_, Tagged<Object>(value.x),
-+                          Tagged<Object>(value.y), true);
-+    } else {
-+      NativeArgumentsExit(isolate_, id_, value, value, false);
++    if (V8_UNLIKELY(id_ != 0)) {
++      if constexpr (requires { value.x; value.y; }) {
++        NativeArgumentsExit(isolate_, id_, Tagged<Object>(value.x),
++                            Tagged<Object>(value.y), true);
++      } else {
++        NativeArgumentsExit(isolate_, id_, value, value, false);
++      }
 +    }
 +    return value;
 +  }
@@ -2261,11 +2604,11 @@
 +  Isolate* isolate_;
 +  uint64_t id_;
 +};
-+}  // namespace v8::internal::v8trace
++}
 +#endif
 --- /dev/null
 +++ b/src/runtime/v8trace-env-inl.h
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,468 @@
 +#ifndef V8_RUNTIME_V8TRACE_ENV_INL_H_
 +#define V8_RUNTIME_V8TRACE_ENV_INL_H_
 +#include <map>
@@ -2326,13 +2669,40 @@
 +  auto* result = value.get(); registry.realms.push_back(std::move(value)); registry.cache.emplace(context->address(), result); return result;
 +}
 +inline const DetailFilterConfig& Filter() { static const auto value = ParseDetailFilter(v8_flags.trace_env_filter); return value; }
-+inline bool Selected(Isolate* isolate) {
++inline bool SelectedSource(const FilterSource& source) {
 +  const auto& filter = Filter(); if (!filter.active) return true;
 +  if (!filter.valid) return false;
-+  const auto& source = CurrentSource(isolate);
 +  if (!source.known) return filter.unknown;
 +  if (filter.exclude_internal && (source.url.starts_with(u"v8trace:") || source.url.starts_with(u"chrome:") || source.url.starts_with(u"devtools:") || source.url.starts_with(u"chrome-extension:") || source.url.starts_with(u"extensions::") || source.url.starts_with(u"v8/"))) return false;
 +  return !FilterAny(source.url, filter.scripts_exclude, true) && (filter.scripts_include.empty() || FilterAny(source.url, filter.scripts_include, true));
++}
++inline bool Selected(Isolate* isolate) { return SelectedSource(CurrentSource(isolate)); }
++struct EnvScript { bool selected = true; FilterSource source; };
++struct EnvScriptCache { uint32_t gc_epoch = UINT32_MAX; std::unordered_map<uintptr_t, EnvScript> entries; };
++inline auto& ScriptCaches() {
++  static thread_local std::unordered_map<Isolate*, EnvScriptCache> caches;
++  return caches;
++}
++inline EnvScriptCache& Scripts(Isolate* isolate) {
++  auto& cache = ScriptCaches()[isolate];
++  auto epoch = isolate->heap()->gc_count().value();
++  if (cache.gc_epoch != epoch) { cache.gc_epoch = epoch; cache.entries.clear(); }
++  return cache;
++}
++inline EnvScript* FindScript(Isolate* isolate, Address value) {
++  auto& cache = Scripts(isolate);
++  auto found = cache.entries.find(static_cast<uintptr_t>(value));
++  return found == cache.entries.end() ? nullptr : &found->second;
++}
++inline EnvScript& ResolveScript(Isolate* isolate, Address value, Tagged<JSFunction> function) {
++  auto& cache = Scripts(isolate);
++  EnvScript entry;
++  entry.source = FunctionSource(isolate, function);
++  entry.selected = SelectedSource(entry.source);
++  if (cache.entries.size() >= 65536) cache.entries.clear();
++  auto& slot = cache.entries[static_cast<uintptr_t>(value)];
++  slot = std::move(entry);
++  return slot;
 +}
 +inline bool Enabled() {
 +  if (!v8_flags.trace_env || !Session().accepting.load(std::memory_order_acquire)) return false;
@@ -2376,12 +2746,43 @@
 +  for(const auto& property:properties){if(!IsString(property.key))continue;if(comma)out<<',';comma=true;JsonString(out,Cast<String>(property.key));out<<':';Value(out,isolate,property.value);}
 +  out<<'}';
 +}
++inline std::atomic<uintptr_t>& GlobalPendingCount() {
++  static std::atomic<uintptr_t> count{0};
++  return count;
++}
 +struct Pending { uint64_t id, epoch; int offset; bool mutation; std::string exception; BuiltinQuery query = BuiltinQuery::kNone; int continuation = -1, after_short_star = -1; };
-+struct ThreadState { uint64_t epoch = 0, sequence = 0, next_id = 0; bool configured = false; std::unordered_map<Isolate*, std::map<Address, Pending>> pending; std::unordered_set<Isolate*> reconcile; };
++struct ThreadState {
++  uint64_t epoch = 0, sequence = 0, next_id = 0;
++  bool configured = false;
++  size_t published_active = 0;
++  std::unordered_map<Isolate*, std::map<Address, Pending>> pending;
++  std::unordered_set<Isolate*> reconcile;
++  ~ThreadState() {
++    if (published_active) GlobalPendingCount().fetch_sub(published_active, std::memory_order_release);
++  }
++};
++inline void SyncPendingCount(ThreadState& state) {
++  size_t current = state.reconcile.size();
++  for (const auto& [iso, map] : state.pending) current += map.size();
++  if (current != state.published_active) {
++    if (current > state.published_active)
++      GlobalPendingCount().fetch_add(current - state.published_active, std::memory_order_release);
++    else
++      GlobalPendingCount().fetch_sub(state.published_active - current, std::memory_order_release);
++    state.published_active = current;
++  }
++}
 +inline ThreadState& State() {
 +  static thread_local ThreadState state;
 +  auto epoch = Session().epoch.load(std::memory_order_acquire);
-+  if (state.epoch != epoch) { state.epoch = epoch; state.sequence = 0; state.configured = false; state.pending.clear(); state.reconcile.clear(); }
++  if (state.epoch != epoch) {
++    state.epoch = epoch;
++    state.sequence = 0;
++    state.configured = false;
++    state.pending.clear();
++    state.reconcile.clear();
++    SyncPendingCount(state);
++  }
 +  return state;
 +}
 +inline void Emit(Isolate* isolate, const char* phase, const std::function<void(std::ostream&)>& body) {
@@ -2391,13 +2792,13 @@
 +  TRACE_EVENT_INSTANT(TRACE_DISABLED_BY_DEFAULT("v8.envprobe"), "V8TraceEnv", [&](perfetto::EventContext context) {
 +    HandleScope handles(isolate);
 +    DisallowGarbageCollection no_gc; auto& state = State(); auto* realm = CurrentRealm(isolate);
-+    std::ostringstream out; out.imbue(std::locale::classic());
-+    out << "{\"protocol\":\"v8trace/env/1\",\"phase\":\"" << phase << "\",\"producerSeq\":" << ++state.sequence
-+        << ",\"producerId\":\"" << producer->producer_id << "\",\"epoch\":" << producer->epoch
-+        << ",\"isolateId\":\"" << std::hex << isolate->debug()->IsolateId() << std::dec << "\",\"realmId\":" << (realm ? realm->id : 0)
-+        << ",\"gcEpoch\":" << isolate->heap()->gc_count().value() << ",\"identityUnchanged\":true";
++    std::ostringstream out;
++    out << "{\"protocol\":\"v8trace/env/1\",\"phase\":\"" << phase << "\",\"producerSeq\":" << v8trace_json::Number(++state.sequence)
++        << ",\"producerId\":\"" << producer->producer_id << "\",\"epoch\":" << v8trace_json::Number(producer->epoch)
++        << ",\"isolateId\":\"" << v8trace_json::Hex(isolate->debug()->IsolateId()) << "\",\"realmId\":" << v8trace_json::Number(realm ? realm->id : uint64_t{0})
++        << ",\"gcEpoch\":" << v8trace_json::Number(isolate->heap()->gc_count().value()) << ",\"identityUnchanged\":true";
 +    const auto& source = CurrentSource(isolate);
-+    out << ",\"source\":{\"known\":" << (source.known ? "true" : "false") << ",\"scriptId\":" << source.script_id << ",\"functionStart\":" << source.function_start << ",\"url\":" << source.url_json << '}';
++    out << ",\"source\":{\"known\":" << (source.known ? "true" : "false") << ",\"scriptId\":" << v8trace_json::Number(source.script_id) << ",\"functionStart\":" << v8trace_json::Number(source.function_start) << ",\"url\":" << source.url_json << '}';
 +    body(out); out << '}'; context.AddDebugAnnotation("record", out.str()); producer->emitted.fetch_add(1, std::memory_order_relaxed);
 +  });
 +#endif
@@ -2409,7 +2810,7 @@
 +      else if(operation.query!=env_probe::BuiltinQuery::kNone){bool present=accumulator==ReadOnlyRoots(isolate).true_value();out<<",\"outcome\":\""<<(present?"present":"absent")<<"\",\"booleanResult\":"<<(present?"true":"false");}
 +  });
 +}
-+inline void Configure(Isolate* isolate) {
++inline void Configure(Isolate* isolate, bool selected) {
 +  auto& state = State();
 +  if (!state.configured) {
 +    Emit(isolate, "configuration", [&](std::ostream& out) {
@@ -2419,19 +2820,20 @@
 +          << ",\"coverage\":\"interpreted-host-properties-and-native-reflection\",\"invokesUserCode\":false";
 +    }); state.configured = true;
 +  }
-+  if (!Selected(isolate)) return;
++  if (!selected) return;
 +  auto* realm = CurrentRealm(isolate);
 +  if (realm && v8_flags.trace_env_inventory && realm->inventory_epoch != state.epoch) {
 +    realm->inventory_epoch = state.epoch;
 +    Emit(isolate, "inventory", [&](std::ostream& out) { EnvGlobalInventory(out, isolate, v8_flags.trace_env_inventory_properties); });
 +  }
 +}
-+inline bool Admit(Isolate* isolate) {
++inline bool Admit(Isolate* isolate, bool selected) {
 +  if (!Enabled()) return false;
 +  auto producer = Producer(); producer->attempted.fetch_add(1, std::memory_order_relaxed);
-+  bool selected = Selected(isolate); (selected ? producer->selected : producer->filtered).fetch_add(1, std::memory_order_relaxed);
-+  Configure(isolate); return selected;
++  (selected ? producer->selected : producer->filtered).fetch_add(1, std::memory_order_relaxed);
++  Configure(isolate, selected); return selected;
 +}
++inline bool Admit(Isolate* isolate) { return Admit(isolate, Selected(isolate)); }
 +inline const char* Presence(Isolate* isolate, Tagged<Object> receiver, Tagged<Object> key) {
 +  if (!IsSymbol(key) && !IsInternalizedString(key)) return "unknown-key-coercion";
 +  if (IsString(key)) { uint32_t index; if (Cast<String>(key)->AsArrayIndex(&index)) return "unknown-indexed-storage"; }
@@ -2483,25 +2885,41 @@
 +}
 +}
 +void EnvSessionStart(uint32_t instance) {
++  BumpFastSkipGen();
 +  bool enabled = false; TRACE_EVENT_CATEGORY_GROUP_ENABLED(TRACE_DISABLED_BY_DEFAULT("v8.envprobe"), &enabled);
 +  if (!v8_flags.trace_env || !enabled) return;
 +  auto& owner = env_probe::TraceOwner(); std::lock_guard<std::mutex> lock(owner.mutex);
 +  if (owner.instance != -1) return; owner.instance = instance; env_probe::Session().Start();
 +}
 +void EnvSessionStop(uint32_t instance) {
++  BumpFastSkipGen();
 +  auto& owner = env_probe::TraceOwner(); std::lock_guard<std::mutex> lock(owner.mutex);
 +  if (owner.instance == instance) { env_probe::Stop(); owner.instance = -1; }
 +}
 +void EnvSessionShutdown() {
++  BumpFastSkipGen();
 +  auto& owner = env_probe::TraceOwner(); std::lock_guard<std::mutex> lock(owner.mutex);
 +  if (owner.instance != -1) { env_probe::Stop(); owner.instance = -1; }
 +}
-+void EnvIsolateDispose(Isolate* isolate) { env_probe::Registries().erase(isolate); env_probe::State().pending.erase(isolate); }
++void EnvIsolateDispose(Isolate* isolate) {
++  BumpFastSkipGen();
++  env_probe::Registries().erase(isolate);
++  env_probe::ScriptCaches().erase(isolate);
++  auto& state = env_probe::State();
++  state.pending.erase(isolate);
++  state.reconcile.erase(isolate);
++  env_probe::SyncPendingCount(state);
++}
 +void EnvException(Isolate* isolate, Tagged<Object> exception) {
 +  if (!env_probe::Enabled()) return;
 +  std::ostringstream out; Value(out, isolate, exception);
-+  env_probe::State().reconcile.insert(isolate);
-+  for (auto& [frame, pending] : env_probe::State().pending[isolate]) pending.exception = out.str();
++  auto& state = env_probe::State();
++  state.reconcile.insert(isolate);
++  auto found = state.pending.find(isolate);
++  if (found != state.pending.end()) {
++    for (auto& [frame, pending] : found->second) pending.exception = out.str();
++  }
++  env_probe::SyncPendingCount(state);
 +}
 +uint64_t EnvQueryEnter(LookupIterator* it, const char* operation, bool mutation) {
 +  if (!v8_flags.trace_env || (mutation ? !v8_flags.trace_env_mutations : (!v8_flags.trace_env_interfaces && !v8_flags.trace_env_absent))) return 0;
@@ -2536,11 +2954,69 @@
 +    env_probe::Descriptor(out, isolate, outcome > 0 ? descriptor : nullptr);
 +  });
 +}
++namespace fast_skip {
++struct alignas(2 * sizeof(uintptr_t)) Slot {
++  std::atomic<uintptr_t> ptr{0};
++  std::atomic<uintptr_t> gen{0};
++};
++static_assert(sizeof(Slot) == 2 * sizeof(uintptr_t));
++inline Slot* Table() {
++  static Slot table[65536];
++  return table;
++}
++inline std::atomic<uintptr_t>& Gen() {
++  static std::atomic<uintptr_t> gen{1};
++  return gen;
++}
++}
++void* FastSkipTableAddress() { return fast_skip::Table(); }
++void* FastSkipGenAddress() { return &fast_skip::Gen(); }
++void* EnvPendingCountAddress() { return &env_probe::GlobalPendingCount(); }
++void BumpFastSkipGen() {
++  auto next = fast_skip::Gen().fetch_add(1, std::memory_order_acq_rel) + 1;
++  if ((next << 1) == 0) fast_skip::Gen().fetch_add(1, std::memory_order_acq_rel);
++}
++inline uintptr_t ReadFastSkipGen() {
++  return fast_skip::Gen().load(std::memory_order_acquire);
++}
++inline void RecordFastSkip(uintptr_t raw_ptr, uintptr_t observed_gen) {
++  const uintptr_t even_gen = observed_gen << 1;
++  if (even_gen == 0 || fast_skip::Gen().load(std::memory_order_acquire) != observed_gen) return;
++  size_t index = ((raw_ptr >> 4) + (raw_ptr >> 19)) & 65535u;
++  auto& slot = fast_skip::Table()[index];
++  slot.gen.store(1, std::memory_order_release);
++  std::atomic_thread_fence(std::memory_order_seq_cst);
++  slot.ptr.store(raw_ptr, std::memory_order_release);
++  if (fast_skip::Gen().load(std::memory_order_acquire) == observed_gen) {
++    slot.gen.store(even_gen, std::memory_order_release);
++  }
++}
++bool EnvScriptAllowed(Isolate* isolate, Tagged<Object> value) {
++  if (!env_probe::Enabled()) return false;
++  auto* script = env_probe::FindScript(isolate, value.ptr());
++  return script == nullptr || script->selected;
++}
++inline bool EnvScriptDefinitelyRejected(Isolate* isolate, Tagged<Object> value) {
++  if (!v8_flags.trace_env) return false;
++  auto* script = env_probe::FindScript(isolate, value.ptr());
++  if (script == nullptr) {
++    DisallowGarbageCollection no_gc;
++    JavaScriptStackFrameIterator it(isolate);
++    if (!it.done() && it.frame()->is_interpreted()) {
++      auto* frame = reinterpret_cast<UnoptimizedJSFrame*>(it.frame());
++      if (frame->GetBytecodeArray().ptr() == value.ptr()) {
++        script = &env_probe::ResolveScript(isolate, value.ptr(), frame->function());
++      }
++    }
++  }
++  return script != nullptr && !script->selected;
++}
 +void EnvInstruction(Isolate* isolate, UnoptimizedJSFrame* frame, interpreter::BytecodeArrayIterator& iterator, int offset, Tagged<Object> accumulator, bool entry) {
 +  using interpreter::Bytecode;
 +  if (!env_probe::Enabled() || (iterator.current_operand_scale() != interpreter::OperandScale::kSingle && offset == iterator.current_offset())) return;
-+  auto& pending = env_probe::State().pending[isolate];
-+  if (entry && env_probe::State().reconcile.erase(isolate)) {
++  auto& state = env_probe::State();
++  auto& pending = state.pending[isolate];
++  if (entry && state.reconcile.erase(isolate)) {
 +    std::unordered_set<Address> alive;
 +    for (JavaScriptStackFrameIterator it(isolate); !it.done(); it.Advance()) alive.insert(it.frame()->fp());
 +    for (auto it = pending.begin(); it != pending.end();) {
@@ -2548,20 +3024,29 @@
 +      auto old = it->second; it = pending.erase(it);
 +      env_probe::Emit(isolate, "property-interrupted", [&](std::ostream& out) { out << ",\"operationId\":\"" << old.id << "\",\"boundary\":\"native-frame-unwind\",\"exceptionObserved\":" << (old.exception.empty() ? "null" : old.exception); });
 +    }
++    env_probe::SyncPendingCount(state);
 +  }
 +  if (!entry) {
 +    auto found = pending.find(frame->fp()); if (found == pending.end() || found->second.offset != iterator.current_offset()) return;
 +    auto operation = found->second; pending.erase(found);
++    env_probe::SyncPendingCount(state);
 +    env_probe::Complete(isolate,operation,accumulator,"instruction-exit"); return;
 +  }
++  bool erased_any = false;
 +  for (auto it = pending.begin(); it != pending.end();) {
 +    if (it->first != frame->fp()) { ++it; continue; }
-+    auto old = it->second; it = pending.erase(it);
++    auto old = it->second; it = pending.erase(it); erased_any = true;
 +    if(old.exception.empty()&&(iterator.current_offset()==old.continuation||iterator.current_offset()==old.after_short_star)){
 +      env_probe::Complete(isolate,old,accumulator,"same-frame-normal-continuation");continue;
 +    }
 +    env_probe::Emit(isolate, "property-interrupted", [&](std::ostream& out) { out << ",\"operationId\":\"" << old.id << "\",\"boundary\":\"next-instruction-without-normal-exit\",\"exceptionObserved\":" << (old.exception.empty() ? "null" : old.exception); });
 +  }
++  if (erased_any) env_probe::SyncPendingCount(state);
++  auto bytecode_key = (*iterator.bytecode_array()).ptr();
++  auto* script = env_probe::FindScript(isolate, bytecode_key);
++  if (script == nullptr) script = &env_probe::ResolveScript(isolate, bytecode_key, frame->function());
++  env_probe::Configure(isolate, script->selected);
++  if (!script->selected) return;
 +  auto bytecode = iterator.current_bytecode(); Tagged<Object> receiver, key; bool mutation = false; const char* operation = nullptr; env_probe::BuiltinQuery query=env_probe::BuiltinQuery::kNone;uint32_t argc=0;
 +  auto reg = [&](int index) { return frame->ReadInterpreterRegister(iterator.GetRegisterOperand(index).index()); };
 +  auto constant = [&](int index) { return iterator.GetConstantAtIndex(iterator.GetConstantPoolIndexOperand(index)); };
@@ -2575,13 +3060,14 @@
 +    case Bytecode::kSetKeyedProperty: case Bytecode::kDefineKeyedOwnProperty: receiver = reg(0); key = reg(1); operation = "set-keyed"; mutation = true; break;
 +    case Bytecode::kDeletePropertyStrict: case Bytecode::kDeletePropertySloppy: receiver = reg(0); key = accumulator; operation = "delete"; mutation = true; break;
 +    case Bytecode::kTestIn: receiver = reg(0); key = accumulator; operation = "in"; break;
-+    default: if(env_probe::BuiltinCall(frame,iterator,isolate,receiver,key,operation,query,argc))break;if (v8_flags.trace_env_inventory) env_probe::Configure(isolate); return;
++    default: if(env_probe::BuiltinCall(frame,iterator,isolate,receiver,key,operation,query,argc))break; return;
 +  }
 +  if (mutation ? !v8_flags.trace_env_mutations : (!v8_flags.trace_env_interfaces && !v8_flags.trace_env_absent)) return;
-+  if (!EnvHost(receiver) || !env_probe::Admit(isolate)) return;
-+  uint64_t id = ++env_probe::State().next_id;env_probe::Pending observation{id, env_probe::State().epoch, iterator.current_offset(), mutation, {}, query};
++  if (!EnvHost(receiver) || !env_probe::Admit(isolate, script->selected)) return;
++  uint64_t id = ++state.next_id;env_probe::Pending observation{id, state.epoch, iterator.current_offset(), mutation, {}, query};
 +  {observation.continuation=iterator.next_offset();observation.after_short_star=observation.continuation;auto bytes=iterator.bytecode_array();if(observation.continuation<bytes->length()&&interpreter::Bytecodes::IsShortStar(static_cast<Bytecode>(bytes->get(observation.continuation))))++observation.after_short_star;}
 +  pending.emplace(frame->fp(),std::move(observation));
++  env_probe::SyncPendingCount(state);
 +  env_probe::Emit(isolate, "property-entry", [&](std::ostream& out) {
 +    out << ",\"operationId\":\"" << id << "\",\"operation\":\"" << operation << "\",\"instructionOffset\":" << iterator.current_offset() << ",\"receiver\":"; Value(out, isolate, receiver);
 +    out << ",\"key\":"; Value(out, isolate, key);
@@ -2736,7 +3222,7 @@
 +#endif
 --- /dev/null
 +++ b/src/runtime/v8trace-env.h
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,30 @@
 +#ifndef V8_RUNTIME_V8TRACE_ENV_H_
 +#define V8_RUNTIME_V8TRACE_ENV_H_
 +#include <cstdint>
@@ -2753,11 +3239,17 @@
 +void EnvSessionShutdown();
 +void EnvIsolateDispose(Isolate*);
 +void EnvInstruction(Isolate*, UnoptimizedJSFrame*, interpreter::BytecodeArrayIterator&, int, Tagged<Object>, bool);
++bool EnvScriptAllowed(Isolate*, Tagged<Object>);
 +void EnvException(Isolate*, Tagged<Object>);
 +uint64_t EnvValueEnter(Isolate*, Tagged<Object>, Tagged<Object>, const char*, bool, Tagged<Object>, PropertyDescriptor* = nullptr);
 +void EnvValueExit(Isolate*, uint64_t, int, PropertyDescriptor* = nullptr);
 +uint64_t EnvQueryEnter(LookupIterator*, const char*, bool = false);
 +void EnvQueryExit(LookupIterator*, uint64_t, int, PropertyDescriptor* = nullptr);
++V8_EXPORT_PRIVATE void* FastSkipTableAddress();
++V8_EXPORT_PRIVATE void* FastSkipGenAddress();
++V8_EXPORT_PRIVATE void* EnvPendingCountAddress();
++V8_EXPORT_PRIVATE void BumpFastSkipGen();
++struct FastSkipGcScope { FastSkipGcScope() { BumpFastSkipGen(); } ~FastSkipGcScope() { BumpFastSkipGen(); } };
 +}
 +}
 +#endif
@@ -3020,12 +3512,15 @@
 +#endif
 --- /dev/null
 +++ b/src/runtime/v8trace-object-values.h
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,298 @@
 +#ifndef V8_RUNTIME_V8TRACE_OBJECT_VALUES_H_
 +#define V8_RUNTIME_V8TRACE_OBJECT_VALUES_H_
 +
 +#include <algorithm>
 +#include <cstdlib>
++#include <fstream>
++#include <iterator>
++#include <string>
 +#include <string_view>
 +#include "src/objects/dictionary-inl.h"
 +#include "src/objects/js-array-inl.h"
@@ -3037,14 +3532,28 @@
 +
 +#ifdef V8_OS_WIN
 +extern "C" __declspec(dllimport) wchar_t* __stdcall GetCommandLineW();
++#elif defined(__APPLE__)
++#include <crt_externs.h>
 +#endif
 +
 +namespace v8::internal::v8trace {
 +
 +struct ObjectObservationConfig {
 +  uint32_t depth, nodes, properties;
-+  static uint32_t Read(const char* name, const wchar_t* flag, uint32_t maximum) {
++  static uint32_t ParseBoundedUint(std::string_view text, uint32_t maximum) {
++    if (text.empty()) return 0;
++    uint32_t number = 0;
++    for (char ch : text) {
++      if (ch < '0' || ch > '9') return 0;
++      uint32_t digit = static_cast<uint32_t>(ch - '0');
++      if (digit > maximum || number > (maximum - digit) / 10) return 0;
++      number = number * 10 + digit;
++    }
++    return number;
++  }
++  static uint32_t Read(const char* name, const char* ascii_flag, const wchar_t* flag, uint32_t maximum) {
 +#ifdef V8_OS_WIN
++    (void)ascii_flag;
 +    std::wstring_view command(GetCommandLineW()), token(flag);
 +    size_t position = command.find(token);
 +    while (position != std::wstring_view::npos) {
@@ -3061,13 +3570,36 @@
 +      }
 +      position = command.find(token, position + token.size());
 +    }
-+    return 0;
++    const char* env_value = std::getenv(name);
++    return env_value && *env_value ? ParseBoundedUint(env_value, maximum) : 0;
 +#else
++    (void)flag;
++    const std::string_view prefix(ascii_flag);
++#if defined(__APPLE__)
++    int* argc_ptr = _NSGetArgc();
++    char*** argv_ptr = _NSGetArgv();
++    if (argc_ptr && argv_ptr && *argv_ptr) {
++      for (int i = 0; i < *argc_ptr; ++i) {
++        if (!(*argv_ptr)[i]) continue;
++        std::string_view arg((*argv_ptr)[i]);
++        if (arg.starts_with(prefix)) return ParseBoundedUint(arg.substr(prefix.size()), maximum);
++      }
++    }
++#elif defined(__linux__)
++    std::ifstream cmdline("/proc/self/cmdline", std::ios::binary);
++    if (cmdline) {
++      std::string raw((std::istreambuf_iterator<char>(cmdline)), std::istreambuf_iterator<char>());
++      for (size_t pos = 0; pos < raw.size();) {
++        size_t end = raw.find('\0', pos);
++        if (end == std::string::npos) end = raw.size();
++        std::string_view arg(raw.data() + pos, end - pos);
++        if (arg.starts_with(prefix)) return ParseBoundedUint(arg.substr(prefix.size()), maximum);
++        pos = end + 1;
++      }
++    }
++#endif
 +    const char* value = std::getenv(name);
-+    if (!value || !*value) return 0;
-+    char* end = nullptr;
-+    unsigned long number = std::strtoul(value, &end, 10);
-+    return *end || number > maximum ? 0 : static_cast<uint32_t>(number);
++    return value && *value ? ParseBoundedUint(value, maximum) : 0;
 +#endif
 +  }
 +  bool enabled() const { return depth && nodes && properties; }
@@ -3075,18 +3607,18 @@
 +
 +inline const ObjectObservationConfig& ObservationConfig() {
 +  static const ObjectObservationConfig config = {
-+      ObjectObservationConfig::Read("V8_TRACE_OBJECT_DEPTH", L"--v8-trace-object-depth=", 8),
-+      ObjectObservationConfig::Read("V8_TRACE_OBJECT_NODES", L"--v8-trace-object-nodes=", 4096),
-+      ObjectObservationConfig::Read("V8_TRACE_OBJECT_PROPERTIES", L"--v8-trace-object-properties=", 65536)};
++      ObjectObservationConfig::Read("V8_TRACE_OBJECT_DEPTH", "--v8-trace-object-depth=", L"--v8-trace-object-depth=", 8),
++      ObjectObservationConfig::Read("V8_TRACE_OBJECT_NODES", "--v8-trace-object-nodes=", L"--v8-trace-object-nodes=", 4096),
++      ObjectObservationConfig::Read("V8_TRACE_OBJECT_PROPERTIES", "--v8-trace-object-properties=", L"--v8-trace-object-properties=", 65536)};
 +  return config;
 +}
 +
 +inline void ObservationConfigJson(std::ostream& out) {
 +  const auto& config = ObservationConfig();
 +  out << "{\"schema\":\"v8trace/objects/1\",\"enabled\":"
-+      << (config.enabled() ? "true" : "false") << ",\"depth\":" << config.depth
-+      << ",\"nodes\":" << config.nodes << ",\"properties\":" << config.properties
-+      << ",\"scanLimit\":" << config.properties * 16
++      << (config.enabled() ? "true" : "false") << ",\"depth\":" << v8trace_json::Number(config.depth)
++      << ",\"nodes\":" << v8trace_json::Number(config.nodes) << ",\"properties\":" << v8trace_json::Number(config.properties)
++      << ",\"scanLimit\":" << v8trace_json::Number(config.properties * 16)
 +      << ",\"invokesGetters\":false,\"invokesProxyTraps\":false}";
 +}
 +
@@ -3281,7 +3813,7 @@
 +#endif
 --- /dev/null
 +++ b/src/runtime/v8trace-opcode.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,41 @@
 +#ifndef V8_RUNTIME_V8TRACE_OPCODE_H_
 +#define V8_RUNTIME_V8TRACE_OPCODE_H_
 +#include "src/runtime/v8trace-values.h"
@@ -3313,7 +3845,6 @@
 +      for (int n = 0; n < Bytecodes::NumberOfOperands(opcode); ++n)
 +        if (Bytecodes::GetOperandType(opcode, n) == interpreter::OperandType::kEmbeddedFeedback &&
 +            Bytecodes::GetOperandOffset(opcode, n, scale) == i) feedback = true;
-+      // Embedded feedback changes during execution; raw Opcode bytes stay intact.
 +      hash.Add(feedback ? 0 : bytes->get(offset + i));
 +    }
 +    offset += size;
@@ -3323,6 +3854,88 @@
 +inline void Record(Isolate*, UnoptimizedJSFrame*, Handle<BytecodeArray>,
 +                   interpreter::BytecodeArrayIterator&, int, Handle<Object>, bool) {}
 +}
++#endif
+--- /dev/null
++++ b/src/runtime/v8trace-script-intern-cache.h
+@@ -0,0 +1,79 @@
++#ifndef V8TRACE_SCRIPT_INTERN_CACHE_H_
++#define V8TRACE_SCRIPT_INTERN_CACHE_H_
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <limits>
++#include <map>
++#include <string>
++#include <type_traits>
++#include <unordered_map>
++#include <utility>
++
++namespace v8trace_script_intern {
++
++struct PairHash {
++  static std::uint64_t Mix(std::uint64_t x) noexcept {
++    x += 0x9e3779b97f4a7c15ULL;
++    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++    return x ^ (x >> 31);
++  }
++  std::size_t operator()(const std::pair<std::string, std::size_t>& key) const noexcept {
++    std::uint64_t h = 0xcbf29ce484222325ULL;
++    for (unsigned char byte : key.first) {
++      h ^= byte;
++      h *= 0x100000001b3ULL;
++    }
++    return static_cast<std::size_t>(Mix(h ^ Mix(static_cast<std::uint64_t>(key.second))));
++  }
++};
++
++struct CacheTraits {
++  static constexpr std::size_t kCapacity = 256;
++
++  template <typename Key>
++  class Index {
++   public:
++    bool LookUpOrInsert(std::size_t* iid, const Key& key) {
++      if (clock_ == std::numeric_limits<std::size_t>::max())
++        std::abort();
++      const auto used = ++clock_;
++      auto found = values_.find(key);
++      if (found != values_.end()) {
++        found->second.last_used = used;
++        *iid = found->second.iid;
++        return true;
++      }
++      if (next_ == std::numeric_limits<std::size_t>::max())
++        std::abort();
++      if (values_.size() == kCapacity) {
++        auto oldest = std::min_element(values_.begin(), values_.end(),
++            [](const auto& left, const auto& right) {
++              return left.second.last_used < right.second.last_used;
++            });
++        values_.erase(oldest);
++      }
++      *iid = ++next_;
++      values_.emplace(key, Entry{*iid, used});
++      return false;
++    }
++
++   private:
++    struct Entry { std::size_t iid, last_used; };
++    using FastKey = std::pair<std::string, std::size_t>;
++    using Storage = std::conditional_t<
++        std::is_same_v<Key, FastKey>,
++        std::unordered_map<Key, Entry, PairHash>,
++        std::map<Key, Entry>>;
++    Storage values_;
++    std::size_t next_ = 0;
++    std::size_t clock_ = 0;
++  };
++};
++
++}
++
 +#endif
 --- /dev/null
 +++ b/src/runtime/v8trace-sha256.h
@@ -3462,15 +4075,70 @@
 +#endif
 --- /dev/null
 +++ b/src/runtime/v8trace-vmp-inl.h
-@@ -0,0 +1,10 @@
+@@ -0,0 +1,12 @@
 +#ifndef V8_RUNTIME_V8TRACE_VMP_INL_H_
 +#define V8_RUNTIME_V8TRACE_VMP_INL_H_
 +#include "src/runtime/v8trace-aux.h"
 +namespace v8::internal::v8trace {
 +bool VmpConfigValid() { return false; }
++inline bool VmpBytecodeAllowed(Isolate*, Tagged<Object>) { return false; }
++inline bool VmpBytecodeDefinitelyRejected(Isolate*, Tagged<Object>) { return true; }
 +void VmpInstruction(Isolate*, UnoptimizedJSFrame*, interpreter::BytecodeArrayIterator&, int, Tagged<Object>, bool) {}
 +void VmpException(Isolate*, Tagged<Object>) {}
 +void VmpIsolateDispose(Isolate*) {}
++}
++#endif
+--- /dev/null
++++ b/src/runtime/v8trace-wire-string-table.h
+@@ -0,0 +1,50 @@
++#ifndef V8TRACE_WIRE_STRING_TABLE_H_
++#define V8TRACE_WIRE_STRING_TABLE_H_
++
++#include <string>
++#include <string_view>
++#include <utility>
++#include "v8trace-sha256.h"
++#include "v8trace-script-intern-cache.h"
++#include "perfetto/tracing/event_context.h"
++#include "perfetto/tracing/internal/track_event_interned_fields.h"
++#include "perfetto/tracing/track_event_interned_data_index.h"
++#include "protos/perfetto/trace/interned_data/interned_data.pbzero.h"
++#include "protos/perfetto/trace/profiling/profile_common.pbzero.h"
++
++namespace v8trace_wire {
++
++struct StringInternedData
++    : perfetto::TrackEventInternedDataIndex<StringInternedData,
++          perfetto::protos::pbzero::InternedData::kDebugAnnotationStringValuesFieldNumber,
++          std::pair<std::string, std::size_t>, v8trace_script_intern::CacheTraits> {
++  static void Add(perfetto::protos::pbzero::InternedData* data, std::size_t iid,
++                  const std::pair<std::string, std::size_t>&, std::string_view source) {
++    auto* value = data->add_debug_annotation_string_values();
++    value->set_iid(iid);
++    value->set_str(reinterpret_cast<const uint8_t*>(source.data()), source.size());
++  }
++};
++
++inline void StringAnnotation(perfetto::EventContext& context, const char* name,
++                             std::string_view value) {
++  std::string key;
++  if (value.size() <= 4096) {
++    key.reserve(value.size() + 1);
++    key.push_back('v');
++    key.append(value.data(), value.size());
++  } else {
++    v8trace_sha256::Hash hash;
++    for (unsigned char byte : value) hash.Add(byte);
++    key = hash.Finish();
++  }
++  const auto iid = StringInternedData::Get(
++      &context, std::make_pair(std::move(key), value.size()), value);
++  const auto name_iid = perfetto::internal::InternedDebugAnnotationName::Get(&context, name);
++  auto* annotation = context.event()->add_debug_annotations();
++  annotation->set_name_iid(name_iid);
++  annotation->set_string_value_iid(iid);
++}
++
 +}
 +#endif
 --- /dev/null
@@ -3776,107 +4444,3 @@
    return result;
  }
  
-
---- /dev/null
-+++ b/src/runtime/v8trace-arm64.inc
-@@ -0,0 +1,64 @@
-+void GenerateV8TraceNativeReturn(MacroAssembler* masm) {
-+  Label done;
-+  __ Ldrb(x8, __ ExternalReferenceAsOperand(
-+                  ExternalReference::address_of_v8trace_native_flag(), x9));
-+  __ Cbz(x8, &done);
-+  // Preserve the accumulator and every caller-saved argument register.  The C
-+  // call also clobbers lr; a builtin reached by tail call keeps its only return
-+  // address in lr, so it has to survive the hook as well.
-+  __ Push(x0, x1, x2, x3, x4, x5, x6, x7);
-+  __ Push(x8, x9, x10, x11, x12, x13, x14, x15);
-+  __ Push(x16, x17);
-+  __ Push<MacroAssembler::kSignLR>(lr, padreg);
-+  {
-+    FrameScope scope(masm, StackFrame::MANUAL);
-+    __ Mov(x1, x0);
-+    __ Mov(x2, xzr);
-+    __ Mov(x3, xzr);
-+    __ Mov(x4, fp);
-+    __ Mov(x5, xzr);
-+    __ Mov(x6, 2);
-+    __ Mov(kCArgRegs[0], ExternalReference::isolate_address());
-+    __ CallCFunction(ExternalReference::v8trace_native_js_entry(), 7,
-+                     SetIsolateDataSlots::kYes);
-+  }
-+  __ Pop<MacroAssembler::kAuthLR>(padreg, lr);
-+  __ Pop(x17, x16);
-+  __ Pop(x15, x14, x13, x12, x11, x10, x9, x8);
-+  __ Pop(x7, x6, x5, x4, x3, x2, x1, x0);
-+  __ Bind(&done);
-+}
-+
-+void GenerateV8TraceNativeEntry(MacroAssembler* masm, bool construct) {
-+  Label done;
-+  __ Ldrb(x8, __ ExternalReferenceAsOperand(
-+                  ExternalReference::address_of_v8trace_native_flag(), x9));
-+  __ Cbz(x8, &done);
-+  __ Push(x0, x1, x2, x3, x4, x5, x6, x7);
-+  __ Push(x8, x9, x10, x11, x12, x13, x14, x15);
-+  __ Push(x16, x17);
-+  __ Push<MacroAssembler::kSignLR>(lr, padreg);
-+  {
-+    FrameScope scope(masm, StackFrame::MANUAL);
-+    if (construct) {
-+      // x3 is the incoming new.target and now lives at slot 16 of the save
-+      // area (two slots for lr/pad, two for x16/x17, eight for x8..x15, and
-+      // four more inside x0..x7).
-+      __ Ldr(x5, MemOperand(sp, 16 * kSystemPointerSize));
-+    } else {
-+      __ Mov(x5, xzr);
-+    }
-+    __ Mov(x2, x0);
-+    __ Add(x3, sp, Operand(20 * kSystemPointerSize));
-+    __ Mov(x4, fp);
-+    __ Mov(x6, construct ? 1 : 0);
-+    __ Mov(kCArgRegs[0], ExternalReference::isolate_address());
-+    __ CallCFunction(ExternalReference::v8trace_native_js_entry(), 7,
-+                     SetIsolateDataSlots::kYes);
-+  }
-+  __ Pop<MacroAssembler::kAuthLR>(padreg, lr);
-+  __ Pop(x17, x16);
-+  __ Pop(x15, x14, x13, x12, x11, x10, x9, x8);
-+  __ Pop(x7, x6, x5, x4, x3, x2, x1, x0);
-+  __ Bind(&done);
-+}
-
---- a/src/builtins/arm64/builtins-arm64.cc
-+++ b/src/builtins/arm64/builtins-arm64.cc
-@@ -1296,6 +1296,8 @@ void Builtins::Generate_BaselineOutOfLinePrologueDeopt(MacroAssembler* masm) {
- //
- // The function builds an interpreter frame. See InterpreterFrameConstants in
- // frame-constants.h for its layout.
-+#include "src/runtime/v8trace-arm64.inc"
-+
- void Builtins::Generate_InterpreterEntryTrampoline(
-     MacroAssembler* masm, InterpreterEntryTrampolineMode mode) {
-   Register closure = x1;
-@@ -1459,6 +1461,7 @@ void Builtins::Generate_InterpreterEntryTrampoline(
-   __ Ldr(kJavaScriptCallCodeStartRegister,
-          MemOperand(kInterpreterDispatchTableRegister, x1));
-   __ Call(kJavaScriptCallCodeStartRegister);
-+  GenerateV8TraceNativeReturn(masm);
- 
-   __ RecordComment("--- InterpreterEntryReturnPC point ---");
-   if (mode == InterpreterEntryTrampolineMode::kDefault) {
-@@ -2945,6 +2948,7 @@ void Builtins::Generate_CallOrConstructForwardVarargs(MacroAssembler* masm,
- // static
- void Builtins::Generate_CallFunction(MacroAssembler* masm,
-                                      ConvertReceiverMode mode) {
-+  GenerateV8TraceNativeEntry(masm, false);
-   ASM_LOCATION("Builtins::Generate_CallFunction");
-   // ----------- S t a t e -------------
-   //  -- x0 : the number of arguments
-@@ -3250,6 +3254,7 @@ void Builtins::Generate_ConstructBoundFunction(MacroAssembler* masm) {
- 
- // static
- void Builtins::Generate_Construct(MacroAssembler* masm) {
-+  GenerateV8TraceNativeEntry(masm, true);
-   // ----------- S t a t e -------------
-   //  -- x0 : the number of arguments
-   //  -- x1 : the constructor to call (can be any Object)

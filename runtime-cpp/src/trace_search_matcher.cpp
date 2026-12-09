@@ -88,8 +88,8 @@ Json search_index(const LineIndex& index, const TraceSearchConfig& config, const
       bytes += hit.text.size(); lossy = lossy || hit.lossy; auto line = hit.line; matches.push_back({{"line",line},{"content",std::move(hit.text)}});
       if (matches.size() >= maximum) { scanned = line-start+1; cursor = line+1; match_limit = cursor<=index.line_count; halted = true; break; }
     }
-    if (halted) { batch.stop = true; break; }
     if (chunk.error) std::rethrow_exception(chunk.error);
+    if (halted) { batch.stop = true; break; }
   }
   cancelled(stop); bool eof = cursor > index.line_count;
   return {{"mode",regex?"regex":"literal"},{"regex_engine","RE2 2025-11-05"},{"start_line",start},{"scanned_lines",scanned},{"matches",std::move(matches)},{"lossy_utf8",lossy},{"next_line",eof?Json(nullptr):Json(cursor)},{"eof",eof},{"scan_limit_reached",!halted&&!eof},{"match_limit_reached",match_limit},{"content_limit_reached",content_limit},{"worker_count",blocks.size()}};

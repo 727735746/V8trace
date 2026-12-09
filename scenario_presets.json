@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "catalogVersion": "2026-10-30.1",
+  "catalogVersion": "2026-12-06.1",
   "strategy": "分阶段日志取证，按目标补齐完整值",
   "presets": [
     {
@@ -98,10 +98,11 @@
       "stage": "环境依赖",
       "risk": "中",
       "requiresScriptScope": false,
-      "purpose": "保留关键 JS，收集 Env/API 读取与调用、源码、HTTP 正文，为本地 V8 补环境跑通关键 JS 后的纯协议复现准备证据；不执行本地案例或协议请求。默认关闭密集 JSCall/Native 详情和对象快照，缺值时再用定向组合补采。Hook 不受调用脚本过滤约束，会改变身份和时序。",
+      "purpose": "保留关键 JS，收集 Env/API 读取与调用、源码、HTTP 正文，为本地 V8 补环境跑通关键 JS 后的纯协议复现准备证据；不执行本地案例或协议请求。默认关闭密集 JSCall/Native 详情和对象快照，缺值时再用定向组合补采。反爬警示：hooks=true 会注入 JS 包装器，可能被 Cloudflare Turnstile / Kasada / Akamai 通过 Function.prototype.toString、原型描述符或 Error.stack 检测识别；针对强风控受保护站点请改用 ⑭ env-native-probes（零原型改动、无 JS wrapper）。",
       "outputs": "导出 env.requirements.json、env.jsonl、replay.network.jsonl、scripts.json 与环境/资源索引；JSCall 关联在后续定向阶段启用，不是已经跑通的补环境或 HTTP 实现。",
       "requirement": "配套定制 Chromium（原生无 CDP）",
       "nextPresetIds": [
+        "env-native-probes",
         "env-target-detail",
         "native-target",
         "snapshot-target"
@@ -178,7 +179,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": false,
         "domTrace": false,
-        "cryptoTrace": false
+        "cryptoTrace": false,
+        "nativeFlushPeriodMs": 250
       }
     },
     {
@@ -224,12 +226,12 @@
         "correlations": true,
         "redirectBodies": true,
         "nativeKinds": "all",
-        "detailExcludeInternal": false,
+        "detailExcludeInternal": true,
         "detailUnknownSource": "include",
         "writeBufferBytes": 8388608,
         "writeBatchBytes": 1048576,
         "detailScriptInclude": "",
-        "detailScriptExclude": "",
+        "detailScriptExclude": "*diagnostic-hooks*\nprobe.js",
         "jsFunctionInclude": "",
         "jsFunctionExclude": "",
         "nativeNameInclude": "",
@@ -268,7 +270,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": false,
         "domTrace": false,
-        "cryptoTrace": false
+        "cryptoTrace": false,
+        "nativeFlushPeriodMs": 250
       }
     },
     {
@@ -277,10 +280,11 @@
       "stage": "定向补证",
       "risk": "高",
       "requiresScriptScope": true,
-      "purpose": "在环境取证后补齐关键函数实参/返回与 JS 可见 Native 参数；Env Hook 仍按自身范围记录，不受目标 glob 限定。默认不开对象快照或 Opcode。应用前填写目标脚本 glob；只对匹配脚本的 JSCall/Native 调用方采集，未知来源排除，探针脚本排除规则可见。范围内保留实际完整值，不抽样。",
+      "purpose": "在环境取证后补齐关键函数实参/返回与 JS 可见 Native 参数；Env Hook 仍按自身范围记录，不受目标 glob 限定。默认不开对象快照或 Opcode。应用前填写目标脚本 glob；只对匹配脚本的 JSCall/Native 调用方采集，未知来源排除，探针脚本排除规则可见。范围内保留实际完整值，不抽样。反爬警示：hooks=true 注入的 JS 包装器会被 Cloudflare Turnstile / Kasada / Akamai 的 toString 与异常栈校验检测；受保护站点请改用 ⑭ env-native-probes 取原生环境真值，再配合 ⑤ sign-call 定向补采调用值（零原型篡改）。",
       "outputs": "环境、HTTP、源码与实际调用值共同取证。保留 jscall/native 中实际开启的事件，导出 calls.jsonl、script-index.jsonl、correlations.jsonl 和关联边界摘要；候选关联不等于确定因果。",
       "requirement": "配套定制 Chromium（原生无 CDP）",
       "nextPresetIds": [
+        "env-native-probes",
         "snapshot-target"
       ],
       "options": {
@@ -355,7 +359,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": false,
         "domTrace": false,
-        "cryptoTrace": false
+        "cryptoTrace": false,
+        "nativeFlushPeriodMs": 250
       }
     },
     {
@@ -443,7 +448,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": false,
         "domTrace": false,
-        "cryptoTrace": false
+        "cryptoTrace": false,
+        "nativeFlushPeriodMs": 250
       }
     },
     {
@@ -530,7 +536,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": false,
         "domTrace": false,
-        "cryptoTrace": false
+        "cryptoTrace": false,
+        "nativeFlushPeriodMs": 250
       }
     },
     {
@@ -615,7 +622,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": false,
         "domTrace": false,
-        "cryptoTrace": false
+        "cryptoTrace": false,
+        "nativeFlushPeriodMs": 250
       }
     },
     {
@@ -702,7 +710,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": false,
         "domTrace": false,
-        "cryptoTrace": false
+        "cryptoTrace": false,
+        "nativeFlushPeriodMs": 250
       }
     },
     {
@@ -787,7 +796,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": false,
         "domTrace": false,
-        "cryptoTrace": false
+        "cryptoTrace": false,
+        "nativeFlushPeriodMs": 250
       }
     },
     {
@@ -963,7 +973,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": false,
         "domTrace": false,
-        "cryptoTrace": false
+        "cryptoTrace": false,
+        "nativeFlushPeriodMs": 250
       }
     },
     {
@@ -996,6 +1007,7 @@
         "transport": "cdp",
         "durationSeconds": 30,
         "maxEvents": 300000,
+        "maxDetailEvents": 2000000,
         "maxBytes": 4294967296,
         "maxBodyBytes": 16777216,
         "objectDepth": 2,
@@ -1134,7 +1146,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": false,
         "domTrace": false,
-        "cryptoTrace": false
+        "cryptoTrace": false,
+        "nativeFlushPeriodMs": 250
       }
     },
     {
@@ -1143,7 +1156,7 @@
       "stage": "专项补证",
       "risk": "高",
       "requiresScriptScope": false,
-      "purpose": "不安装 JS wrapper，记录原生环境读取/缺失、接口探测、宿主变更和命名库存；保持解释执行仍有开销。Env 有自己的来源范围，JSCall 过滤不约束它。",
+      "purpose": "零原型改动、不安装任何 JS wrapper，在 V8 Ignition 层直接记录原生环境读取/缺失、接口探测、宿主变更和命名库存；适用于 Cloudflare Turnstile / Kasada / Akamai 等强风控反爬站点替代 ② env-protocol。保持解释执行仍有开销；Env 有独立的 envScriptInclude/Exclude 范围，JSCall 过滤不约束它。",
       "outputs": "events/env.jsonl、环境库存/命中与关键缺口；不是已经完成补环境。",
       "requirement": "新配套定制 Chromium；启动预检核对实际协议和二进制 hash",
       "nextPresetIds": [
@@ -1221,7 +1234,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": false,
         "domTrace": false,
-        "cryptoTrace": false
+        "cryptoTrace": false,
+        "nativeFlushPeriodMs": 250
       }
     },
     {
@@ -1230,7 +1244,7 @@
       "stage": "专项补证",
       "risk": "高",
       "requiresScriptScope": true,
-      "purpose": "仅在具体 JSCall 范围记录 Context 已分配词法绑定；不调用 getter/Proxy，不把整个堆或不可见局部变量冒充闭包。",
+      "purpose": "仅在具体 JSCall 脚本白名单范围内记录 Context 已分配词法绑定；默认排除未知来源与诊断探针脚本，不调用 getter/Proxy，不把整个堆或不可见局部变量冒充闭包。",
       "outputs": "JSCall、闭包值图、字典与预算/异常边界。",
       "requirement": "新配套定制 Chromium；启动预检核对实际协议和二进制 hash",
       "nextPresetIds": [
@@ -1269,7 +1283,7 @@
         "writeBufferBytes": 8388608,
         "writeBatchBytes": 1048576,
         "detailScriptInclude": "",
-        "detailScriptExclude": "",
+        "detailScriptExclude": "*diagnostic-hooks*\nprobe.js",
         "jsFunctionInclude": "",
         "jsFunctionExclude": "",
         "nativeNameInclude": "",
@@ -1308,7 +1322,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": false,
         "domTrace": false,
-        "cryptoTrace": false
+        "cryptoTrace": false,
+        "nativeFlushPeriodMs": 250
       }
     },
     {
@@ -1395,7 +1410,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": false,
         "domTrace": false,
-        "cryptoTrace": false
+        "cryptoTrace": false,
+        "nativeFlushPeriodMs": 250
       }
     },
     {
@@ -1482,7 +1498,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": false,
         "domTrace": false,
-        "cryptoTrace": false
+        "cryptoTrace": false,
+        "nativeFlushPeriodMs": 250
       }
     },
     {
@@ -1569,7 +1586,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": false,
         "domTrace": false,
-        "cryptoTrace": false
+        "cryptoTrace": false,
+        "nativeFlushPeriodMs": 250
       }
     },
     {
@@ -1656,7 +1674,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": false,
         "domTrace": false,
-        "cryptoTrace": false
+        "cryptoTrace": false,
+        "nativeFlushPeriodMs": 250
       }
     },
     {
@@ -1752,8 +1771,8 @@
       "stage": "因果取证",
       "risk": "高",
       "requiresScriptScope": false,
-      "purpose": "从触发请求的最早可证明入口，沿同步/异步链追至加密输入输出、参数与 payload 组装、DOM依赖、编码序列化和 HTTP 发送；请求后代结束单独查看。",
-      "outputs": "原始因果账本、DOM基线与增量、WebCrypto真实复制输入/结果、HTTP正文、源码及JSCall/Native/Opcode。自定义VM语义与完整数据流仍须证据核验。",
+      "purpose": "从触发请求的最早可证明入口，沿同步/异步链追至加密输入输出、参数与 payload 组装、DOM 依赖、编码序列化和 HTTP 发送；默认关闭全站无过滤 Opcode 与对象快照，并排除浏览器/采集器内部脚本，避免 Perfetto 环缓冲饥饿写满卡死目标页。复杂站点建议配合 detailScriptInclude 限定目标脚本；仅在收敛到单一目标脚本后再切换 ⑧ jsvmp-opcode 或 ⑦ snapshot-target 精采。",
+      "outputs": "原始因果账本（causality.jsonl）、DOM 基线与增量、WebCrypto 真实复制输入/结果、HTTP 正文、源码及 JSCall/Native（默认不开全站 Opcode/对象快照）；请求后代结束单独查看，自定义 VM 语义与完整数据流仍须证据核验，缩窄单一脚本后再用 ⑧ 或 ⑦ 补证。",
       "requirement": "支持 v8trace/causality/1 的新版定制 Chromium，原生无 CDP",
       "nextPresetIds": [
         "large-log-spool"
@@ -1771,8 +1790,8 @@
         "jsCallValues": true,
         "nativeDetail": true,
         "wasm": false,
-        "objectSnapshots": true,
-        "opcode": true,
+        "objectSnapshots": false,
+        "opcode": false,
         "netLog": false,
         "rawCdp": false,
         "transport": "native",
@@ -1830,7 +1849,8 @@
         "vmpMaxActive": 4096,
         "httpRootTrace": true,
         "domTrace": true,
-        "cryptoTrace": true
+        "cryptoTrace": true,
+        "nativeFlushPeriodMs": 250
       }
     }
   ],

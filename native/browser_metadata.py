@@ -32,6 +32,17 @@ def write(file, value):
     file.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
 
 
+def projected_source_path(projection_file, root, relative):
+    candidate = projection_file.parent / 'apply-check' / relative
+    if candidate.is_file():
+        return candidate
+    if root.parent.name == 'out':
+        checkout_file = root.parents[1] / relative
+        if checkout_file.is_file():
+            return checkout_file
+    return candidate
+
+
 def write_metadata(output, projection_file, receipt_file, dependencies_file):
     root = output.resolve(strict=True)
     projection, receipt = load(projection_file), load(receipt_file)
@@ -73,7 +84,13 @@ def write_metadata(output, projection_file, receipt_file, dependencies_file):
     files = set(core)
     for entry in dependencies:
         relative = PurePosixPath(entry.replace('\\', '/'))
-        if relative.suffix.lower() == '.pdb' or relative.parts[0] == 'initialexe':
+        first = relative.parts[0].lower() if relative.parts else ''
+        leaf = relative.name.lower()
+        if (relative.suffix.lower() == '.pdb'
+                or first in ('initialexe', 'gen', 'pyproto', 'test_data', 'test_fonts', 'gpu_data')
+                or leaf in ('fonts.conf', 'setup.exe')
+                or leaf.startswith(('mini_installer.exe', 'vklayer_khronos_validation', 'vkicd_mock_icd', 'dbghelp', 'dbgcore'))
+                or (first == 'locales' and leaf not in ('en-us.pak', 'zh-cn.pak'))):
             continue
         if relative.is_absolute() or '..' in relative.parts or ':' in str(relative):
             raise RuntimeError('GN runtime dependency leaves output: ' + entry)
@@ -120,7 +137,7 @@ def write_metadata(output, projection_file, receipt_file, dependencies_file):
                      'services/tracing/public/mojom/perfetto_service.mojom',
                      'services/tracing/public/mojom/trace_config_mojom_traits.h',
                      'services/tracing/public/mojom/trace_config_mojom_traits.cc']
-    projected_trace = [projection_file.parent / 'apply-check' / name for name in trace_sources]
+    projected_trace = [projected_source_path(projection_file, root, name) for name in trace_sources]
     if ((shared_native / 'v8trace-recording-control.h').is_file()
             and compiled.get('chrome/browser/v8trace-recording-control.h') == digest(shared_native / 'v8trace-recording-control.h')
             and all(file.is_file() and compiled.get(name) == digest(file) for name,file in zip(trace_sources,projected_trace))
@@ -157,7 +174,7 @@ def write_metadata(output, projection_file, receipt_file, dependencies_file):
     producer_sources = ['services/tracing/public/cpp/tracing_features.h',
                         'services/tracing/public/cpp/tracing_features.cc',
                         'services/tracing/public/cpp/perfetto/perfetto_traced_process.cc']
-    projected_producer = [projection_file.parent / 'apply-check' / name for name in producer_sources]
+    projected_producer = [projected_source_path(projection_file, root, name) for name in producer_sources]
     if (all(file.is_file() and compiled.get(name) == digest(file) for name,file in zip(producer_sources,projected_producer))
             and 'BASE_DECLARE_FEATURE_PARAM(int, kV8TraceBatchCommitsDurationMs);' in projected_producer[0].read_text('utf-8')
             and all(marker in projected_producer[1].read_text('utf-8') for marker in
@@ -172,7 +189,7 @@ def write_metadata(output, projection_file, receipt_file, dependencies_file):
                        'services/tracing/public/mojom/trace_config_mojom_traits.h',
                        'services/tracing/public/mojom/trace_config_mojom_traits.cc',
                        'services/tracing/public/cpp/perfetto/perfetto_config.cc']
-    projected_timeout = [projection_file.parent / 'apply-check' / name for name in timeout_sources]
+    projected_timeout = [projected_source_path(projection_file, root, name) for name in timeout_sources]
     if (all(file.is_file() and compiled.get(name) == digest(file) for name,file in zip(timeout_sources,projected_timeout))
             and all(marker in projected_timeout[0].read_text('utf-8') for marker in
                     ('uint32 flush_timeout_ms;', 'uint32 data_source_stop_timeout_ms;'))
@@ -191,7 +208,7 @@ def write_metadata(output, projection_file, receipt_file, dependencies_file):
     file_io_sources = ['third_party/perfetto/src/tracing/service/tracing_service_impl.cc',
                        'third_party/perfetto/src/tracing/service/tracing_service_impl.h',
                        'third_party/perfetto/src/tracing/service/v8trace-file-writer.h']
-    projected_file_io = [projection_file.parent / 'apply-check' / name for name in file_io_sources]
+    projected_file_io = [projected_source_path(projection_file, root, name) for name in file_io_sources]
     file_io_header = shared_native / 'perfetto-file-writer.h'
     if (file_io_header.is_file()
             and all(file.is_file() and compiled.get(name) == digest(file) for name,file in zip(file_io_sources,projected_file_io))
@@ -211,7 +228,7 @@ def write_metadata(output, projection_file, receipt_file, dependencies_file):
     script_names = ('v8trace-browser.h', 'v8trace-script-intern-cache.h',
                     'v8trace-sha256.h', 'v8trace-wire-string-table.h')
     script_sources = ['v8/src/runtime/' + name for name in script_names]
-    projected_scripts = [projection_file.parent / 'apply-check' / name for name in script_sources]
+    projected_scripts = [projected_source_path(projection_file, root, name) for name in script_sources]
     shared_scripts = [shared_native / name for name in script_names]
     if (all(file.is_file() and shared.is_file() and digest(file) == digest(shared)
             and compiled.get(name) == digest(file) for name,file,shared in zip(script_sources,projected_scripts,shared_scripts))
@@ -230,7 +247,7 @@ def write_metadata(output, projection_file, receipt_file, dependencies_file):
                      'annotation->set_string_value_iid(iid);'))):
         descriptor['nativeScriptInterningProtocol'] = 'v8trace/native-script-interning/1'
     wire_header = shared_native / 'network-http.h'
-    wire_loader = projection_file.parent / 'apply-check/services/network/url_loader.cc'
+    wire_loader = projected_source_path(projection_file, root, 'services/network/url_loader.cc')
     if (wire_header.is_file() and compiled.get('services/network/v8trace-http.h') == digest(wire_header)
             and wire_loader.is_file() and compiled.get('services/network/url_loader.cc') == digest(wire_loader)
             and wire_loader.read_text('utf-8').count('v8trace_http::WireRequestHeaders(url_request_.get(), headers);') == 1):

@@ -1,6 +1,6 @@
 # V8 Trace 开关速查表
 
-作者：Alcohol · 文档基准：2026-10-23 · C++ 内核 2.0.0 · 场景目录 2026-10-23.2
+作者：Alcohol · 文档基准：2026-12-06 · C++ 内核 2.0.0 · 场景目录 2026-12-06.1
 
 本文按“按目标选开关 → 分类查参数 → 读输出 → 验收”组织，内容按本项目当前源码重新核对。
 
@@ -12,7 +12,7 @@
 
 ### 新版专项 / 配置速查
 
-当前共 20 个预设，原 13 个 ID 保留。新增 `env-native-probes`（原生环境四项）、`closure-target`（具体调用范围的 Context 词法槽）、`session-state`、`websocket-state`、`indexeddb-state`、`wasm-modules` 与 `large-log-spool`。已确认 VM 描述在专页载入，组合不会猜测或自动确认。
+当前共 **21 个预设（①～㉑）**，原 13 个 ID 保留，包含 `env-native-probes`（原生环境四项，零 JS wrapper 反爬安全方案）、`closure-target`（具体调用范围的 Context 词法槽）、`session-state`、`websocket-state`、`indexeddb-state`、`wasm-modules`、`large-log-spool` 与 `http-root-chain`（HTTP 首栈全链，默认关闭全站无过滤 Opcode/对象快照以避免环缓冲饥饿）。全部预设默认日志预算统一为 **`4096 MiB`**，高吞吐原生预设默认 `nativeFlushPeriodMs=250`。已确认 VM 描述在专页载入，组合不会猜测或自动确认。
 
 - `wasmModules` 是完整模块输入/字节，不是 `wasm` DrumBrake 指令。
 - `chunkSpool` 持续保存无损 zstd 块；`streamTCP` 传输宿主已产生的块，不是 V8 线程直连。分块 ACK 与独立最终提交分开核对。
@@ -47,21 +47,29 @@
 
 | UI 组合 / 配置 ID | 实际开启 | JS 调用值 | 目标脚本必填 | 秒 / 事件预算 / MiB | 用途与开销 |
 | --- | --- | --- | --- | --- | --- |
-| ① 网站初探 / 低开销基线 `capture-baseline` | B | J 未开启 | 否 | 30 / 300000 / 256 | 新站点首轮，低开销但并非零影响 |
-| ② 补环境 + 纯协议（环境取证） `env-protocol` | B、E、D | J 未开启 | 否 | 30 / 1000000 / 512 | 本地 V8 执行关键 JS 所需的环境和网络证据，中开销 |
-| ③ JSCall 结构定位（不读参数值） `jscall-structure` | B、J、R | 关闭 | 否 | 15 / 1000000 / 512 | 逐次定位入口、退出及来源，中高开销 |
-| ④ 补环境 + 纯协议（目标调用详情） `env-target-detail` | B、E、D、J、N、R | 开启 | 是 | 10 / 1000000 / 1024 | 补齐已知目标调用值，高开销 |
-| ⑤ 签名 / 加密（目标 JS 完整调用值） `sign-call` | B、J、N、R | 开启 | 是 | 10 / 1000000 / 512 | 定向计算入口、输出及 Native 边界，高开销 |
-| ⑥ Native 参数（目标脚本 / 可选子类） `native-target` | B、N | J 未开启 | 是 | 10 / 1000000 / 512 | 只补 Native 值，可进一步选择子类，高开销 |
-| ⑦ 对象结构快照（目标调用补证） `snapshot-target` | B、J、N、O、R | 开启 | 是 | 10 / 1000000 / 1024 | 对象依赖补证，很高开销；值图默认 3 层 / 128 节点 / 512 属性 |
-| ⑧ Ignition Opcode / JSVMP 候选取证 `jsvmp-opcode` | B、Opcode | J 未开启 | 否 | 5 / 1000000 / 1024 | V8 实际指令与寄存器；后处理查 VM 候选，很高开销 |
-| ⑨ WASM 内部指令（独立通道） `wasm-execution` | B、WASM | J 未开启 | 否 | 5 / 1000000 / 512 | DrumBrake 实际 WASM 指令与带类型栈值，很高开销 |
-| ⑩ HTTP 正文 / 纯协议对照 `http-protocol` | B、D | J 未开启 | 否 | 30 / 300000 / 256 | 请求与响应对照，低至中开销 |
-| ⑪ Console / 异常 / 调用结构排查 `exception-call` | 源码、Console、Exception、J | 关闭 | 否 | 15 / 1000000 / 512 | 异常调用结构；**没有 HTTP，也没有关联索引**，中高开销 |
-| ⑫ CDP 性能 / 生命周期（采样） `cdp-performance` | B、CPU 采样、性能事件、生命周期 | J 未开启 | 否 | 30 / 300000 / 256 | 唯一默认 CDP 组合，中开销；不是完整参数证据 |
-| ⑬ 全通道短时诊断（明确高开销） `all-short` | B、E、J、N、O、R、Opcode、WASM、NetLog | 开启 | 否 | 3 / 1000000 / 1024 | 极高开销；不含重定向正文补读，不作为复杂站点首轮 |
+| ① 网站初探 / 低开销基线 `capture-baseline` | B、D | J 未开启 | 否 | 30 / 300000 / 4096 | 新站点首轮，低开销但并非零影响 |
+| ② 补环境 + 纯协议（环境取证） `env-protocol` | B、E、D | J 未开启 | 否 | 30 / 1000000 / 4096 | 环境和网络证据（`hooks=true` 注入 wrapper；反爬站改用⑭） |
+| ③ JSCall 结构定位（不读参数值） `jscall-structure` | B、D、J、R | 关闭 | 否 | 15 / 1000000 / 4096 | 逐次定位入口、退出及来源，默认排除内部脚本，中高开销 |
+| ④ 补环境 + 纯协议（目标调用详情） `env-target-detail` | B、E、D、J、N、R | 开启 | 是 | 10 / 1000000 / 4096 | 补齐目标调用值（含 Hook；反爬站改用⑭+⑤），高开销 |
+| ⑤ 签名 / 加密（目标 JS 完整调用值） `sign-call` | B、D、J、N、R | 开启 | 是 | 10 / 1000000 / 4096 | 定向计算入口、输出及 Native 边界（无 JS Hook），高开销 |
+| ⑥ Native 参数（目标脚本 / 可选子类） `native-target` | B、D、N | J 未开启 | 是 | 10 / 1000000 / 4096 | 只补 Native 值，可进一步选择子类，高开销 |
+| ⑦ 对象结构快照（目标调用补证） `snapshot-target` | B、D、J、N、O、R | 开启 | 是 | 10 / 1000000 / 4096 | 对象依赖补证，很高开销；值图默认 3 层 / 128 节点 / 512 属性 |
+| ⑧ Ignition Opcode / JSVMP 候选取证 `jsvmp-opcode` | B、D、Opcode | J 未开启 | 否 | 5 / 1000000 / 4096 | V8 实际指令与寄存器；后处理查 VM 候选，很高开销 |
+| ⑨ WASM 内部指令（独立通道） `wasm-execution` | B、D、WASM | J 未开启 | 否 | 5 / 1000000 / 4096 | DrumBrake 实际 WASM 指令与带类型栈值，很高开销 |
+| ⑩ HTTP 正文 / 纯协议对照 `http-protocol` | B、D | J 未开启 | 否 | 30 / 300000 / 4096 | 请求与响应对照，低至中开销 |
+| ⑪ Console / 异常 / 调用结构排查 `exception-call` | 源码、Console、Exception、J | 关闭 | 否 | 15 / 1000000 / 4096 | 异常调用结构；**没有 HTTP，也没有关联索引**，中高开销 |
+| ⑫ CDP 性能 / 生命周期（采样） `cdp-performance` | B、CPU 采样、性能事件、生命周期 | J 未开启 | 否 | 30 / 300000 / 4096 | 唯一默认 CDP 组合，中开销；不是完整参数证据 |
+| ⑬ 高开销联合短窗（旧通道对照） `all-short` | B、D、E、J、N、O、R、Opcode、WASM、NetLog | 开启 | 否 | 3 / 1000000 / 4096 | 极高开销对照，含重定向补读，不作为复杂站点首轮 |
+| ⑭ 原生环境 / 缺失与接口真值 `env-native-probes` | B、D、原生环境四项 | J 未开启 | 否 | 10 / 300000 / 4096 | 零原型改动、无 JS wrapper，反爬风控站点推荐替代② |
+| ⑮ 定向闭包 / 目标函数词法槽 `closure-target` | B、D、J、`closureBindings` | 开启 | 是 | 10 / 300000 / 4096 | 目标脚本 Context 词法绑定快照，排除诊断探针脚本 |
+| ⑯ Cookie / Storage 会话状态 `session-state` | B、D、`cookies`、`storage` | J 未开启 | 否 | 30 / 300000 / 4096 | 原生 Cookie / CookieStore 与 Storage 读写及通知 |
+| ⑰ WebSocket / 双向内容 `websocket-state` | B、D、`webSocket` | J 未开启 | 否 | 30 / 300000 / 4096 | 渲染端解码收发载荷与连接状态（非 TLS 线上帧） |
+| ⑱ IndexedDB / 事务和值 `indexeddb-state` | B、D、`indexedDB` | J 未开启 | 否 | 30 / 300000 / 4096 | 原生事务/请求/游标身份与序列化值（保留外部 Blob 边界） |
+| ⑲ WASM 模块 / 完整原始字节 `wasm-modules` | B、D、`wasmModules` | J 未开启 | 否 | 30 / 300000 / 4096 | 编译输入与 wire bytes（SHA-256 去重，不强制 DrumBrake） |
+| ⑳ 大日志 / 持续封块与可续传 `large-log-spool` | B、D、`chunkSpool` | J 未开启 | 否 | 30 / 300000 / 4096 | 持续无损 zstd `.stream` 封块，可配合 `streamTCP` |
+| ㉑ HTTP 首栈全链 / 同步异步插桩 `http-root-chain` | B、D、J、N、R、`httpRootTrace`、`domTrace`、`cryptoTrace`、`chunkSpool` | 开启 | 否 | 30 / 5000000 / 4096 | HTTP 因果根链+DOM+WebCrypto；默认关 Opcode/对象快照并排除内部脚本，复杂页建议配 `detailScriptInclude`，缩窄单脚本后再切⑧/⑦ |
 
-定向组合 ④⑤⑥⑦：在“定向组合：目标脚本 URL / 文件名 glob”填写具体规则后再应用。空白、`*`、`??*` 这类纯通配规则不作为有效定向范围。它们默认排除未知来源，并显示 `*diagnostic-hooks*`、`probe.js` 排除规则；排除也是证据范围的一部分。
+定向组合 ④⑤⑥⑦⑮：在“定向组合：目标脚本 URL / 文件名 glob”填写具体规则后再应用。空白、`*`、`??*` 这类纯通配规则不作为有效定向范围。它们默认排除未知来源，并包含 `*diagnostic-hooks*`、`probe.js` 排除规则；排除也是证据范围的一部分。
 
 应用组合会覆盖全部通道、调用过滤、JSCall 值模式、Native 子类、对象预算及宿主缓冲；保留网址、目录、无头选项、表达式和随停随开选项。之后修改目标范围，应**重新应用**，或直接在“调用过滤”修改实际规则。
 
@@ -85,9 +93,9 @@
 
 非 CDP 不创建调试端口、不连接 CDP，也不自动回退。原版 Chrome 的原生模式只可用于相应基础诊断：取消随停随开，关闭需插装的通道，仅选择性能事件 / NetLog；不把它当作原生 HTTP 正文采集器。
 
-## 3. 16 个采集项目速查
+## 3. 29 个通道勾选框速查
 
-“初始”指刚打开 UI、尚未应用组合时的勾选值；初始方式为 CDP。**应用组合后以下初始值被组合替换。** JSON 布尔值为 `true` / `false`，不是字符串或 `1` / `0`。
+UI 共提供 **29 个通道勾选框**（采集配置页 24 项 + 原生环境取证页 4 项 + 已确认 VM 探针页 1 项；另含调用过滤页 `closureBindings` 与 TCP 页 `chunkSpool`/`streamTCP`）。**应用组合后以下初始值被组合替换。** JSON 布尔值为 `true` / `false`，不是字符串或 `1` / `0`。
 
 | UI 开关 | JSON 字段 / 初始 | 记录什么、输出在哪里 | 条件与主要代价 |
 | --- | --- | --- | --- |
@@ -107,12 +115,20 @@
 | 对象快照 / 自有属性、数组及访问器描述 | `objectSnapshots` / 关 | 记录值中的对象图、属性和边界 | 需 objects/1，搭配值通道；读自有存储，不执行 getter / Proxy；不是全堆快照 |
 | 关联证据 / 调用、源码与网络（含边界） | `correlations` / 关 | `catalog/calls.jsonl`、`script-index.jsonl`、`correlations.jsonl`、`hook-spans.jsonl` | 同时开启逐次 JSCall、源码、HTTP；后处理也耗时耗内存，候选关联不等于因果 |
 | Opcode / 原生 Ignition 指令与寄存器 | `opcode` / 关 | `events/opcode.jsonl`、`opcode-summary.json`、原始 trace | 需 opcode 插装；解释执行，很高开销；JSCall 的脚本过滤不限制它 |
+| DOM 原生解析 / 节点、属性、查询与变更证据 | `domTrace` / 关 | 随 `httpRootTrace` 输出原生 DOM 基线树与增量账本 | 仅非 CDP，需 `httpRootTrace=true` 及 causality 后端 |
+| 加密关键点 / WebCrypto 复制输入与异步结果 | `cryptoTrace` / 关 | WebCrypto 输入/输出缓冲检查点，关联请求因果图 | 仅非 CDP，需 `httpRootTrace=true`；密钥元数据不等于内部密钥材料 |
+| HTTP 首栈全链 / 同步、异步、Worker 与消息因果 | `httpRootTrace` / 关 | `events/causality.jsonl` 及只读因果图索引 | 仅非 CDP，需 `http=true` 与 `v8trace/causality/1` |
+| WebSocket / 原生收发内容与连接事件 | `webSocket` / 关 | `events/websocket.jsonl` 及载荷 blob | 定制 Chromium 原生解码内容，不冒充 TLS 线上帧 |
+| IndexedDB / 原生事务、请求、键与序列化值 | `indexedDB` / 关 | `events/indexeddb.jsonl`、`catalog/state-correlations.jsonl` | 定制 Chromium 原生记录；外部 Blob/FSA 边界显式记缺口 |
+| Cookie / JS 可见读写与原生存储变更 | `cookies` / 关 | `events/cookie.jsonl` | 覆盖 `document.cookie`、CookieStore 与底层变更 |
+| Storage / 原生读写、删除及跨窗口通知 | `storage` / 关 | `events/storage.jsonl` | 覆盖 localStorage/sessionStorage 原生操作与通知 |
+| WASM 模块字节 / 动态与网络输入 | `wasmModules` / 关 | `events/wasm-module.jsonl` 及模块 wire bytes blob | SHA-256 去重，不强制开启 DrumBrake、不关闭 JIT |
+| 原生环境取证页四项 | `envAbsentProbe`、`envInterfaceProbe`、`envHostMutation`、`envInventory` / 关 | `events/env.jsonl`（`native-*`）与 `env-stats` 回执 | 零原型改动、无 JS wrapper，独立 `envScriptInclude`/`Exclude` 过滤 |
+| 已确认 VM 探针 | `vmpProbe` / 关 | `events/vmp.jsonl` | 需 `scripts=true` 与 `confirmed=true` 双哈希描述文件 |
 
-### Env Hook 的具体范围
+### Env Hook 与原生环境专项的边界
 
-当前选定成员包括 Navigator / WorkerNavigator 部分属性、Screen 尺寸、Document / Element 部分查询和属性操作、Canvas 部分 API、Storage 方法、XHR 方法、Crypto / SubtleCrypto 部分方法、`document.cookie`、`fetch`、定时器、`queueMicrotask`、`atob` / `btoa`、`Math.random`。以 `installed` / `install-failed` 及真实调用为准。
-
-它不是“所有 DOM/BOM 属性都已覆盖”：任意不存在属性探测、全部接口库存、IndexedDB 全量读写值、闭包变量全集、每个 WebSocket 帧和 API 返回值覆盖，都没有对应的独立 UI 开关。
+Env Hook（`hooks=true`）选定成员包括 Navigator / WorkerNavigator 部分属性、Screen 尺寸、Document / Element 部分查询和属性操作、Canvas 部分 API、Storage 方法、XHR 方法、Crypto / SubtleCrypto 部分方法、`document.cookie`、`fetch`、定时器、`queueMicrotask`、`atob` / `btoa`、`Math.random`。由于 JS wrapper 在 Cloudflare Turnstile / Kasada / Akamai 站点易被 `Function.prototype.toString` 或调用栈检查感知，针对受保护站点请改用 **原生环境取证四项（`⑭ env-native-probes`）**，并按需叠加 `session-state`、`websocket-state`、`indexeddb-state`、`closureBindings`。
 
 ## 4. JSCall 与 Native 的细分类
 
@@ -198,6 +214,8 @@ JSON 例：`"nativeKinds": "api-operation,api-getter,api-setter,runtime"`。`all
 | 保留已启用通道的原始 CDP 消息 `rawCdp` | 关 | 仅 CDP，输出 `cdp.jsonl`；只含已启用域，额外占用预算，不是完整 CDP / 网络抓包 |
 | 停止条件表达式 `untilExpression` | 空 | 仅 CDP，显式在页面求值，返回 `true` 后停止；暂停时不轮询，表达式本身可能改变页面 |
 | 案例导出新目录 | 空 | 导出时使用；留空由 UI 生成新目录，不覆盖已有案例 |
+| 原生 Perfetto 环缓冲与刷盘 `nativeTraceBufferKb` / `nativeFlushPeriodMs` / `nativeRecordMode` / `nativeSharedMemoryBytes` | 自动（上限 256 MiB，显式上限 1 GiB）/ 50–60000 ms / `record-until-full` / 1–8 MiB | 高吞吐原生预设默认 `nativeFlushPeriodMs=250` 防止停止时尾包驻留渲染器丢包 |
+| 反爬、渲染与指针辅助 `profileSeed` / `gpuInProcess` / `gpuSoftwareComposite` / `pointerInjection` / `pointerClickAuto` | 可选 | `profileSeed` 预热合法会话；Win32 屏幕取帧与 `SendInput` 指针支持 `turnstile-checkbox`、`pointerInterstitialReload`、`pointerReleaseGraceSeconds`（不注入 CDP 或页面脚本） |
 
 **缓冲分四层看**：浏览器值序列化 / 插装 → Perfetto trace 缓冲 → C++ 宿主落盘队列 → 保存后 TCP 传输。调大宿主缓冲不消除前三者中的浏览器执行成本，也不保证 Perfetto 零丢失。超大单条记录保持完整、独占队列，实际内存仍需容纳该条数据。
 
@@ -261,11 +279,13 @@ Zstd 无损压缩、4 MiB 分块、块 / 文件 / 最终提交 SHA-256 校验、
 ```powershell
 .\runtime\v8trace-runtime.exe --version
 .\runtime\v8trace-runtime.exe help
+.\runtime\v8trace-runtime.exe preflight --config .\capture-options.json
 .\runtime\v8trace-runtime.exe plan --config .\capture-options.json
 .\runtime\v8trace-runtime.exe capture --config .\capture-options.json
 .\runtime\v8trace-runtime.exe inspect --capture .\logs\capture-001
 .\runtime\v8trace-runtime.exe export --capture .\logs\capture-001 --output .\cases\case-001
 .\runtime\v8trace-runtime.exe vmp-discover --trace .\logs\capture-001\native-output\trace.json --output .\analysis\vm-001
+.\runtime\v8trace-runtime.exe mcp --transport stdio --source-root .\logs --index-dir .\mcp\index --export-root .\mcp\exports
 ```
 
 `plan` 校验配置、浏览器身份及输出新目录，不启动浏览器；不是脱离二进制的纯语法检查。CLI 相对路径以进程当前工作目录为准，UI 则固定以软件目录为准。

@@ -304,6 +304,15 @@ void option_checks(const fs::path& root) {
   input["startPaused"] = false; input.erase("recordingControl"); input.erase("startPaused"); options = validate_options(input, assets, false); check(options.at("recordingControl") == false && options.at("startPaused") == false, "legacy CLI configs keep prior always-on behavior");
   options["transport"] = "native"; options["http"] = true; options["netLog"] = true;
   options["browserIdentity"] = {{"httpDrainProtocol", "v8trace/http-drain/1"}};
+  {
+    Store no_handoff_store(root / "native-http-drain-no-handoff", options);
+    auto no_handoff = launch_config(options, no_handoff_store);
+    auto no_handoff_args = no_handoff.at("args").get<std::vector<std::string>>();
+    check(no_handoff.at("controlled") == true && no_handoff.at("httpDrain") == true && no_handoff.at("startupTraceHandoff") == false
+        && std::find(no_handoff_args.begin(), no_handoff_args.end(), "--trace-startup-owner=system") == no_handoff_args.end(),
+        "without startupTraceHandoffProtocol, startupTraceHandoff stays false");
+  }
+  options["browserIdentity"]["startupTraceHandoffProtocol"] = "v8trace/startup-trace-handoff/1";
   Store coordinated(root / "native-http-drain-launch", options); auto automatic = launch_config(options, coordinated);
   check(automatic.at("controlled") == true && automatic.at("httpDrain") == true && options.at("recordingControl") == false, "supported HTTP drain coordinates native finish without enabling user pause controls");
   auto automatic_config = load_json(coordinated.filename("native-control/config.json"));
@@ -329,7 +338,7 @@ void protobuf_option_checks(const fs::path& root) {
   Json input{{"url", "http://fixture.test/"}, {"chromePath", utf8(executable_path())}, {"output", utf8(root / "protobuf-plan")},
       {"transport", "native"}, {"recordingControl", true}, {"startPaused", true}, {"scripts", true}, {"netLog", true}};
   auto options = validate_options(input, path(V8TRACE_RECORDING_ASSETS), false);
-  options["browserIdentity"] = {{"nativeTraceExportProtocol", "v8trace/perfetto-file-export/1"}, {"httpDrainProtocol", "v8trace/http-drain/1"}};
+  options["browserIdentity"] = {{"nativeTraceExportProtocol", "v8trace/perfetto-file-export/1"}, {"httpDrainProtocol", "v8trace/http-drain/1"}, {"startupTraceHandoffProtocol", "v8trace/startup-trace-handoff/1"}};
   Store explicit_store(root / "protobuf-explicit", options); auto explicit_launch = launch_config(options, explicit_store);
   auto explicit_args = explicit_launch.at("args").get<std::vector<std::string>>();
   check(std::find(explicit_args.begin(), explicit_args.end(), "--v8-trace-protobuf-export") != explicit_args.end(), "source-bound controlled native trace selects streaming protobuf export");

@@ -31,7 +31,8 @@ namespace V8Trace {
             foreach (var item in channels) if (editionRestricted.Contains(item.Key)) item.Value.Enabled = false;
             if (!advancedAnalysis) {
                 foreach (var button in studioActions) if (button.Name.StartsWith("Causal", StringComparison.Ordinal)) button.Enabled = false;
-                foreach (Control input in new Control[] { vmpProbeFile, vmpDepth, vmpNodes, vmpProperties, vmpTypedMiB, vmpMaxActive }) input.Enabled = false;
+                foreach (Control input in new Control[] { vmpProbeFile, vmpDepth, vmpNodes, vmpProperties, vmpTypedMiB, vmpMaxActive, causalDirection, causalKind, causalRootId, causalRoots, causalCallChannel, causalFunctionGrid, causalFunctionBlobs, causalIncludeAfter }) input.Enabled = false;
+                if (vmpProbeBrowseButton != null) vmpProbeBrowseButton.Enabled = false;
             }
         }
     }

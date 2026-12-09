@@ -1,6 +1,5 @@
 #include "v8trace/trace_conversion.h"
 #include <fstream>
-#include <regex>
 #include <thread>
 
 namespace v8trace {
@@ -15,7 +14,7 @@ Json verify_perfetto_converter(const fs::path& directory) {
   require_conversion(fs::is_regular_file(manifest) && !fs::is_symlink(manifest), "Pinned Perfetto converter manifest is missing or not ordinary");
   auto pin = load_json(manifest, 16384);
   require_conversion(str(pin, "protocol") == "v8trace/perfetto-converter/1" && str(pin, "platform") == "windows-amd64" && str(pin, "fileName") == "trace_processor_shell.exe", "Pinned Perfetto converter identity is invalid");
-  require_conversion(safe_uint(field(pin, "bytes"), true) && pin.at("bytes").get<uint64_t>() <= 67108864 && std::regex_match(str(pin, "sha256"), std::regex("[a-f0-9]{64}")) && !str(pin, "version").empty(), "Pinned Perfetto converter byte identity is invalid");
+  require_conversion(safe_uint(field(pin, "bytes"), true) && pin.at("bytes").get<uint64_t>() <= 67108864 && is_lower_hex64(str(pin, "sha256")) && !str(pin, "version").empty(), "Pinned Perfetto converter byte identity is invalid");
   require_conversion(fs::is_regular_file(executable) && !fs::is_symlink(executable) && fs::file_size(executable) == pin.at("bytes").get<uint64_t>() && file_sha256(executable) == str(pin, "sha256"), "Pinned Perfetto converter binary hash or length differs");
   return {{"protocol", "v8trace/perfetto-converter/1"}, {"manifest", file_reference(manifest)}, {"binary", file_reference(executable)}, {"version", pin.at("version")}};
 }

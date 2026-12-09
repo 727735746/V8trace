@@ -9,8 +9,8 @@
     "v8": "792d9716fea48312ad7ce4413c538e00628b1d50"
   },
   "patchHashes": {
-    "chromium": "bf4e66023d39c1f6ee2cd6a035a4b3fc703e34b5c0aeadb46fcded9ab28c7f67",
-    "v8": "a7cb7f91a94c54da39ff2691a318ca20980a1a08522449aabbbd2e214c37611f"
+    "chromium": "295972fdacd68a43e2e3d66ceede92b07c2dfcdb8135866b473380ad42e7cef9",
+    "v8": "7c46815e74751f725dc75b5d651162b7bf7986dd82ac78726d4335fba314bc10"
   },
   "professionalProducersIncluded": false,
   "sourceLicense": "Apache-2.0",
@@ -20,7 +20,7 @@
   "files": [
     {
       "path": "base/trace_event/v8trace-browser-record.h",
-      "sha256": "263c0567c5212598cb1181cc2befb07dc13ed11a1bd79c09e9f8aa1e443c0f83",
+      "sha256": "4d41249c54788d58bdd3bbce35b74326c10a66dd4600ee230352ab82f1ab9f8e",
       "stockSha256": null
     },
     {
@@ -45,7 +45,7 @@
     },
     {
       "path": "chrome/app/v8trace-lpac-startup.h",
-      "sha256": "1d0e9d9382653742bb33e2e67c7f4eab87ec778afb10912665b150918ab87843",
+      "sha256": "5a0fa6e5ae2b337f96def700b28b96ed8390718526e7980cf6cc45ce2a6f8b12",
       "stockSha256": null
     },
     {
@@ -65,12 +65,12 @@
     },
     {
       "path": "chrome/browser/v8trace-recording-browser.h",
-      "sha256": "b9b52abc25e768746035cfac1141f6233b86c87a6c9d292582d56549cef96483",
+      "sha256": "b6eca416424c19beea2d29a529d3d3785578e66c9a7c4f68c71d376e86135a30",
       "stockSha256": null
     },
     {
       "path": "chrome/browser/v8trace-recording-control.h",
-      "sha256": "092631196dac48270b375289defbdeb47bb29cfee859e8b0af251aa8db69d11a",
+      "sha256": "d9994f4771c9d4aaa6012a1d9db10d1136727efbe1e3369ee886a68e40de399b",
       "stockSha256": null
     },
     {
@@ -89,8 +89,28 @@
       "stockSha256": "189717078c7d1a15e492c8fb44d820c691773905a82932a4d65623e53f7dc6e3"
     },
     {
+      "path": "content/browser/tracing/tracing_controller_impl.cc",
+      "sha256": "3e156964f1f684b1e8a276d9cea539bb2451f1de2f06bc2e90bd551585a78378",
+      "stockSha256": "00fbae677ac8b67d08d2743fbaf04c4b97b6344d40bc9ff08947cde2b93c34c6"
+    },
+    {
+      "path": "content/browser/tracing/tracing_controller_impl.h",
+      "sha256": "a6483abbb8b5ba42c2a30cf2e4d0a64bb73b55d10eb412dd131df5b941386f58",
+      "stockSha256": "afce86e3e513c34abeeb8ba146d80e4e5790a33d2dc179ba0efbe4fb7d16a065"
+    },
+    {
+      "path": "content/browser/tracing/tracing_controller_impl_data_endpoint.cc",
+      "sha256": "8afbc7318878532c021ec83a3aaba1cecd076c593e422fe4a085741b0d102167",
+      "stockSha256": "310b3018d8ac7461bdf98aaf189d26660e0dc9f2e8c01999cbc4458bf95351d8"
+    },
+    {
+      "path": "content/public/browser/tracing_controller.h",
+      "sha256": "7be7dd1ca8abe8d98550912cca2a44d4b2b097504031fb0923221a21eef72c9e",
+      "stockSha256": "1134d88c74f92cc833c079e7462040cebeb8d3d6b47be42d39aea687df3167e0"
+    },
+    {
       "path": "gin/v8_initializer.cc",
-      "sha256": "5d5f1a8a8095fad8652c90dca43464e4af2de7a3a0e5bab9643513265982e152",
+      "sha256": "b9f8d9e05b806dda6bc14239613ab30275c3efd42d6e0a867db71ab8082697f7",
       "stockSha256": "e708daae05d04f585fcdbe7cdf263734da2a5d32e7f2e80b5d1f710caab0b8fa"
     },
     {
@@ -130,8 +150,48 @@
     },
     {
       "path": "services/network/v8trace-http.h",
-      "sha256": "61afdbbc0f8086256dd0ab85de0814c8cdd294e3bcbf1754242b6dc708858ac4",
+      "sha256": "b0d84da4e6b8b0263fc8199d6aa7a8f163af337bd048ff8ca8da08c83f55c5d7",
       "stockSha256": null
+    },
+    {
+      "path": "services/tracing/perfetto/consumer_host.cc",
+      "sha256": "d1a8e2c724a86a58e3074d6fc7fff95289a8438aee18716f9ce72e387ab498ca",
+      "stockSha256": "b2b01de955523a91fc3391229173e9ef2134ea8d50777d0e85c9900c8a1d968c"
+    },
+    {
+      "path": "services/tracing/public/cpp/perfetto/perfetto_config.cc",
+      "sha256": "1638e9cedc0351bd7ad97d9881b6df69b0e2428fa4f70329c2dad87d9d929138",
+      "stockSha256": "2159408ec53d64d06424b2f44a33903b624a362fc64ec5e6de80dd6e6d69b5ca"
+    },
+    {
+      "path": "services/tracing/public/cpp/perfetto/perfetto_traced_process.cc",
+      "sha256": "478921c9567e4c4b7a8b201474b4895783870166ff6a576f79ad19ca243aaac4",
+      "stockSha256": "6f087a225144593a238e304d79b52ed57a2bc9da2092728d72fb9ee317841611"
+    },
+    {
+      "path": "services/tracing/public/cpp/tracing_features.cc",
+      "sha256": "083187c752567619564ff0fdd409bce3faa5a003fb6de9d7fca03225c194127c",
+      "stockSha256": "6e20fb68ee8ddee52c908eb77ec4b998cb4dc914bd824e28db46b29f01c1f037"
+    },
+    {
+      "path": "services/tracing/public/cpp/tracing_features.h",
+      "sha256": "b9e1d37e98c3925b6ad8e0211ccd9d925388edee65baedec870734084ca2831f",
+      "stockSha256": "a2e0ee84b902ba6074cb930abfe84a90ebd35011435323be1c0856c2a255e503"
+    },
+    {
+      "path": "services/tracing/public/mojom/perfetto_service.mojom",
+      "sha256": "bdb4fa7d3b35b60cf4f328774f9d1af608b0aeaeeb51bdd1feaf0fcd1b431eb0",
+      "stockSha256": "f625d16ef7e9c8907b307677cda1f5c7be68f7d4b52ca51087e1dc73fe74f8cc"
+    },
+    {
+      "path": "services/tracing/public/mojom/trace_config_mojom_traits.cc",
+      "sha256": "7d914f11a88988bbb052002e8e0f7b93b6043f798e2b64594ce7307673a4d88f",
+      "stockSha256": "c405c55abbd6b97091339f4d3609f35fdb3004148df57debf8b7411d22e817a3"
+    },
+    {
+      "path": "services/tracing/public/mojom/trace_config_mojom_traits.h",
+      "sha256": "6174a40a883908da7fb1299e890f0ba6ad9abf0cecc8fd1f6c3b246c59c9d468",
+      "stockSha256": "d0800f5aa6bfdf767df582bf7f17739e6d1edb945269e55a5f72f620ee0110c8"
     },
     {
       "path": "third_party/blink/renderer/bindings/core/v8/local_window_proxy.cc",
@@ -140,7 +200,7 @@
     },
     {
       "path": "third_party/blink/renderer/bindings/core/v8/v8trace-env-source.h",
-      "sha256": "f4d6a29faaebecea4ebbb2499e7e06f138b4529ee54ebece32709ca3cca15e87",
+      "sha256": "f238788fc479eba9360d4d392fdb11a37b935e0153468cd9c3747a7946f1a4c0",
       "stockSha256": null
     },
     {
@@ -275,7 +335,7 @@
     },
     {
       "path": "third_party/blink/renderer/platform/loader/fetch/resource_loader.cc",
-      "sha256": "14e1f9f8e98c00b400597f72af08ed4c39027dfcc0d920d3036eaac6dcb13776",
+      "sha256": "7616e9af238b89b488a8a4c4dde1660ce73e48035e32883a4cd5905ce6ea0d76",
       "stockSha256": "d044ed66fd7b824892def8b67a392a8b1a4a689c15c62b507146dd0cf556234c"
     },
     {
@@ -285,18 +345,38 @@
     },
     {
       "path": "third_party/blink/renderer/platform/loader/fetch/v8trace-http-tee.h",
-      "sha256": "cacf7ca962a23da44ad21c51f7437da0c17e814412cca57169a222cfa072a3cc",
+      "sha256": "047dbec13c4a26c9cb62a03e097393d4659561243f22290634b77fe3fd932c4f",
       "stockSha256": null
     },
     {
       "path": "third_party/blink/renderer/platform/loader/fetch/v8trace-http.h",
-      "sha256": "7c3968144ed3dc96ab567388921bee4041aa405e1f00f6301cf6b44a01e3a7ea",
+      "sha256": "1cc79c06f3c8e68a74a617d4f58146e966dc8c9d8f0a7d3ab751f95bb18f26a0",
       "stockSha256": null
     },
     {
       "path": "third_party/perfetto/src/tracing/service/tracing_service_endpoints_impl.cc",
       "sha256": "c1cf3806d0f0618f57b2c7a7715075a62336d63aa10a34412758f9b4c4b20264",
       "stockSha256": "5d111f331fa6f084c5f3a1de82c38a6706c0cbd25ad58dbde968069aec681ce2"
+    },
+    {
+      "path": "third_party/perfetto/src/tracing/service/tracing_service_impl.cc",
+      "sha256": "269aab1a8688ca340cda1d4f409331a4bdf60e66dca267d0b08c1f43de586b7d",
+      "stockSha256": "29115998a18649c34c6ccc2380f06bfcaf6dbee262cb9d4f72bbd6c3c840aef2"
+    },
+    {
+      "path": "third_party/perfetto/src/tracing/service/tracing_service_impl.h",
+      "sha256": "7cf65db8484aec38b242d1a885468cb8e0606930583bddd8950803ada9978096",
+      "stockSha256": "5dec7492f4b6ddaab0af1846dcf904c9cf00282b81782ee1f5e53f74028deb64"
+    },
+    {
+      "path": "third_party/perfetto/src/tracing/service/tracing_service_session.h",
+      "sha256": "d767e1426d6e639c67de1ceca76c4d06437b438b589843ef0c21b2d9105dfea4",
+      "stockSha256": "2802801cfcc1f21cbc7835847effc73526a169d95e29021691ab3da9ee3cb92e"
+    },
+    {
+      "path": "third_party/perfetto/src/tracing/service/v8trace-file-writer.h",
+      "sha256": "1d1e476e7334baec7720629a8506a0044b033d23a3c9eaa5c1b5a0f7aeca731c",
+      "stockSha256": null
     },
     {
       "path": "ui/base/ime/win/tsf_bridge.cc",
@@ -350,12 +430,12 @@
     },
     {
       "path": "v8/src/codegen/external-reference.cc",
-      "sha256": "7a70f425b0dd4384588821f6267ccf5fd1f222561c93153d6e6df917875c2ea7",
+      "sha256": "f904ec5a4d6492d70b29a3433181808cf3f2dc253d37c97c47f2b2ce15bd564c",
       "stockSha256": "e05ff97c0f93dd1ab6b81932d16d98c0eaddf604f3723cc794e5be2a41588bc9"
     },
     {
       "path": "v8/src/codegen/external-reference.h",
-      "sha256": "72b2e2894dbfb08322eab0ba3ae24b733c792b0c905d1861d3d4dc4d076169bf",
+      "sha256": "3973a99bcb9fafb54fefc471aa1d3b803bf0e0f18d7596ac90e7f026ec114847",
       "stockSha256": "032abf92147d6353039565699791127a0169fb1a9de62a73579420026bc7f6ab"
     },
     {
@@ -375,7 +455,7 @@
     },
     {
       "path": "v8/src/execution/isolate.cc",
-      "sha256": "3deee5997d98ba4f5ebc3d644730fb23474b13bc177fbcbd42e12899076fe298",
+      "sha256": "7889574b987cd39c7699188990b9a35a75105f5f1ae1db8d61a305d4b4b394f0",
       "stockSha256": "9c5646e54844c84c1cd8d6cea928efe5bd84288fd94b89c66bc4afe2f2a23af4"
     },
     {
@@ -394,6 +474,11 @@
       "stockSha256": "75a1dd2f9c2fdfd21be9182283abc599bfd08f23cb574a0fabde2023190fc7d9"
     },
     {
+      "path": "v8/src/heap/heap.cc",
+      "sha256": "42f82f9761451632d340e6b9175791e9710be8e1b9303c2c9a4f3a1aa76b62ec",
+      "stockSha256": "413b62f10a8f65a4432dd795ebd35b80cb3718fea0f049141f50cc5e5979081e"
+    },
+    {
       "path": "v8/src/inspector/v8-console.cc",
       "sha256": "65e138933290c4feb5c76a8d9a552844e0e36afd582ff6951b483c302704825c",
       "stockSha256": "1c73c75d839304ebe8cc96006a536dc632f938a1e63bba8404f62b45d739a338"
@@ -410,7 +495,7 @@
     },
     {
       "path": "v8/src/interpreter/interpreter-assembler.cc",
-      "sha256": "9415bc4e887df5d99c74a5a20b27a0fbd1d681fb3b8c3316d2f892af17e229db",
+      "sha256": "7809d2585747eb789cf2bc9f3417dbae435ee32efa996a0aeae42287a27cb641",
       "stockSha256": "fa236b242dce37079effaa7ebbc2085d2f74981b73dcdc32e3bb98beb89b1058"
     },
     {
@@ -425,7 +510,7 @@
     },
     {
       "path": "v8/src/runtime/runtime-trace.cc",
-      "sha256": "42a4d89a06aa24116574383715af84d1213efaa5744912d25ce7c5c6d302dfff",
+      "sha256": "6575c335695eca81577566923cd6e76fb69d0c26b5537d8982749ea46d329728",
       "stockSha256": "4acdd285a6ab16ea08cde6720404509575fae9dfb87f630cbdbf864ab43e9b61"
     },
     {
@@ -435,12 +520,12 @@
     },
     {
       "path": "v8/src/runtime/v8trace-arm64.inc",
-      "sha256": "51bf187ab221d7f018c52ba3070f7803f74eaac6bba4dab96ec70aaf7385d22e",
+      "sha256": "39b75fcb058e3b8b7192c1536069b1899d5a0c85a329ea3447b3824eec1c920a",
       "stockSha256": null
     },
     {
       "path": "v8/src/runtime/v8trace-aux-inl.h",
-      "sha256": "a477317bccf3990e6a8a1015ab58629d5e7b2f95c545ac044b6c7c3ec521ebce",
+      "sha256": "946265ef0879298f8abe20ae242c9807be58316f973be2c88aaedbd13762ade2",
       "stockSha256": null
     },
     {
@@ -455,7 +540,7 @@
     },
     {
       "path": "v8/src/runtime/v8trace-browser.h",
-      "sha256": "30e1773893b7f7c83f0e7418418351fbfa68cf8bed381fabcf86e5d087ce0b22",
+      "sha256": "5fbed109e643990fb4fb3ad888114082587061028299ce0021779dc59aea17b6",
       "stockSha256": null
     },
     {
@@ -485,17 +570,17 @@
     },
     {
       "path": "v8/src/runtime/v8trace-detail-inl.h",
-      "sha256": "8f281167eb941e46e46c59965be4ad0d3bc282046f6a237289c6b18412de35d9",
+      "sha256": "09c75662736e568893b269a286e09fc7da29dd3572e9e870d2ede57f12b76de1",
       "stockSha256": null
     },
     {
       "path": "v8/src/runtime/v8trace-detail.h",
-      "sha256": "49f6efeb70e34bca6f4744cacc714050a172fcc22a70dbd57eac01de78128ef4",
+      "sha256": "e68b378783ed7caff6accef884fe49baa7ab812e5c1d1f3091c91597ef29e2e2",
       "stockSha256": null
     },
     {
       "path": "v8/src/runtime/v8trace-env-inl.h",
-      "sha256": "5283acf94339917a123fcdf914a2b8037aa15d86818021cc9be990168d0c9099",
+      "sha256": "29284f377d41adb698b6ae25436f1d3d4bffed41d6d01d1d99050af2648cf596",
       "stockSha256": null
     },
     {
@@ -505,7 +590,7 @@
     },
     {
       "path": "v8/src/runtime/v8trace-env.h",
-      "sha256": "df3556f8d838bb62ac193334216620e05e34f11a51084821b6bcd2bca1d50edc",
+      "sha256": "804790c1b92536aae13caa17a5f031792b24f2329fe6c4d09085f308f7ab3d31",
       "stockSha256": null
     },
     {
@@ -530,12 +615,17 @@
     },
     {
       "path": "v8/src/runtime/v8trace-object-values.h",
-      "sha256": "6db61d22e79a0eea79d346ddba606dc122d2b22bd1f2c6c2734260ddf9db7ed0",
+      "sha256": "26704b12b433db4df617f602c5506517255df073345678a41bcd28f24c3d6361",
       "stockSha256": null
     },
     {
       "path": "v8/src/runtime/v8trace-opcode.h",
-      "sha256": "eb108aa282e54c62de45d3b0b18b69fb3cc0d69054db1da502c2aec85f4a779c",
+      "sha256": "56487ff749c3bb58c9bb671ea29e22f0e8b25f9294ac1bbf860d83efc1709549",
+      "stockSha256": null
+    },
+    {
+      "path": "v8/src/runtime/v8trace-script-intern-cache.h",
+      "sha256": "f590db93531188a96d9c4379fdcbe4da072c5218637acb3c7abc665ac19a097d",
       "stockSha256": null
     },
     {
@@ -550,7 +640,12 @@
     },
     {
       "path": "v8/src/runtime/v8trace-vmp-inl.h",
-      "sha256": "903d8b2fd57865b75020cd9a6ff04f862b022e0d2a0f925106ad60563ab6ae33",
+      "sha256": "a1393a26ee3f61fc03db8284d1a626660502520e35ef7693b6bb4399d858161e",
+      "stockSha256": null
+    },
+    {
+      "path": "v8/src/runtime/v8trace-wire-string-table.h",
+      "sha256": "3f27787c117b79f04a077960bcc65fcae3218f18563131adcb7d922dc99512e5",
       "stockSha256": null
     },
     {

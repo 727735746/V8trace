@@ -22,10 +22,20 @@ Json validate_closure_record(const Json& record, const Json& options) {
   require(scopes == field(snapshot, "scopesObserved") && bindings == field(snapshot, "bindingsObserved") && scopes <= options.at("closureScopes").get<uint64_t>() && bindings <= options.at("closureBindingsLimit").get<uint64_t>(), "Lexical observation count mismatch");
   require(str(snapshot, "coverage") == "context-allocated-chain" || str(snapshot, "coverage") == "partial-budget-or-layout", "Unknown lexical observation coverage");
   if (str(snapshot, "coverage") != "context-allocated-chain") boundaries.push_back({{"reason", "scope-or-binding-budget-or-layout"}, {"critical", true}});
-  if (field(snapshot, "dynamicOrModuleBoundary") == true) boundaries.push_back({{"reason", "dynamic-or-module-state-not-resolved"}, {"critical", true}});
+  if (field(snapshot, "dynamicOrModuleBoundary") == true) boundaries.push_back({{"reason", "dynamic-or-module-state-not-resolved"}, {"critical", false}, {"boundaryEvidence", "closure-lexical-scope-policy"}});
+  const auto is_configured_budget_reason = [](const std::string& reason) {
+    return reason == "depth-budget" || reason == "node-budget" || reason == "property-budget" ||
+           reason == "string-budget" || reason == "typed-array-budget" || reason == "value-graph-budget";
+  };
   std::function<void(const Json&, std::string)> visit = [&](const Json& value, std::string pointer) {
     if (value.is_object()) {
-      if (str(value, "type") == "unavailable" || str(value, "coverage") == "partial") boundaries.push_back({{"reason", str(value, "reason", "value-graph-budget")}, {"pointer", pointer}, {"critical", true}});
+      if (str(value, "type") == "unavailable" || str(value, "coverage") == "partial") {
+        const auto reason = str(value, "reason", "value-graph-budget");
+        const bool configured_budget = is_configured_budget_reason(reason);
+        Json entry{{"reason", reason}, {"pointer", pointer}, {"critical", !configured_budget}};
+        if (configured_budget) entry["boundaryEvidence"] = "closure-value-graph-budget";
+        boundaries.push_back(std::move(entry));
+      }
       for (auto it = value.begin(); it != value.end(); ++it) visit(it.value(), pointer + '/' + it.key());
     } else if (value.is_array()) for (size_t i = 0; i < value.size(); ++i) visit(value[i], pointer + '/' + std::to_string(i));
   }; visit(snapshot.at("scopes"), "/scopes");

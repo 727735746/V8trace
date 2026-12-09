@@ -36,7 +36,7 @@ int main() {
       {"indexeddb-state", "http,script,console,exception,indexeddb"},
       {"wasm-modules", "http,script,console,exception,wasm-module"},
       {"large-log-spool", "http,script,console,exception"},
-      {"http-root-chain", "http,script,console,exception,jscall,native,opcode,causality"}
+      {"http-root-chain", "http,script,console,exception,jscall,native,causality"}
     };
     const std::set<std::string> scoped{"env-target-detail", "sign-call", "native-target", "snapshot-target", "closure-target"};
     const std::vector<std::string> rule_keys{"detailScriptInclude", "detailScriptExclude", "jsFunctionInclude", "jsFunctionExclude", "nativeNameInclude", "nativeNameExclude", "jsValueScriptInclude", "jsValueScriptExclude", "jsValueFunctionInclude", "jsValueFunctionExclude"};
@@ -67,9 +67,9 @@ int main() {
       check(normalized.at("writeBufferBytes") == 8388608 && normalized.at("writeBatchBytes") == 1048576, id + " explicit lossless writer");
       check(normalized.at("rawCdp") == false && normalized.at("headless") == false, id + " no hidden raw/headless");
       check(normalized.at("jsCallValues") == (id != "jscall-structure" && id != "exception-call"), id + " call values mode");
-      check(normalized.at("opcode") == (id == "jsvmp-opcode" || id == "all-short" || id == "http-root-chain"), id + " opcode opt-in");
+      check(normalized.at("opcode") == (id == "jsvmp-opcode" || id == "all-short"), id + " opcode opt-in");
       check(normalized.at("wasm") == (id == "wasm-execution" || id == "all-short"), id + " WASM opt-in");
-      check(normalized.at("objectSnapshots") == (id == "snapshot-target" || id == "all-short" || id == "http-root-chain"), id + " snapshots opt-in");
+      check(normalized.at("objectSnapshots") == (id == "snapshot-target" || id == "all-short"), id + " snapshots opt-in");
       for(auto key:{"httpRootTrace","domTrace","cryptoTrace"}) check(normalized.at(key)==(id=="http-root-chain"),id+" explicit request instrumentation opt-in");
       check(normalized.at("transport") == (id == "cdp-performance" ? "cdp" : "native"), id + " transport contract");
       for (const auto& key : rule_keys) {

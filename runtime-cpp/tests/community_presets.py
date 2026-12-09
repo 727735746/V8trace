@@ -80,7 +80,10 @@ def verify(runtime, assets, chrome, evidence):
             summary = json.loads((output / 'summary.json').read_bytes())
             shutil.copyfile(output / 'summary.json', evidence / (preset + '-summary.json'))
             require(process.returncode == 0 and summary['captureConclusion'] != 'failed', preset + ' capture failed')
-            require(not process.stdout.strip(), 'Capture CLI printed business logs instead of recording files')
+            stdout_lines = process.stdout.decode('utf-8').splitlines()
+            require(len(stdout_lines) == 1 and json.loads(stdout_lines[0]).get('type') == 'summary'
+                and json.loads(stdout_lines[0]).get('captureId') == summary['captureId'] and not process.stderr,
+                'Capture CLI must emit only the single structured summary receipt line on stdout with empty stderr')
             require(summary['integrityConclusion'] == 'complete' and summary['criticalGapCount'] == 0,
                 preset + ' is partial: ' + json.dumps(summary.get('gaps'))[:4000])
             for category in ['env', 'http', 'script', 'console', 'exception']:

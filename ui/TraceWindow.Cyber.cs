@@ -108,7 +108,33 @@ namespace V8Trace {
     public sealed class CyberHeaderPanel : TableLayoutPanel {
         public double AnimationPhase;
         public bool Animate;
+        Color cachedPrimary, cachedSecondary, cachedSurface;
+        SolidBrush glowPrimary, glowSecondary;
+        readonly SolidBrush[] sparkBrushes = new SolidBrush[6];
+        Pen diagonalPen;
         public CyberHeaderPanel() { DoubleBuffered = true; }
+        void ReleaseCache() {
+            if (glowPrimary != null) { glowPrimary.Dispose(); glowPrimary = null; }
+            if (glowSecondary != null) { glowSecondary.Dispose(); glowSecondary = null; }
+            if (diagonalPen != null) { diagonalPen.Dispose(); diagonalPen = null; }
+            for (int i = 0; i < sparkBrushes.Length; ++i) if (sparkBrushes[i] != null) { sparkBrushes[i].Dispose(); sparkBrushes[i] = null; }
+        }
+        void EnsureCache() {
+            if (glowPrimary != null && cachedPrimary == CyberPalette.Primary && cachedSecondary == CyberPalette.Secondary && cachedSurface == CyberPalette.Surface) return;
+            ReleaseCache();
+            cachedPrimary = CyberPalette.Primary; cachedSecondary = CyberPalette.Secondary; cachedSurface = CyberPalette.Surface;
+            glowPrimary = new SolidBrush(Color.FromArgb(36, cachedPrimary));
+            glowSecondary = new SolidBrush(Color.FromArgb(36, cachedSecondary));
+            diagonalPen = new Pen(CyberPalette.Blend(cachedSurface, cachedSecondary, 0.35));
+            for (int i = 0; i < 6; ++i) {
+                var c = i % 2 == 0 ? cachedPrimary : cachedSecondary;
+                sparkBrushes[i] = new SolidBrush(Color.FromArgb(165 + (i % 3) * 40, c));
+            }
+        }
+        protected override void Dispose(bool disposing) {
+            if (disposing) ReleaseCache();
+            base.Dispose(disposing);
+        }
         void DrawSmoke(Graphics graphics) {
             var phase = AnimationPhase * Math.PI * 2;
             for (int layer = 0; layer < 8; ++layer) {
@@ -141,16 +167,15 @@ namespace V8Trace {
         }
         protected override void OnPaint(PaintEventArgs args) {
             base.OnPaint(args);
+            EnsureCache();
             CyberPalette.DrawSpectrum(args.Graphics, new Rectangle(0, Height - (CyberPalette.Theme.Multicolor ? 3 : 2), Width, CyberPalette.Theme.Multicolor ? 3 : 2));
             if (CyberPalette.Theme.Multicolor) {
-                using (var pen = new Pen(CyberPalette.Blend(CyberPalette.Surface, CyberPalette.Secondary, 0.35))) {
-                    for (int x = Width - 220; x < Width - 10; x += 14) args.Graphics.DrawLine(pen, x, Height - 16, x + 6, Height - 22);
-                }
+                for (int x = Width - 220; x < Width - 10; x += 14) args.Graphics.DrawLine(diagonalPen, x, Height - 16, x + 6, Height - 22);
             }
             if (Animate && CyberPalette.Phantom) {
                 args.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 if (CyberPalette.Theme.Id == "phantom-smoke") DrawSmoke(args.Graphics);
-                var glow = new Rectangle(0, Math.Max(0, Height - 20), Width, 20);
+                var glow = new Rectangle(0, Math.Max(0, Height - 20), Math.Max(1, Width), 20);
                 using (var brush = new LinearGradientBrush(glow, Color.Transparent, Color.FromArgb(72, CyberPalette.Primary), 90F)) args.Graphics.FillRectangle(brush, glow);
                 for (int trail = 0; trail < 2; ++trail) {
                     var position = (AnimationPhase * (trail == 0 ? 1 : -0.7) + trail * 0.5) % 1.0;
@@ -165,9 +190,8 @@ namespace V8Trace {
                 for (int i = 0; i < count; ++i) {
                     var x = (float)(((AnimationPhase * 0.7 + i / (double)count) % 1.0) * Width);
                     var y = Height - 15 + (float)Math.Sin(AnimationPhase * Math.PI * 2 + i * 1.8) * 4;
-                    var color = i % 2 == 0 ? CyberPalette.Primary : CyberPalette.Secondary;
-                    using (var brush = new SolidBrush(Color.FromArgb(36, color))) args.Graphics.FillEllipse(brush, x - 3, y - 3, 9, 9);
-                    using (var brush = new SolidBrush(Color.FromArgb(165 + i % 3 * 40, color))) args.Graphics.FillEllipse(brush, x, y, 3, 3);
+                    args.Graphics.FillEllipse(i % 2 == 0 ? glowPrimary : glowSecondary, x - 3, y - 3, 9, 9);
+                    args.Graphics.FillEllipse(sparkBrushes[i % 6], x, y, 3, 3);
                 }
             }
         }
@@ -194,10 +218,13 @@ namespace V8Trace {
             var idleFill = CyberPalette.Blend(CyberPalette.Input, CyberPalette.Text, 0.44);
             var lockedFill = CyberPalette.Blend(CyberPalette.Input, CyberPalette.Muted, 0.62);
             using (var brush = new SolidBrush(checkedNow && enabled ? accent : (lockedChecked ? lockedFill : idleFill))) args.Graphics.FillRectangle(brush, box);
-            var borderColor = checkedNow && enabled ? accent : (lockedChecked ? CyberPalette.Blend(CyberPalette.Muted, CyberPalette.Cyan, 0.30F) : (enabled ? CyberPalette.Blend(CyberPalette.Text, CyberPalette.Cyan, hover ? 0.88F : 0.66F) : CyberPalette.Muted));
+            // Unchecked keeps a neutral edge; hover brightens it but never fills the box,
+            // so the only cyan fill on this control means 'checked'.
+            var idleEdge = CyberPalette.Blend(CyberPalette.Text, CyberPalette.Border, hover ? 0.30F : 0.62F);
+            var borderColor = checkedNow && enabled ? accent : (lockedChecked ? CyberPalette.Blend(CyberPalette.Muted, CyberPalette.Cyan, 0.30F) : (enabled ? idleEdge : CyberPalette.Muted));
             using (var pen = new Pen(borderColor, checkedNow && enabled ? 2.8F : (lockedChecked ? 1.8F : (enabled ? (pressed ? 3.2F : (hover ? 2.8F : 2.4F)) : 1.2F)))) args.Graphics.DrawRectangle(pen, box);
             if (checkedNow && enabled) using (var ring = new Pen(Color.FromArgb(220, CyberPalette.Cyan), 2.0F)) args.Graphics.DrawRectangle(ring, new Rectangle(box.Left - 3, box.Top - 3, box.Width + 6, box.Height + 6));
-            else if (enabled && hover) using (var glow = new Pen(Color.FromArgb(150, CyberPalette.Cyan), 1.2F)) args.Graphics.DrawRectangle(glow, new Rectangle(box.Left - 3, box.Top - 3, box.Width + 6, box.Height + 6));
+            else if (enabled && hover) using (var glow = new Pen(Color.FromArgb(150, CyberPalette.Blend(CyberPalette.Text, CyberPalette.Border, 0.15F)), 1.2F)) args.Graphics.DrawRectangle(glow, new Rectangle(box.Left - 3, box.Top - 3, box.Width + 6, box.Height + 6));
             if (pressed && enabled) {
                 using (var press = new SolidBrush(Color.FromArgb(96, CyberPalette.Cyan))) args.Graphics.FillRectangle(press, box);
                 using (var pressRing = new Pen(Color.FromArgb(255, CyberPalette.Cyan), 3.4F)) args.Graphics.DrawRectangle(pressRing, new Rectangle(box.Left - 3, box.Top - 3, box.Width + 6, box.Height + 6));
@@ -223,7 +250,7 @@ namespace V8Trace {
             }
             var statusLabel = lockedChecked ? "锁定" : stateText;
             int statusWidth = TextRenderer.MeasureText(statusLabel, Font).Width + 6, textLeft = edge + 10;
-            var statusColor = checkedNow && enabled ? CyberPalette.Cyan : (enabled ? CyberPalette.Blend(CyberPalette.Text, CyberPalette.Cyan, 0.55F) : CyberPalette.Muted);
+            var statusColor = checkedNow && enabled ? CyberPalette.Cyan : (enabled ? CyberPalette.Blend(CyberPalette.Text, CyberPalette.Border, 0.30F) : CyberPalette.Muted);
             TextRenderer.DrawText(args.Graphics, Text, Font, new Rectangle(textLeft, 0, Math.Max(0, Width - textLeft - statusWidth - 6), Height), enabled ? CyberPalette.Text : CyberPalette.Muted, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
             TextRenderer.DrawText(args.Graphics, statusLabel, Font, new Rectangle(Width - statusWidth - 4, 0, statusWidth, Height), statusColor, TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
             if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(args.Graphics, new Rectangle(0, 0, Math.Max(0, Width - 1), Math.Max(0, Height - 1)), CyberPalette.Cyan, background);
@@ -272,7 +299,7 @@ namespace V8Trace {
         bool navigationLayoutPending;
         ThemePreferences themePreferences;
         CyberHeaderPanel cyberHeader;
-        readonly System.Windows.Forms.Timer themeAnimation = new System.Windows.Forms.Timer { Interval = 50 };
+        readonly System.Windows.Forms.Timer themeAnimation = new System.Windows.Forms.Timer { Interval = 65 };
         readonly System.Diagnostics.Stopwatch themeAnimationClock = new System.Diagnostics.Stopwatch();
         readonly ThemeMotionCheckBox themeMotion = new ThemeMotionCheckBox { Name = "ThemeMotionToggle", Text = "动态光效", Dock = DockStyle.Fill, Margin = new Padding(0) };
         readonly ComboBox themeSelector = new ComboBox { Name = "ThemeSelector", Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList, DropDownWidth = 255 };

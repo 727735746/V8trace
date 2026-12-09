@@ -116,6 +116,7 @@ class Controller {
       }
     }
     http_drain_ = config->FindBool("httpDrain").value_or(false);
+    startup_trace_handoff_ = config->FindBool("startupTraceHandoff").value_or(false);
     if (http_drain_ && !netlog_enabled_) { Fail("HTTP drain requires its native network witness"); return; }
     if (!base::JSONWriter::Write(*tracing, &trace_config_)) { Fail("Recording trace configuration encoding failed"); return; }
     busy_ = false; waiting_for_browser_ = true; browser_deadline_ = base::TimeTicks::Now() + base::Seconds(30);
@@ -164,8 +165,10 @@ class Controller {
     if (!remaining_) { Stable(); return; }
     if (trace_enabled_) {
       auto* tracing = content::TracingController::GetInstance();
-      if (tracing->IsTracing()) { Fail("Native tracing session already active"); return; }
-      if (base::CommandLine::ForCurrentProcess()->HasSwitch("v8-trace-protobuf-export")) {
+      if (tracing->IsTracing()) {
+        if (!startup_trace_handoff_) { Fail("Native tracing session already active"); return; }
+        trace_started_ = true; adopted_startup_trace_ = true; startup_trace_handoff_ = false; TraceStarted();
+      } else if (base::CommandLine::ForCurrentProcess()->HasSwitch("v8-trace-protobuf-export")) {
         io_->PostTaskAndReplyWithResult(FROM_HERE,
             base::BindOnce([](base::FilePath path) { return base::File(path, base::File::FLAG_CREATE | base::File::FLAG_WRITE); }, output_.AppendASCII(trace_file_)),
             base::BindOnce(&Controller::StartTraceFile, base::Unretained(this)));
@@ -213,7 +216,7 @@ class Controller {
     if (!remaining_) { Ended(); return; }
     if (trace_started_) {
       auto* tracing = content::TracingController::GetInstance();
-      if (base::CommandLine::ForCurrentProcess()->HasSwitch("v8-trace-protobuf-export")) {
+      if (base::CommandLine::ForCurrentProcess()->HasSwitch("v8-trace-protobuf-export") && !adopted_startup_trace_) {
         if (!tracing->StopTracingToFile(base::BindOnce(&Controller::FileTraceStopped, base::Unretained(this)))) { Fail("Native streaming trace stop rejected"); return; }
       } else {
         auto endpoint = content::TracingController::CreateFileEndpoint(output_.AppendASCII(trace_file_), base::BindOnce(&Controller::TraceStopped, base::Unretained(this)), base::TaskPriority::USER_BLOCKING);
@@ -245,7 +248,7 @@ class Controller {
     if (state_ == "resuming") Stable(); else Ended();
   }
   void Ended() {
-    trace_started_ = netlog_started_ = false; paused_ = true;
+    trace_started_ = netlog_started_ = adopted_startup_trace_ = false; paused_ = true;
     last_window_ = base::DictValue(); last_window_.Set("index", base::NumberToString(window_)); last_window_.Set("trace", trace_file_); last_window_.Set("netlog", netlog_file_); last_window_.Set("startedAt", base::NumberToString(window_started_)); last_window_.Set("finishedAt", base::NumberToString(base::Time::Now().InMillisecondsSinceUnixEpoch()));
     last_window_.Set("traceFormat", base::CommandLine::ForCurrentProcess()->HasSwitch("v8-trace-protobuf-export") ? "perfetto-protobuf" : "json");
     last_window_.Set("traceExportProtocol", "v8trace/perfetto-file-export/2");
@@ -302,6 +305,7 @@ class Controller {
   bool started_ = false, busy_ = false, paused_ = true, waiting_for_browser_ = false, navigated_ = false, shutting_down_ = false;
   bool trace_enabled_ = false, netlog_enabled_ = false, trace_started_ = false, netlog_started_ = false, finishing_ = false;
   bool http_drain_ = false, http_navigation_committed_ = false;
+  bool startup_trace_handoff_ = false, adopted_startup_trace_ = false;
   int remaining_ = 0; uint64_t sequence_ = 0, window_ = 0; int64_t window_started_ = 0;
   uint64_t max_trace_file_bytes_ = 0;
   std::string capture_id_, token_, trace_config_, state_ = "starting", error_, trace_file_, netlog_file_;

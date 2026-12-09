@@ -50,6 +50,7 @@ void derive_runtime_causality(Store& store,const Json& options) {
   try{auto summary_path=store.filename("causality-summary.json");if(fs::is_regular_file(summary_path))previous=load_json(summary_path);}catch(const std::exception&){}
   const uint64_t native_records=previous.is_object()?previous.value("records",uint64_t{0}):0;
   if(native_records>0)return;
+  store.flush();
   std::vector<Json> all;
   try{
     auto resources=store.filename("catalog/resources.jsonl");

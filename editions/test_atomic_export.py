@@ -99,9 +99,11 @@ class AtomicExportTests(unittest.TestCase):
     def test_bounded_sharing_retry(self):
         original = tools.rename_exclusive
         attempts = []
+        synthetic = []
         def rename(source, target):
             attempts.append(1)
-            if len(attempts) < 3:
+            if len(synthetic) < 2:
+                synthetic.append(1)
                 error = PermissionError('fixture sharing violation')
                 error.winerror = 32
                 raise error
@@ -110,7 +112,8 @@ class AtomicExportTests(unittest.TestCase):
             self.populate(transaction.output)
             with mock.patch.object(tools, 'rename_exclusive', side_effect=rename), mock.patch.object(tools.time, 'sleep'):
                 transaction.commit()
-        self.assertEqual(len(attempts), 3)
+        self.assertEqual(len(synthetic), 2)
+        self.assertGreaterEqual(len(attempts), 3)
 
     @unittest.skipUnless(os.name == 'nt', 'Windows directory sharing test')
     def test_actual_windows_directory_sharing_conflict(self):

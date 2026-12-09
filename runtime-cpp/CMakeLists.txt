@@ -289,12 +289,21 @@ add_test(NAME recording COMMAND v8trace-recording-tests)
 set_tests_properties(buffer recording PROPERTIES TIMEOUT 60)
 install(TARGETS v8trace-runtime RUNTIME DESTINATION runtime COMPONENT Runtime)
 install(FILES ../scenario_presets.json ../case_prompt_templates.json DESTINATION app/v8-trace COMPONENT Runtime)
-file(READ "${CMAKE_CURRENT_SOURCE_DIR}/../hooks.js" hook_module)
-string(FIND "${hook_module}" "function installDiagnosticHooks(" hook_begin)
-string(FIND "${hook_module}" "\nfunction createHookSource(" hook_end)
-math(EXPR hook_length "${hook_end} - ${hook_begin}")
-string(SUBSTRING "${hook_module}" ${hook_begin} ${hook_length} hook_source)
-file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/diagnostic-hooks.js" "${hook_source}")
+set(INPUT "${CMAKE_CURRENT_SOURCE_DIR}/../hooks.js")
+set(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/diagnostic-hooks.js")
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/extract_diagnostic_hooks.cmake")
+unset(INPUT)
+unset(OUTPUT)
+add_custom_command(
+  OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/diagnostic-hooks.js"
+  COMMAND "${CMAKE_COMMAND}"
+    "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/../hooks.js"
+    "-DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/diagnostic-hooks.js"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/extract_diagnostic_hooks.cmake"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../hooks.js" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/extract_diagnostic_hooks.cmake"
+  VERBATIM)
+add_custom_target(v8trace_diagnostic_hooks ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/diagnostic-hooks.js")
+add_dependencies(v8trace-runtime v8trace_diagnostic_hooks)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/diagnostic-hooks.js" DESTINATION app/v8-trace COMPONENT Runtime)
 install(FILES README.md DESTINATION . COMPONENT Runtime)
 install(FILES JSVMP与缓冲说明.md DESTINATION . COMPONENT Runtime)
@@ -303,7 +312,7 @@ install(FILES "${ixwebsocket_SOURCE_DIR}/LICENSE.txt" DESTINATION licenses RENAM
 install(FILES "${zlib_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME zlib.txt COMPONENT Runtime)
 install(FILES "${brotli_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME brotli.txt COMPONENT Runtime)
 install(FILES "${zstd_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME zstd.txt COMPONENT Runtime)
-install(FILES licenses/sqlite.txt DESTINATION licenses COMPONENT Runtime)
+install(FILES licenses/sqlite.txt licenses/perfetto.txt DESTINATION licenses COMPONENT Runtime)
 install(FILES "${re2_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME re2.txt COMPONENT Runtime)
 install(FILES "${abseil_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME abseil.txt COMPONENT Runtime)
 install(FILES MCP搜索分析说明.md trace-search来源与适配.md mcp-client.example.json DESTINATION . COMPONENT Runtime)

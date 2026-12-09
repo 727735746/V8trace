@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$OutputPath,
     [string]$BuildRoot,
@@ -62,9 +62,9 @@ if(Test-Path -LiteralPath (Join-Path $build 'CMakeCache.txt')){
 }
 & cmake -S (Join-Path $PSScriptRoot 'runtime-cpp') -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release ('-DV8TRACE_EDITION=' + $Edition)
 if ($LASTEXITCODE -ne 0) { throw "CMake 配置失败：$LASTEXITCODE" }
-if($priorDependencies){Invoke-V8TraceBuildTool -Tool artifact_binding -Arguments @('check-dependencies','--dependencies',$priorDependencies)}
 $dependencies=Join-Path $attempt 'dependency-inputs.json'
-Invoke-V8TraceBuildTool -Tool artifact_binding -Arguments @('dependencies','--build',$build,'--output',$dependencies)
+if($priorDependencies){Invoke-V8TraceBuildTool -Tool artifact_binding -Arguments @('dependencies','--build',$build,'--prior',$priorDependencies,'--output',$dependencies)}
+else{Invoke-V8TraceBuildTool -Tool artifact_binding -Arguments @('dependencies','--build',$build,'--output',$dependencies)}
 Invoke-V8TraceBuildTool -Tool artifact_binding -Arguments @('check-source','--snapshot',$inputs,'--scope','runtime')
 & cmake --build $build --parallel $Jobs
 if ($LASTEXITCODE -ne 0) { throw "C++ 编译失败：$LASTEXITCODE" }
@@ -81,7 +81,7 @@ Copy-Item -LiteralPath (Join-Path $build 'v8trace-runtime.exe') -Destination $ru
 foreach($name in @('trace_processor_shell.exe','trace-converter.json')){Copy-Item -LiteralPath (Join-Path $build $name) -Destination $runtime}
 $identity = Get-V8TraceRuntimeIdentity -Runtime (Join-Path $runtime 'v8trace-runtime.exe')
 if ($identity.edition.protocol -ne 'v8trace/edition/1' -or $identity.edition.id -ne $Edition -or -not $identity.edition.buildTimeIdentity) { throw '构建内核版本与打包请求不一致' }
-foreach ($name in @('scenario_presets.json','case_prompt_templates.json','case_prompts.js')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $assets }
+foreach ($name in @('scenario_presets.json','case_prompt_templates.json')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $assets }
 Copy-Item -LiteralPath (Join-Path $build 'diagnostic-hooks.js') -Destination $assets
 $encoding = [System.Text.UTF8Encoding]::new($false)
 [System.IO.File]::WriteAllText((Join-Path $runtime 'runtime.json'), '{"engine":"cpp","automaticFallback":false}', $encoding)
@@ -141,30 +141,45 @@ if ($NativeChromePath) {
         $inventory = Get-Content -LiteralPath $inventoryFile -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($inventory.schemaVersion -ne 1 -or $inventory.protocol -ne 'v8trace/runtime-files/1' -or @($inventory.files).Count -gt 100000 -or @($inventory.files).Count -lt 3 -or $inventory.descriptorSha256 -ne (Get-FileHash -LiteralPath (Join-Path $browserRoot 'v8trace-opcode.json')).Hash.ToLowerInvariant()) { throw '浏览器运行文件清单与身份描述不一致，请重新执行 Chromium Package。' }
         $files = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $verifiedParents = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $verifiedParents.Add($browserRoot) | Out-Null
         foreach ($relative in $inventory.files) {
             if ($relative -isnot [string] -or [IO.Path]::IsPathRooted($relative) -or -not $files.Add($relative)) { throw '浏览器运行文件清单包含无效或重复路径。' }
             $origin = [IO.Path]::GetFullPath((Join-Path $browserRoot $relative))
             $target = [IO.Path]::GetFullPath((Join-Path $destination $relative))
-            if (-not $origin.StartsWith($browserRoot+'\',[StringComparison]::OrdinalIgnoreCase) -or -not $target.StartsWith($destination+'\',[StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $origin -PathType Leaf)) { throw ('浏览器运行文件缺失或越出目录：'+$relative) }
-            $item = Get-Item -LiteralPath $origin
-            while ($item -and $item.FullName -ne $browserRoot) {
-                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw ('浏览器运行文件经过重解析路径：'+$relative) }
-                $item = if ($item -is [IO.FileInfo]) { $item.Directory } else { $item.Parent }
+            if (-not $origin.StartsWith($browserRoot+'\',[StringComparison]::OrdinalIgnoreCase) -or -not $target.StartsWith($destination+'\',[StringComparison]::OrdinalIgnoreCase) -or -not [IO.File]::Exists($origin)) { throw ('浏览器运行文件缺失或越出目录：'+$relative) }
+            if (([IO.File]::GetAttributes($origin) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw ('浏览器运行文件经过重解析路径：'+$relative) }
+            $parentDir = [IO.Path]::GetDirectoryName($origin)
+            while ($parentDir -and -not $verifiedParents.Contains($parentDir)) {
+                if (([IO.File]::GetAttributes($parentDir) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw ('浏览器运行文件经过重解析路径：'+$relative) }
+                $verifiedParents.Add($parentDir) | Out-Null
+                $parentDir = [IO.Path]::GetDirectoryName($parentDir)
             }
         }
         foreach ($name in @('chrome.exe','chrome.dll','v8trace-opcode.json')) { if (-not $files.Contains($name)) { throw ('浏览器清单缺少核心文件：'+$name) } }
+        $createdDirs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($relative in $files) {
             $target = Join-Path $destination $relative
-            New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
-            Copy-Item -LiteralPath (Join-Path $browserRoot $relative) -Destination $target
+            $targetDir = [IO.Path]::GetDirectoryName($target)
+            if ($createdDirs.Add($targetDir)) { [IO.Directory]::CreateDirectory($targetDir) | Out-Null }
+            [IO.File]::Copy((Join-Path $browserRoot $relative), $target, $false)
         }
     } else { throw 'Native browser packaging requires its exact runtime inventory.' }
     $copiedInventory=Join-Path $destination 'v8trace-runtime-files.json'
-    if(-not(Test-Path -LiteralPath $copiedInventory)){Copy-Item -LiteralPath $inventoryFile -Destination $copiedInventory}
+    if(-not [IO.File]::Exists($copiedInventory)){[IO.File]::Copy($inventoryFile, $copiedInventory, $false)}
     & icacls.exe $destination /grant '*S-1-15-2-2:(OI)(CI)(RX)'
     if ($LASTEXITCODE -ne 0) { throw 'Chromium LPAC 权限初始化失败' }
 }
-$files = @(Get-ChildItem -LiteralPath $output -File -Recurse | ForEach-Object { [ordered]@{ path=$_.FullName.Substring($output.TrimEnd('\').Length + 1); bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() } })
+$sha256Alg = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $prefixLen = $output.TrimEnd('\').Length + 1
+    $files = @([IO.DirectoryInfo]::new($output).EnumerateFiles('*', [IO.SearchOption]::AllDirectories) | Sort-Object FullName | ForEach-Object {
+        $stream = [IO.File]::OpenRead($_.FullName)
+        try { $digest = [BitConverter]::ToString($sha256Alg.ComputeHash($stream)).Replace('-', '').ToLowerInvariant() }
+        finally { $stream.Dispose() }
+        [ordered]@{ path=$_.FullName.Substring($prefixLen); bytes=$_.Length; sha256=$digest }
+    })
+} finally { $sha256Alg.Dispose() }
 $manifest = [ordered]@{ schemaVersion=1; product='V8 Trace Studio'; author='Alcohol'; runtime='cpp'; runtimeVersion='2.0.0'; target='Windows x64'; frontend='WinForms'; nodeRequired=$false; automaticRuntimeFallback=$false; builtAt=[DateTimeOffset]::UtcNow.ToString('o'); codeSigned=$false; files=$files }
 $inputDocument=Get-Content -LiteralPath $inputs -Raw -Encoding UTF8 | ConvertFrom-Json
 $manifest.packageBatchId=$PackageBatchId

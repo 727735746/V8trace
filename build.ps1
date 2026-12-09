@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$OutputPath,
     [string]$BuildRoot,
@@ -6,7 +6,9 @@ param(
     [string]$PackageBatchId,
     [string]$WorkspacePlan,
     [ValidateSet('community','professional')][string]$Edition,
-    [ValidateRange(1, 4)][int]$Jobs = 1
+    [ValidateRange(1, 4)][int]$Jobs = 1,
+    [int64]$RequiredMemoryBytes = 0,
+    [int64]$RequiredCommitBytes = 0
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'

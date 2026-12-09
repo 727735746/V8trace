@@ -50,6 +50,7 @@ struct SortDiskSpaceShortage : std::runtime_error {
   uint64_t requiredBytes;
   uint64_t availableBytes;
 };class RecordingControl;
+const Json* find_field(const Json& value, std::string_view key);
 std::string text(const Json& value);
 std::string str(const Json& value, std::string_view key, std::string fallback = "");
 Json field(const Json& value, std::string_view key, Json fallback = nullptr);
@@ -70,11 +71,62 @@ std::string base64(std::string_view bytes);
 std::string unbase64(std::string_view encoded);
 std::string utf16le(std::string_view wtf8);
 std::string replacement_utf8(std::string_view wtf8);
+std::string sanitize_utf8(std::string_view raw, size_t max_bytes = std::string_view::npos);
 std::vector<std::string> split(std::string_view value, char separator);
 std::string trim(std::string value);
 std::string lower(std::string value);
 bool safe_uint(const Json& value, bool positive = false);
 uint64_t decimal(std::string_view value);
+
+inline bool is_lower_hex_char(char c) noexcept {
+  return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+inline bool is_positive_decimal(std::string_view s) noexcept {
+  if (s.empty() || s[0] < '1' || s[0] > '9') return false;
+  for (size_t i = 1; i < s.size(); ++i) {
+    if (s[i] < '0' || s[i] > '9') return false;
+  }
+  return true;
+}
+inline bool is_even_lower_hex(std::string_view s) noexcept {
+  if (s.empty() || (s.size() & 1u) != 0) return false;
+  for (char c : s) {
+    if (!is_lower_hex_char(c)) return false;
+  }
+  return true;
+}
+inline bool is_lower_hex_range(std::string_view s, size_t min_len, size_t max_len) noexcept {
+  if (s.size() < min_len || s.size() > max_len) return false;
+  for (char c : s) {
+    if (!is_lower_hex_char(c)) return false;
+  }
+  return true;
+}
+inline bool is_lower_hex64(std::string_view s) noexcept {
+  return is_lower_hex_range(s, 64, 64);
+}
+inline bool is_uuid_tmp_name(std::string_view name) noexcept {
+  if (name.size() != 40 || name.substr(36) != ".tmp") return false;
+  for (size_t i = 0; i < 36; ++i) {
+    const char c = name[i];
+    if (c != '-' && !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+  }
+  return true;
+}
+inline bool is_windows_device_stem(std::string_view component) noexcept {
+  const auto dot = component.find('.');
+  auto stem = component.substr(0, dot);
+  while (!stem.empty() && (stem.back() == ' ' || stem.back() == '.')) stem.remove_suffix(1);
+  if (stem.size() != 3 && stem.size() != 4) return false;
+  char buf[4]{};
+  for (size_t i = 0; i < stem.size(); ++i) {
+    const char c = stem[i];
+    buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+  }
+  const std::string_view folded(buf, stem.size());
+  if (folded.size() == 3) return folded == "con" || folded == "prn" || folded == "aux" || folded == "nul";
+  return (folded.starts_with("com") || folded.starts_with("lpt")) && folded[3] >= '1' && folded[3] <= '9';
+}
 
 class JsonReader {
  public:
@@ -83,13 +135,14 @@ class JsonReader {
   void white();
   void expect(char value);
   int peek();
+  int get();
+  std::string_view take_plain_run();
   bool ended();
   // Bytes consumed from the underlying stream. The capture decoder reports
   // this while it drains multi-hundred-megabyte native trace files.
   uint64_t consumed() const { return consumed_; }
  private:
-  static constexpr size_t buffer_size_ = 1u << 20;
-  int get();
+  static constexpr size_t buffer_size_ = 65536;
   bool fill();
   std::istream& input_;
   std::unique_ptr<char[]> buffer_;
@@ -99,6 +152,23 @@ class JsonReader {
   bool eof_ = false;
   size_t depth_ = 0;
   std::string string();
+};
+
+class MemoryJsonReader {
+ public:
+  explicit MemoryJsonReader(std::string_view input) noexcept : input_(input) {}
+  Json value();
+  void white() noexcept;
+  void expect(char value);
+  int peek() const noexcept;
+  int get() noexcept;
+  std::string_view take_plain_run() noexcept;
+  bool ended() noexcept;
+  uint64_t consumed() const noexcept { return position_; }
+ private:
+  std::string_view input_;
+  size_t position_ = 0;
+  size_t depth_ = 0;
 };
 Json parse(std::string_view data);
 std::string dump(const Json& value, int indent = -1);
@@ -201,7 +271,8 @@ class Trace {
   explicit Trace(const fs::path& file, std::string array_key = "traceEvents", uint64_t detail_budget_bytes = 0,
                  uint64_t decode_timeout_ms = 0,
                  std::function<void(uint64_t events, uint64_t consumed_bytes, uint64_t elapsed_ms)> progress = {},
-                 uint64_t max_detail_events = 0);
+                 uint64_t max_detail_events = 0,
+                 const std::atomic_bool* stop = nullptr);
   ~Trace();
   Trace(const Trace&) = delete;
   Trace& operator=(const Trace&) = delete;
@@ -215,7 +286,7 @@ class Trace {
   fs::path directory_;
 };
 Json diagnostics(const Json& properties);
-void record_global_counters(Store& store, const Json& stats);
+void record_global_counters(Store& store, const Json& stats, const Json& options = Json::object());
 Json import_browser_stdio(Store& store, uint64_t native_trace_bytes = 0, bool native_flush_verified = false);
 Json discover_vmp(const fs::path& trace, const fs::path& output, const Json& options = Json::object());
 void import_causality(Trace& trace, Store& store, const Json& options);

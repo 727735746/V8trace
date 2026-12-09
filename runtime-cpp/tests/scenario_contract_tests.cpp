@@ -76,6 +76,15 @@ int main() {
     check(diagnostic.at("source") == "v8trace-call-stats" && diagnostic.at("producer") == "22388/6752/instance:1", "producer identity never overwrites the mapped source");
     check(diagnostic.at("suggestedOptions").empty(), "missing producer statistics is not patched by raising budgets");
     {
+      auto segmented = options; segmented["nativeWindowSeconds"] = 20; segmented["durationSeconds"] = 200;
+      Json pause_gap{{"gapSeq", 12}, {"reason", "native-recording-pause-window"}, {"critical", false},
+        {"details", {{"segment", 2}, {"pauseMilliseconds", 54300}, {"cumulativePauseMilliseconds", 54900}}}};
+      auto pause_diagnostic = gap_diagnostic(pause_gap, segmented);
+      check(pause_diagnostic.at("stage") == "recording" && pause_diagnostic.at("source") == "v8trace-native-recording", "a recording pause keeps its own stage and source");
+      check(str(pause_diagnostic, "action").find("nativeWindowSeconds") != std::string::npos, "the pause action points at the continuous recording switch");
+      check(pause_diagnostic.at("relatedOptions").at("nativeWindowSeconds") == 20 && pause_diagnostic.at("automaticallyApplied") == false, "the pause evidence names the observed segmentation without applying anything");
+    }
+    {
       auto loss = options; loss["nativeTraceBufferKb"] = 1048576; loss["durationSeconds"] = 30;
       Json lost{{"gapSeq", 1}, {"reason", "native-trace-data-loss"}, {"critical", true}, {"details", {{"stat", "traced_buf.0.chunks_discarded"}}}};
       auto discarded = gap_diagnostic(lost, loss);
@@ -140,6 +149,7 @@ int main() {
       {"native-tracing-start-ack-timeout", "browser-stdio|chromium-perfetto-consumer-host"},
       {"native-browser-child-disconnect", "browser-stdio|chromium-child-process"},
       {"native-browser-process-fatal", "browser-stdio|chromium-browser-process"},
+      {"jscall-closure-boundary", "detail-import|v8trace-closure"},
       {"jscall-writer-stats-missing", "detail-import|v8trace-call-stats"},
       {"jscall-final-statistics-unavailable", "detail-import|v8trace-call-stats"},
       {"detail-probed-channel-stream-missing", "detail-import|v8trace-detail-import"},
@@ -282,11 +292,16 @@ int main() {
       import_browser_stdio(store);
       auto summary = store.finalize({{"captureConclusion", "collected"}});
       auto gaps = summary.at("gaps");
-      check(gaps.size() == 2, "each disconnected child process is reported once");
-      check(gaps.at(0).at("critical") == false && gaps.at(0).at("details").at("sourceService") == "resource_coordinator"
-            && gaps.at(0).at("details").at("affectsTraceStream") == false, "memory instrumentation disconnect does not fake a trace-stream loss");
-      check(gaps.at(1).at("critical") == true && gaps.at(1).at("details").at("sourceService") == "tracing"
-            && gaps.at(1).at("details").at("affectsTraceStream") == true, "tracing-service disconnect stays critical");
+      auto notices = summary.at("notices");
+      check(gaps.size() == 1, "a memory instrumentation dump failure is not a capture gap");
+      check(notices.size() == 1 && str(notices.at(0), "reason") == "native-browser-memory-dump-request-failed"
+            && notices.at(0).at("details").at("childProcessId") == 8592
+            && str(notices.at(0).at("details"), "sourceService") == "resource_coordinator"
+            && str(notices.at(0).at("details"), "classification") == "memory-instrumentation-client-disconnect"
+            && notices.at(0).at("details").at("affectsTraceStream") == false,
+            "the memory instrumentation client disconnect is kept as a notice with its own evidence");
+      check(gaps.at(0).at("critical") == true && gaps.at(0).at("details").at("sourceService") == "tracing"
+            && gaps.at(0).at("details").at("affectsTraceStream") == true, "tracing-service disconnect stays critical");
       check(summary.at("captureConclusion") == "partial", "only the tracing-service disconnect downgrades the conclusion");
     }
     {

@@ -110,7 +110,7 @@ int worker(const fs::path& assets) {
             else if(command=="viewer-index"){viewer.reset();viewer=std::make_unique<EvidenceViewer>(path(str(request,"capture")),[&](const Json& item){auto progress=item;progress["id"]=id;send(progress);},&cancel);result=viewer->stats();}
             else {if(!viewer)throw std::runtime_error("Build an evidence index first");auto options=field(request,"options",Json::object());if(command=="viewer-query")result=viewer->query(options);else if(command=="viewer-read")result=viewer->read(options);else if(command=="viewer-copy")result=viewer->copy(options);else throw std::runtime_error("Unknown viewer command");}
             result.update({{"type",command},{"id",id}});active=false;send(result);
-          }catch(const std::exception& error){active=false;send({{"type",command=="events"?"error":"studio-error"},{"id",id},{"command",command},{"error",error.what()}});}
+          }catch(const std::exception& error){active=false;send({{"type",command=="events"?"error":"studio-error"},{"id",id},{"command",command},{"error",sanitize_utf8(error.what())}});}
         });
       }
       else if (command == "start") {
@@ -119,16 +119,34 @@ int worker(const fs::path& assets) {
         task = std::thread([&, options, id, control] {
           Json previews = Json::array(); uint64_t omitted = 0; auto previous = std::chrono::steady_clock::now(); std::string previous_phase;
           auto flush = [&] { if (!previews.empty()) { send({{"type", "events"}, {"id", id}, {"events", previews}, {"droppedPreviews", omitted}}); previews = Json::array(); } };
-          try { auto summary = capture(options, assets, cancel, [&](Json progress) { if (str(progress, "type") == "recording-state") { progress["id"] = field(progress, "ready") == true && !str(progress, "requestId").empty() ? progress.at("requestId") : id; send(progress); return; } auto point = std::chrono::steady_clock::now(); auto phase = str(progress, "phase"); if (phase == previous_phase && point - previous < std::chrono::milliseconds(250)) return; previous = point; previous_phase = std::move(phase); progress.update({{"type", "progress"}, {"id", id}, {"droppedPreviews", omitted}}); send(progress); flush(); }, [&](const Json& event) { if (previews.size() < 100) previews.push_back(preview(event)); else ++omitted; }, control.get()); flush(); Json completed{{"type", str(summary, "captureConclusion") == "failed" ? "error" : "completed"}, {"id", id}, {"output", options.at("output")}, {"summary", summary}, {"droppedPreviews", omitted}}; if (summary.contains("error")) completed["error"] = summary["error"]; send(completed); }
-          catch (const std::exception& e) { if (control) control->finish(true); send({{"type", "error"}, {"id", id}, {"error", e.what()}, {"output", options.at("output")}}); } active = false;
+          try { auto summary = capture(options, assets, cancel, [&](Json progress) { if (str(progress, "type") == "recording-state") { progress["id"] = field(progress, "ready") == true && !str(progress, "requestId").empty() ? progress.at("requestId") : id; send(progress); return; } auto point = std::chrono::steady_clock::now(); auto phase = str(progress, "phase"); if (phase == previous_phase && point - previous < std::chrono::milliseconds(250)) return; previous = point; previous_phase = std::move(phase); progress.update({{"type", "progress"}, {"id", id}, {"droppedPreviews", omitted}}); send(progress); flush(); }, [&](const Json& event) { if (previews.size() < 100) previews.push_back(preview(event)); else ++omitted; }, control.get()); flush(); Json completed{{"type", str(summary, "captureConclusion") == "failed" ? "error" : "completed"}, {"id", id}, {"output", options.at("output")}, {"summary", summary}, {"droppedPreviews", omitted}}; if (summary.contains("error")) completed["error"] = summary["error"]; active = false; send(completed); }
+          catch (const std::exception& e) { if (control) control->finish(true); active = false; send({{"type", "error"}, {"id", id}, {"error", sanitize_utf8(e.what())}, {"output", options.at("output")}}); }
         });
       } else if (command == "tcp-send") {
         auto directory = path(str(message, "capture")); auto options = field(message, "options", Json::object()); recording.reset(); cancel = false; active = true;
-        task = std::thread([&, directory, options, id] { try { auto receipt = tcp_send(directory, options, [&](Json value) { value["id"] = id; send(value); }, &cancel); send({{"type", "transferred"}, {"id", id}, {"summary", receipt}, {"output", utf8(directory)}}); } catch (const std::exception& e) { send({{"type", "error"}, {"id", id}, {"error", e.what()}}); } active = false; });
-      } else if (command == "inspect") { auto inspected = inspect_capture(path(str(message, "capture"))); send({{"type", "inspected"}, {"id", id}, {"output", inspected.at("root")}, {"summary", inspected.at("summary")}}); }
-      else if (command == "export") { auto output = fs::absolute(path(str(message, "output"))); auto summary = export_case(path(str(message, "capture")), output); send({{"type", "exported"}, {"id", id}, {"output", utf8(output)}, {"summary", summary}}); }
+        task = std::thread([&, directory, options, id] { try { auto receipt = tcp_send(directory, options, [&](Json value) { value["id"] = id; send(value); }, &cancel); active = false; send({{"type", "transferred"}, {"id", id}, {"summary", receipt}, {"output", utf8(directory)}}); } catch (const std::exception& e) { active = false; send({{"type", "error"}, {"id", id}, {"error", sanitize_utf8(e.what())}}); } });
+      } else if (command == "inspect" || command == "export") {
+        auto request = message; recording.reset(); cancel = false; active = true;
+        task = std::thread([&, request, id, command] {
+          try {
+            if (command == "inspect") {
+              auto inspected = inspect_capture(path(str(request, "capture")));
+              active = false;
+              send({{"type", "inspected"}, {"id", id}, {"output", inspected.at("root")}, {"summary", inspected.at("summary")}});
+            } else {
+              auto output = fs::absolute(path(str(request, "output")));
+              auto summary = export_case(path(str(request, "capture")), output);
+              active = false;
+              send({{"type", "exported"}, {"id", id}, {"output", utf8(output)}, {"summary", summary}});
+            }
+          } catch (const std::exception& e) {
+            active = false;
+            send({{"type", "error"}, {"id", id}, {"command", command}, {"error", sanitize_utf8(e.what())}});
+          }
+        });
+      }
       else throw std::runtime_error("Unknown GUI command: " + command);
-    } catch (const std::exception& e) { send({{"type", command == "case-prompt" ? "case-prompt-error" : (command == "pause-recording" || command == "resume-recording") ? "recording-control-error" : (command == "config-preview" || command == "preflight" || command.starts_with("viewer-") || command.starts_with("causality-")) ? "studio-error" : "error"}, {"id", id}, {"error", e.what()}}); }
+    } catch (const std::exception& e) { send({{"type", command == "case-prompt" ? "case-prompt-error" : (command == "pause-recording" || command == "resume-recording") ? "recording-control-error" : (command == "config-preview" || command == "preflight" || command.starts_with("viewer-") || command.starts_with("causality-")) ? "studio-error" : "error"}, {"id", id}, {"error", sanitize_utf8(e.what())}}); }
   }
   cancel = true; join(); return 0;
 }
@@ -164,10 +182,10 @@ int runtime_main(int argc, char** argv) {
     if (import_spool_ignored) { options["chunkSpool"] = false; options.erase("streamSpoolPath"); }
     auto o = validate_options(options, assets, false); auto source = fs::canonical(path(str(flags, "trace"))); if(!fs::is_regular_file(source))throw std::runtime_error("Import trace must be a regular file"); auto output = path(str(o, "output")); fs::create_directories(output.parent_path()); Store store(output, o); auto raw = store.filename("native-output/trace.json"); fs::copy_file(source, raw);
     store.json("capture-options.json", {{"schemaVersion",1},{"protocol","v8trace/capture-options/1"},{"options",o},{"importSpoolIgnored",import_spool_ignored},{"importSpoolPolicy","import rebuilds events from the native trace and never duplicates the capture chunk spool"}});
-    const char* progress_env = std::getenv("V8TRACE_DECODE_PROGRESS"); const bool progress_enabled = progress_env != nullptr && *progress_env != '\0' && std::string(progress_env) != "0"; auto decode_progress = [progress_enabled](uint64_t decoded_events, uint64_t consumed_bytes, uint64_t elapsed_ms) { if (progress_enabled) { std::cerr << "{\"type\":\"decode-progress\",\"events\":" << decoded_events << ",\"bytes\":" << consumed_bytes << ",\"elapsedMs\":" << elapsed_ms << "}\n"; } }; Trace trace(raw, "traceEvents", detail_decode_budget_bytes(o), o.value("decodeTimeout", 0ULL), decode_progress, o.value("maxDetailEvents", 0ULL)); if (!trace.has_array) throw std::runtime_error("Trace has no traceEvents"); auto stats = diagnostics(trace.properties);
+    const char* progress_env = std::getenv("V8TRACE_DECODE_PROGRESS"); const bool progress_enabled = progress_env != nullptr && *progress_env != '\0' && std::string(progress_env) != "0"; auto decode_progress = [progress_enabled](uint64_t decoded_events, uint64_t consumed_bytes, uint64_t elapsed_ms) { if (progress_enabled) { std::cerr << "{\"type\":\"decode-progress\",\"events\":" << decoded_events << ",\"bytes\":" << consumed_bytes << ",\"elapsedMs\":" << elapsed_ms << "}\n"; } }; Trace trace(raw, "traceEvents", detail_decode_budget_bytes(o), o.value("decodeTimeout", 0ULL), decode_progress, o.value("maxDetailEvents", 0ULL), &interrupted); if (!trace.has_array) throw std::runtime_error("Trace has no traceEvents"); auto stats = diagnostics(trace.properties);
     if (field(stats, "finalFlushSucceeded") != true) store.gap("native-trace-flush-not-verified", stats);
     for (auto& loss : stats.at("losses")) store.gap("native-trace-data-loss", loss);
-    record_global_counters(store, stats);
+    record_global_counters(store, stats, o);
     store.json("native-decoder.json", {{"runtime", "cpp"}, {"eventCount", trace.event_count}, {"ordering", trace.sort_statistics}, {"streaming", true}, {"externalSortMemoryBytes", 67108864}, {"sortRunBytes", 67108864}, {"mergeFanIn", 16}, {"rawLinePassthrough", true}});
     import_trace(trace, store, o); if (o.at("correlations") == true) correlate(store); auto summary = store.finalize({{"backend", "chromium-native"}, {"transport", "native"}, {"runtime", "cpp"}, {"captureConclusion", "imported"}, {"sourceTraceSha256", file_sha256(raw)}, {"selectedCategories", o.at("categories")}, {"importSpoolIgnored", import_spool_ignored}}); send(summary); summary_line(summary); return 0;
   }
@@ -198,4 +216,4 @@ int runtime_main(int argc, char** argv) {
     "v8trace-runtime --worker [--assets DIR]\n"; return command == "help" || command == "--help" ? 0 : 1;
 }
 }
-int main(int argc, char** argv) { try { auto result=v8trace::runtime_main(argc,argv);return v8trace::file_output_failed?74:result; } catch (const std::exception& e) {auto error=v8trace::Json{{"type","error"},{"error",e.what()}};if(v8trace::file_output_only){v8trace::send(error);return v8trace::file_output_failed?74:1;}std::cerr<<v8trace::dump(error)<<'\n';return 1;} }
+int main(int argc, char** argv) { try { auto result=v8trace::runtime_main(argc,argv);return v8trace::file_output_failed?74:result; } catch (const std::exception& e) {auto error=v8trace::Json{{"type","error"},{"error",v8trace::sanitize_utf8(e.what())}};if(v8trace::file_output_only){v8trace::send(error);return v8trace::file_output_failed?74:1;}std::cerr<<v8trace::dump(error)<<'\n';return 1;} }

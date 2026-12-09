@@ -94,14 +94,20 @@ namespace V8Trace {
                 try {
                     view.Source.Text = captureDirectory; view.Output.Text = Path.Combine(Path.GetDirectoryName(ResolveLocalPath(captureDirectory)), "sharing-copy-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"));
                     view.Rules.Text = Pretty(new Dictionary<string, object> { { "protocol", "v8trace/share-fields/1" }, { "copyOpaque", false }, { "rules", new[] {
-                        new { field = "authorization", action = "replace", value = "[字段已处理]" }, new { field = "cookie", action = "replace", value = "[字段已处理]" },
-                        new { field = "set-cookie", action = "replace", value = "[字段已处理]" }, new { field = "password", action = "replace", value = "[字段已处理]" }, new { field = "token", action = "replace", value = "[字段已处理]" } } } });
+                        new { field = "authorization", action = "replace", value = "[字段已处理]" }, new { field = "proxy-authorization", action = "replace", value = "[字段已处理]" },
+                        new { field = "cookie", action = "replace", value = "[字段已处理]" }, new { field = "set-cookie", action = "replace", value = "[字段已处理]" },
+                        new { field = "password", action = "replace", value = "[字段已处理]" }, new { field = "token", action = "replace", value = "[字段已处理]" },
+                        new { field = "access_token", action = "replace", value = "[字段已处理]" }, new { field = "refresh_token", action = "replace", value = "[字段已处理]" },
+                        new { field = "id_token", action = "replace", value = "[字段已处理]" }, new { field = "secret", action = "replace", value = "[字段已处理]" },
+                        new { field = "client_secret", action = "replace", value = "[字段已处理]" }, new { field = "api_key", action = "replace", value = "[字段已处理]" },
+                        new { field = "x-api-key", action = "replace", value = "[字段已处理]" }, new { field = "x-csrf-token", action = "replace", value = "[字段已处理]" },
+                        new { field = "sessionid", action = "replace", value = "[字段已处理]" } } } });
                     var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Padding = new Padding(12) };
                     layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 200)); layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28)); layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
                     var inputs = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, AutoScroll = true };
                     Field(inputs, "来源：已完成采集 / 原始导出（只读）", view.Source, () => { if (busy) return; using (var folder = new FolderBrowserDialog()) if (folder.ShowDialog(view.Window) == DialogResult.OK) view.Source.Text = folder.SelectedPath; });
                     Field(inputs, "独立新目录：保留父目录，不覆盖已存在目录", view.Output, () => { if (busy) return; using (var folder = new FolderBrowserDialog()) if (folder.ShowDialog(view.Window) == DialogResult.OK) view.Output.Text = Path.Combine(folder.SelectedPath, "sharing-copy-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff")); });
-                    Row(inputs, new Label { Text = "只处理 JSON / JSONL 的精确字段名（ASCII 大小写归一），不解析字符串内编码内容。默认省略二进制、源码等非 JSON 文件；copyOpaque=true 仅原样复制，不处理其字段。原路径 / 原哈希仍写入清单，引用不修复；请逐项核对覆盖边界。副本不是原始完整采集或已验证复现。", AutoEllipsis = true }, 76); layout.Controls.Add(inputs, 0, 0);
+                    Row(inputs, new Label { Text = "只处理 JSON / JSONL 的精确字段名，注意 events/env.jsonl、cookie.jsonl、storage.jsonl、jscall.jsonl 中的 value / arguments / result 字段仍含原始凭据，外发前必须人工核对！默认省略二进制与源码文件；原哈希写入清单。", ForeColor = CyberPalette.Danger, AutoEllipsis = true }, 76); layout.Controls.Add(inputs, 0, 0);
                     view.Status.Text = "先预览实际命中字段、规则与省略范围；确认后只写独立新目录。"; layout.Controls.Add(view.Status, 0, 1);
                     var panes = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2 };
                     panes.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 40)); panes.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 60)); panes.RowStyles.Add(new RowStyle(SizeType.Absolute, 24)); panes.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -272,7 +278,8 @@ namespace V8Trace {
             actions.Controls.Add(StudioButton("ConfigCurrentButton", "读取当前", () => { configurationText.Text = Pretty(ConfigurationDocument(PortableOptions())); configurationStatus.Text = "已读取当前配置；编辑稿尚未应用。"; }));
             actions.Controls.Add(StudioButton("ConfigImportButton", "导入替换…", () => ImportConfiguration("replace")));
             actions.Controls.Add(StudioButton("ConfigMergeButton", "导入合并…", () => ImportConfiguration("merge")));
-            actions.Controls.Add(StudioButton("ConfigReviewButton", "预览 / 应用", () => PreviewConfiguration(json.Deserialize<Dictionary<string, object>>(configurationText.Text), "replace")));
+            actions.Controls.Add(StudioButton("ConfigReviewButton", "预览 / 替换", () => PreviewConfiguration(json.Deserialize<Dictionary<string, object>>(configurationText.Text), "replace")));
+            actions.Controls.Add(StudioButton("ConfigPasteMergeButton", "预览 / 合并", () => PreviewConfiguration(json.Deserialize<Dictionary<string, object>>(configurationText.Text), "merge")));
             actions.Controls.Add(StudioButton("ConfigExportButton", "导出当前…", ExportConfiguration));
             panel.Controls.Add(actions, 0, 1); panel.Controls.Add(configurationText, 0, 2);
             panel.Controls.Add(StudioButton("PreflightButton", "预检当前配置（不启动浏览器）", () => RequestPreflight(CaptureOptions(), false)), 0, 3);
@@ -294,7 +301,8 @@ namespace V8Trace {
         }
         Dictionary<string, NumericUpDown> StudioNumbers() {
             var result = PresetNumbers(); result["closureScopes"] = closureScopes; result["closureBindingsLimit"] = closureBindingsLimit; result["closureDepth"] = closureDepth; result["closureNodes"] = closureNodes; result["closureProperties"] = closureProperties;
-            result["envInventoryProperties"] = envInventoryProperties; result["vmpDepth"] = vmpDepth; result["vmpNodes"] = vmpNodes; result["vmpProperties"] = vmpProperties; result["vmpTypedArrayBytes"] = vmpTypedMiB; result["vmpMaxActive"] = vmpMaxActive; result["streamPort"] = tcpPort; result["nativeWindowSeconds"] = nativeWindow; return result;
+            result["envInventoryProperties"] = envInventoryProperties; result["vmpDepth"] = vmpDepth; result["vmpNodes"] = vmpNodes; result["vmpProperties"] = vmpProperties; result["vmpTypedArrayBytes"] = vmpTypedMiB; result["vmpMaxActive"] = vmpMaxActive; result["streamPort"] = tcpPort; result["nativeWindowSeconds"] = nativeWindow;
+            result["nativeFlushPeriodMs"] = nativeFlushMs; result["maxDetailEvents"] = maxDetailEvents; return result;
         }
         void ApplyConfigurationDocument(Dictionary<string, object> rawOptions, Dictionary<string, object> displayPlan) {
             var options = displayPlan ?? rawOptions;
@@ -303,13 +311,17 @@ namespace V8Trace {
             catch { importedOptions = null; importedSnapshot = null; ApplyConfigurationControls(previous); importedOptions = savedBase; importedSnapshot = savedSnapshot; throw; }
         }
         void ApplyConfigurationControls(Dictionary<string, object> options) {
+            var incomingChrome = Value(options, "chromePath").Trim();
+            if (incomingChrome.StartsWith(@"\\", StringComparison.Ordinal)) throw new InvalidOperationException("安全限制：拒绝从配置文件载入远程 UNC 可执行文件路径。");
             applyingPreset = true;
             try {
                 activeTransport = Value(options, "transport") == "cdp" ? "cdp" : "native";
                 changingTransport = true; transport.SelectedIndex = activeTransport == "native" ? 1 : 0; changingTransport = false;
                 foreach (var entry in channels) entry.Value.Checked = options.ContainsKey(entry.Key) && Convert.ToBoolean(options[entry.Key]);
-                foreach (var entry in new Dictionary<string, CheckBox> { { "headless", headless }, { "rawCdp", raw }, { "recordingControl", recordingControl }, { "startPaused", startPaused }, { "jsCallValues", jsCallValues }, { "detailExcludeInternal", detailExcludeInternal }, { "envExcludeInternal", envExcludeInternal }, { "closureBindings", closureBindings }, { "chunkSpool", chunkSpool }, { "streamTCP", streamTCP } }) entry.Value.Checked = options.ContainsKey(entry.Key) && Convert.ToBoolean(options[entry.Key]);
-                foreach (var entry in new Dictionary<string, TextBox> { { "url", url }, { "output", output }, { "chromePath", chrome }, { "vmpProbeFile", vmpProbeFile }, { "streamHost", tcpHost }, { "streamTokenFile", tcpToken }, { "untilExpression", until }, { "envScriptInclude", envScriptInclude }, { "envScriptExclude", envScriptExclude } }) entry.Value.Text = Value(options, entry.Key);
+                foreach (var entry in new Dictionary<string, CheckBox> { { "headless", headless }, { "rawCdp", raw }, { "recordingControl", recordingControl }, { "startPaused", startPaused }, { "jsCallValues", jsCallValues }, { "detailExcludeInternal", detailExcludeInternal }, { "envExcludeInternal", envExcludeInternal }, { "closureBindings", closureBindings }, { "chunkSpool", chunkSpool }, { "streamTCP", streamTCP }, { "pointerInjection", pointerInjectionOption }, { "interpretOnly", interpretOnlyOption }, { "gpuInProcess", gpuInProcessOption } }) entry.Value.Checked = options.ContainsKey(entry.Key) && Convert.ToBoolean(options[entry.Key]);
+                foreach (var entry in new Dictionary<string, TextBox> { { "url", url }, { "output", output }, { "chromePath", chrome }, { "vmpProbeFile", vmpProbeFile }, { "streamHost", tcpHost }, { "streamTokenFile", tcpToken }, { "untilExpression", until }, { "envScriptInclude", envScriptInclude }, { "envScriptExclude", envScriptExclude }, { "profileSeed", profileSeedInput } }) entry.Value.Text = Value(options, entry.Key);
+                pointerClickAutoInput.SelectedIndex = Value(options, "pointerClickAuto") == "none" ? 1 : 0;
+                nativeFlushMs.Value = 0; maxDetailEvents.Value = 0;
                 foreach (var entry in detailRules) entry.Value.Text = Value(options, entry.Key);
                 foreach (var entry in StudioNumbers()) if (options.ContainsKey(entry.Key)) {
                     decimal value = Convert.ToDecimal(options[entry.Key]); if (new[] { "maxBytes", "maxBodyBytes", "writeBufferBytes", "vmpTypedArrayBytes" }.Contains(entry.Key)) value /= 1048576; if (entry.Key == "writeBatchBytes") value /= 1024;
@@ -360,7 +372,7 @@ namespace V8Trace {
             for (int i = 0; i < keys.Length; i++) { var cell = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, Margin = new Padding(2, 0, 2, 0) }; cell.RowStyles.Add(new RowStyle(SizeType.Absolute, 20)); cell.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); var input = new TextBox { Name = "Index" + keys[i] + "Filter", Dock = DockStyle.Fill, MaxLength = 8192, AccessibleName = labels[i], Margin = new Padding(0, 2, 0, 2) }; indexFilters[keys[i]] = input; cell.Controls.Add(new Label { Text = labels[i], Dock = DockStyle.Fill, Margin = new Padding(0) }, 0, 0); cell.Controls.Add(input, 0, 1); filters.Controls.Add(cell, i % 4, i / 4); }
             panel.Controls.Add(filters, 0, 0); var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
             actions.Controls.Add(StudioButton("BuildIndexButton", "建立 / 重建", BuildIndex)); actions.Controls.Add(StudioButton("QueryIndexButton", "精确查询", () => QueryIndex(false))); actions.Controls.Add(indexNext); indexNext.Click += (sender, args) => QueryIndex(true);
-            actions.Controls.Add(StudioButton("CloseIndexButton", "关闭索引", () => { StudioSend("viewer-close", new Dictionary<string, object>(), "正在清理自有索引…"); })); indexedCategory.Items.AddRange(new object[] { "", "http", "script", "env", "jscall", "native", "opcode", "wasm", "websocket", "indexeddb", "cookie", "storage", "wasm-module", "vmp", "catalog/scripts", "catalog/functions", "catalog/correlations", "gaps" }); indexedCategory.AccessibleName = "索引类别（空为全部）"; actions.Controls.Add(indexedCategory); panel.Controls.Add(actions, 0, 1);
+            actions.Controls.Add(StudioButton("CloseIndexButton", "关闭索引", () => { StudioSend("viewer-close", new Dictionary<string, object>(), "正在清理自有索引…"); })); indexedCategory.Items.AddRange(new object[] { "", "http", "script", "env", "jscall", "native", "opcode", "wasm", "websocket", "indexeddb", "cookie", "storage", "wasm-module", "vmp", "console", "exception", "lifecycle", "causality", "pointer", "notices", "catalog/scripts", "catalog/resources", "catalog/calls", "catalog/correlations", "catalog/state-correlations", "report/summary", "report/gaps", "gaps" }); indexedCategory.AccessibleName = "索引类别（空为全部）"; actions.Controls.Add(indexedCategory); panel.Controls.Add(actions, 0, 1);
             viewerStatus.Text = "只筛选显示，不修改生产端范围；先载入采集包，再建立临时磁盘索引。"; panel.Controls.Add(viewerStatus, 0, 2);
             var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, Size = new Size(700, 460), SplitterDistance = 205, Panel1MinSize = 40, Panel2MinSize = 40 };
             bool resizingSplit = false;
@@ -368,7 +380,7 @@ namespace V8Trace {
             indexGrid.Columns.Add("File", "类别 / 文件"); indexGrid.Columns[0].Width = 130; indexGrid.Columns.Add("Kind", "事件"); indexGrid.Columns[1].Width = 120; indexGrid.Columns.Add("Seq", "序号"); indexGrid.Columns[2].Width = 80; indexGrid.Columns.Add("Function", "函数 / 脚本"); indexGrid.Columns[3].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
             indexGrid.RowTemplate.Height = 26; indexGrid.SelectionChanged += (sender, args) => { if (!renderingIndex && !busy) SelectIndexedRow(); }; split.Panel1.Controls.Add(indexGrid); split.Panel2.Controls.Add(indexedText); panel.Controls.Add(split, 0, 3);
             var values = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = true, AutoScroll = true };
-            values.Controls.Add(valuePrevious); values.Controls.Add(valueNext); valuePrevious.Click += (sender, args) => ReadIndexed(Math.Max(0, valueOffset - 65536)); valueNext.Click += (sender, args) => ReadIndexed(valueNextOffset);
+            values.Controls.Add(valuePrevious); values.Controls.Add(valueNext); valuePrevious.Click += (sender, args) => { try { ReadIndexed(Math.Max(0, valueOffset - 65536)); } catch (Exception error) { ShowError(error.Message); } }; valueNext.Click += (sender, args) => { try { ReadIndexed(valueNextOffset); } catch (Exception error) { ShowError(error.Message); } };
             values.Controls.Add(StudioButton("SaveFullEvidenceButton", "完整另存…", SaveIndexed)); values.Controls.Add(indexedBlobs); values.Controls.Add(StudioButton("ReadBlobButton", "读取引用", SelectBlob));
             values.Controls.Add(StudioButton("JumpScriptButton", "跳脚本", () => JumpIndexed("script"))); values.Controls.Add(StudioButton("JumpRequestButton", "跳请求", () => JumpIndexed("request"))); values.Controls.Add(StudioButton("JumpFunctionButton", "跳函数", () => JumpIndexed("function")));
             foreach (var input in indexFilters.Values) input.TextChanged += (sender, args) => { indexHasMore = false; StudioBusy(); };
@@ -376,7 +388,7 @@ namespace V8Trace {
             panel.Controls.Add(values, 0, 4); tab.Controls.Add(panel); return tab;
         }
         void ClearViewer() { viewerGeneration = null; viewerCursor = "0"; viewerSelection = expectedLinkedRow = null; indexHasMore = valueHasMore = false; indexGrid.Rows.Clear(); indexedText.Clear(); indexedBlobs.Items.Clear(); StudioBusy(); }
-        void BuildIndex() { if (captureDirectory == null) throw new InvalidOperationException("请先载入或完成一个采集包。"); ClearViewer(); StudioSend("viewer-index", new Dictionary<string, object> { { "capture", captureDirectory } }, "正在建立只读证据索引…"); }
+        void BuildIndex() { if (logsDeleting) throw new InvalidOperationException("正在清理日志，请稍候。"); if (captureDirectory == null) throw new InvalidOperationException("请先载入或完成一个采集包。"); ClearViewer(); StudioSend("viewer-index", new Dictionary<string, object> { { "capture", captureDirectory } }, "正在建立只读证据索引…"); }
         void QueryIndex(bool next) {
             try {
                 if (viewerGeneration == null) throw new InvalidOperationException("请先建立索引。"); var options = new Dictionary<string, object> { { "after", next ? viewerCursor : "0" }, { "limit", 100 } };
@@ -396,7 +408,7 @@ namespace V8Trace {
         void ReadIndexed(long offset) { if (viewerSelection == null) return; var options = CloneOptions(viewerSelection); options["offset"] = offset; options["limit"] = 65536; StudioSend("viewer-read", new Dictionary<string, object> { { "options", options } }, "按需读取 64 KiB 原始字节…"); }
         void SaveIndexed() {
             if (viewerSelection == null) throw new InvalidOperationException("请先选择日志行或内容引用。");
-            using (var dialog = new SaveFileDialog { Filter = "完整原始字节|*.bin|原始 JSON 行|*.json|所有文件|*.*", FileName = "完整证据.bin", OverwritePrompt = false }) if (dialog.ShowDialog(this) == DialogResult.OK) { var options = CloneOptions(viewerSelection); options["output"] = dialog.FileName; StudioSend("viewer-copy", new Dictionary<string, object> { { "options", options } }, "正在原样保存完整证据（不受预览长度限制）…"); }
+            using (var dialog = new SaveFileDialog { Filter = "完整原始字节|*.bin|原始 JSON 行|*.json|所有文件|*.*", FileName = "完整证据.bin", OverwritePrompt = true }) if (dialog.ShowDialog(this) == DialogResult.OK) { var options = CloneOptions(viewerSelection); options["output"] = dialog.FileName; StudioSend("viewer-copy", new Dictionary<string, object> { { "options", options } }, "正在原样保存完整证据（不受预览长度限制）…"); }
         }
         void JumpIndexed(string field) {
             var row = IndexedRow(); if (row == null) throw new InvalidOperationException("请先选中日志行。"); string value = field == "script" ? Value(row, "scriptUrl") : field == "function" ? Value(row, "functionId") : Value(row, "requestId"); if (String.IsNullOrEmpty(value) && field == "script") value = Value(row, "scriptId"); if (String.IsNullOrEmpty(value) && field == "function") value = Value(row, "functionName"); if (String.IsNullOrEmpty(value)) throw new InvalidOperationException("该行未直接观察到此身份；不按时间邻近猜测跳转。");
@@ -420,8 +432,16 @@ namespace V8Trace {
                 pendingConfiguration = ObjectValue(message, "document"); configurationText.Text = Pretty(pendingConfiguration); var report = CloneOptions(message); report.Remove("document"); summaryText.Text = Pretty(report);
                 var structure = ObjectValue(message, "structuralPreflight");
                 if (structure == null || Value(structure, "ok") != "True") { configurationStatus.Text = "配置未应用：" + Value(structure, "error"); return true; }
+                var incomingOpts = ObjectValue(pendingConfiguration, "options");
+                var secNotes = new List<string>();
+                if (incomingOpts != null) {
+                    if (!String.IsNullOrWhiteSpace(Value(incomingOpts, "chromePath")) && Value(incomingOpts, "chromePath") != chrome.Text) secNotes.Add("• 将修改浏览器可执行路径 chromePath = " + Value(incomingOpts, "chromePath"));
+                    if (incomingOpts.ContainsKey("streamTCP") && Convert.ToBoolean(incomingOpts["streamTCP"])) secNotes.Add("• 将开启 TCP 流式外发至 " + Value(incomingOpts, "streamHost") + ":" + Value(incomingOpts, "streamPort"));
+                    if (!String.IsNullOrWhiteSpace(Value(incomingOpts, "untilExpression"))) secNotes.Add("• 包含页面执行表达式 untilExpression = " + Value(incomingOpts, "untilExpression"));
+                }
+                var previewHeader = secNotes.Count > 0 ? "【安全敏感字段变更提醒】\n" + String.Join("\n", secNotes) + "\n\n" : "";
                 using (var dialog = new Form { Text = "配置差异预览 · 确认后应用", StartPosition = FormStartPosition.CenterParent, Size = new Size(850, 620), MinimizeBox = false, MaximizeBox = false }) {
-                    var text = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, WordWrap = false, Font = new Font("Consolas", 10F), Text = Pretty(report) };
+                    var text = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, WordWrap = false, Font = new Font("Consolas", 10F), Text = previewHeader + Pretty(report) };
                     var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 42, FlowDirection = FlowDirection.RightToLeft }; var cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel }; var apply = new Button { Text = "确认应用", DialogResult = DialogResult.OK, Width = 110 }; buttons.Controls.Add(cancel); buttons.Controls.Add(apply); dialog.Controls.Add(text); dialog.Controls.Add(buttons); dialog.AcceptButton = apply; dialog.CancelButton = cancel;
                     if (dialog.ShowDialog(this) == DialogResult.OK) { ApplyConfigurationDocument(ObjectValue(pendingConfiguration, "options"), ObjectValue(structure, "plan")); configurationStatus.Text = "已应用；未知字段/精确预算完整保留。启动前仍核对真实浏览器。"; } else configurationStatus.Text = "已取消应用；当前配置未变，编辑稿保留供核对。";
                 }
@@ -446,7 +466,7 @@ namespace V8Trace {
                 if (expected != null) viewerStatus.Text = selected == null ? "证据不足：本页未找到相同文件 SHA-256 / 行身份；不自动选择相近记录。" : "已确认同一原始文件 SHA-256 / 行；request/process/isolate/window 等身份按实际观察值传递。";
             } else if (type == "viewer-read") {
                 valueOffset = Count(message, "offset"); valueNextOffset = Count(message, "nextOffset"); valueHasMore = Value(message, "hasMore") == "True";
-                indexedText.Text = "[原始字节 " + valueOffset + " .. " + valueNextOffset + " / " + Value(message, "totalBytes") + "；UTF-8 显示可能替换边界码元，完整另存保留原始字节]\n\n" + Encoding.UTF8.GetString(Convert.FromBase64String(Value(message, "base64"))); StudioBusy();
+                indexedText.Text = "[原始字节 " + valueOffset + " .. " + valueNextOffset + " / " + Value(message, "totalBytes") + "；安全文本显示，完整另存保留精确原始字节]\n\n" + DecodePreviewBytes(Convert.FromBase64String(Value(message, "base64"))); StudioBusy();
                 phase.Text = "已读取字节页 · 原始完整值保持不变";
             } else if (type == "viewer-copy") { viewerStatus.Text = "完整另存 " + Value(message, "bytes") + " bytes · SHA-256 " + Value(message, "sha256"); phase.Text = "已保存完整原始证据"; }
             return true;

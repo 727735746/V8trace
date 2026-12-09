@@ -1,7 +1,6 @@
 #include "v8trace/core.h"
 #include <algorithm>
 #include <array>
-#include <regex>
 #include <zlib.h>
 #include <brotli/decode.h>
 #include <zstd.h>
@@ -185,7 +184,11 @@ void import_browser(Trace& trace, Store& store, const Json& o, const Json* nativ
       if (field(o, "objectSnapshots", false) == true && (channel == "console" || channel == "exception")) { auto config = field(record, "objectObservation"); need(str(config, "schema") == "v8trace/objects/1" && field(config, "enabled") == true && field(config, "depth") == o.at("objectDepth") && field(config, "nodes") == o.at("objectNodes") && field(config, "properties") == o.at("objectProperties") && field(config, "invokesGetters") == false && field(config, "invokesProxyTraps") == false, "Browser object observation config mismatch"); object_observers.insert(owner + '/' + channel); }
       if (channel == "console" && safe_uint(field(record, "typeCode"))) { static const std::vector<std::string> names{"log", "debug", "info", "error", "warn", "dir", "dirxml", "table", "trace", "startGroup", "startGroupCollapsed", "endGroup", "clear", "assert", "timeEnd", "count"}; auto code = record.at("typeCode").get<uint64_t>(); record["apiType"] = code < names.size() ? names[size_t(code)] : "unknown-" + std::to_string(code); }
       if (channel == "env") {
-        if (kind == "hook-skipped") need(str(record, "reason") == "privileged-browser-realm" && field(record, "identityChanged") == false && std::regex_search(str(record, "url"), std::regex("^(chrome|chrome-untrusted|chrome-extension|devtools)://")), "Unexpected hook scope exclusion");
+        if (kind == "hook-skipped") {
+          const auto skipped_url = str(record, "url");
+          const bool privileged_scheme = skipped_url.starts_with("chrome://") || skipped_url.starts_with("chrome-untrusted://") || skipped_url.starts_with("chrome-extension://") || skipped_url.starts_with("devtools://");
+          need(str(record, "reason") == "privileged-browser-realm" && field(record, "identityChanged") == false && privileged_scheme, "Unexpected hook scope exclusion");
+        }
         else {
           auto realm = text(event.at("pid")) + '/' + text(field(record, "realmId")); auto& status = realms[realm];
           if (kind == "hook-install-failed") store.gap("env-native-install-failed", scope);
@@ -306,9 +309,15 @@ void import_browser(Trace& trace, Store& store, const Json& o, const Json* nativ
     }
     if (!value.redirect_capture.is_null()) { bad(value, "http-redirect-body-multiple-streams"); return; }
     auto found = requests.find(drain_key); Request* drain = found == requests.end() ? nullptr : &found->second;
+    const std::string drain_url = drain ? str(drain->redirect_drain, "url") : std::string{};
+    const std::string parent_url = str(value.request, "url");
+    const bool same_url = drain && drain_url == parent_url;
+    const bool same_origin = drain && !origin_of(drain_url).empty() && origin_of(drain_url) == origin_of(parent_url);
     bool valid = drain && str(drain->redirect_drain, "bodyProtocol") == "v8trace/redirect-body/1"
-        && field(drain->redirect_drain, "url") == field(value.request, "url")
+        && (same_url || same_origin)
         && str(drain->response_end, "bodyProtocol") == "v8trace/redirect-body/1";
+    if (drain && !same_url && same_origin)
+      store.notice("http-redirect-body-url-drift", {{"requestId", value.key}, {"drainRequestId", drain_key}, {"drainUrl", drain_url}, {"requestUrl", parent_url}, {"classification", "chromium-redirect-hop-url-drift-id-linked"}, {"interpretation", "redirect body stream and parent request share the redirect-body id; Chromium reports a post-redirect URL on the parent record"}});
     if (callback) valid = valid && str(value.redirect, "redirectBodyProtocol") == "v8trace/redirect-body/1";
     if (drain && (drain->redirect_drain.contains("parentRequestId") || drain->redirect_drain.contains("parentRequestProtocol")))
       valid = valid && str(drain->redirect_drain, "parentRequestProtocol") == "v8trace/http-parent/1"
@@ -332,7 +341,19 @@ void import_browser(Trace& trace, Store& store, const Json& o, const Json* nativ
       if (!value.response.is_null()) value.response["bodyRepresentation"] = "encoded-network-bytes";
     }
     if (!callback && field(value.completion, "success") != false) bad(value, "http-redirect-notification-unobserved");
-    if (field(value.redirect_capture, "complete") != true && !aborted) bad(value, "http-redirect-body-capture-incomplete", {{"capture", value.redirect_capture}});
+    if (field(value.redirect_capture, "complete") != true && !aborted) {
+      const std::string hop_length = header(field(value.response, "headers"), "content-length");
+      const Json hop_status = field(value.response, "status");
+      const bool hop_empty_body = hop_length == "0" && !value.response_bytes
+          && str(value.redirect_capture, "reason") == "missing-or-mismatched-stream"
+          && field(value.redirect_capture, "errorCode").is_null()
+          && hop_status.is_number_integer() && hop_status.get<int64_t>() >= 300 && hop_status.get<int64_t>() < 400;
+      if (hop_empty_body) {
+        value.redirect_capture["complete"] = true;
+        value.redirect_capture["emptyBodyHop"] = true;
+        store.notice("http-redirect-body-empty-body-hop", {{"requestId", value.key}, {"status", hop_status}, {"contentLength", hop_length}, {"classification", "declared-zero-body-redirect-hop"}, {"interpretation", "3xx hop declared content-length 0; Chromium emits no redirect body stream, so zero bytes is the complete hop body"}});
+      } else bad(value, "http-redirect-body-capture-incomplete", {{"capture", value.redirect_capture}});
+    }
   };
   for (auto& [key, value] : requests) if (str(value.request, "layer") == "network" && !str(value.redirect, "redirectBodyId").empty())
     attach(value, text(field(value.scope, "processId")) + '/' + str(value.redirect, "redirectBodyId"), true);
@@ -364,7 +385,18 @@ void import_browser(Trace& trace, Store& store, const Json& o, const Json* nativ
     note("ok"); return data;
   };
   uint64_t request_count = 0;
-  for (auto& [key, value] : requests) {
+  struct NetworkBodyRef { std::string request_id; Json blob; };
+  std::map<std::string, NetworkBodyRef> network_complete_bodies;
+  auto network_body_key = [](const std::string& method, const std::string& url, int64_t status, uint64_t bytes) {
+    return method + '\n' + url + '\n' + std::to_string(status) + '\n' + std::to_string(bytes);
+  };
+  std::vector<decltype(requests)::iterator> ordered_requests;
+  ordered_requests.reserve(requests.size());
+  for (auto it = requests.begin(); it != requests.end(); ++it) if (str(it->second.request, "layer") == "network") ordered_requests.push_back(it);
+  for (auto it = requests.begin(); it != requests.end(); ++it) if (str(it->second.request, "layer") != "network") ordered_requests.push_back(it);
+  for (auto req_it : ordered_requests) {
+    auto& key = req_it->first;
+    auto& value = req_it->second;
     if (!value.redirect_drain.is_null() && !attached.contains(key)) {
       // An unlinked drain is only a loss when its own bytes or end are missing. When the drain
       // completed and exactly one same-URL network request was still open at the stop boundary,
@@ -458,7 +490,9 @@ void import_browser(Trace& trace, Store& store, const Json& o, const Json* nativ
       }
       auto mime = str(response, "mimeType"); if (mime.empty()) mime = trim(split(header(field(response, "headers"), "content-type"), ';')[0]);
       std::string type = str(request, "layer") == "document" || mime == "text/html" ? "Document" : mime.find("javascript") != mime.npos || mime.find("ecmascript") != mime.npos ? "Script" : mime == "text/css" ? "Stylesheet" : mime == "application/wasm" ? "Wasm" : mime.starts_with("font/") ? "Font" : "Fetch";
-      if (completion.is_null() && value.redirect.is_null()) open_gap(value, capture_boundary, "http-request-open-at-flush", {{"gapStage", "request-open-at-flush"}}); else if (field(completion, "success") == true && !response_bytes && str(request, "method") != "HEAD" && field(response, "status") != 204 && field(response, "status") != 205 && field(response, "status") != 304) { Json details{{"expected", expected}, {"capturedBytes", value.response_bytes}, {"bodyReject", body_reject}, {"expectedSource", expected >= 0 ? "completion-expectedDecodedBytes" : "none"}, {"expectedKind", "decoded-bytes"}, {"layer", field(request, "layer")}, {"encodedLayer", encoded_layer}, {"decodedBytes", decoded_bytes}, {"hasContentLength", !length.empty()}, {"contentLength", length.empty() ? Json(nullptr) : Json(length)}, {"contentEncoding", content_encoding.empty() ? Json(nullptr) : Json(content_encoding)}, {"responseBudget", value.response_budget}, {"requestBudget", value.request_budget}, {"completionPipe", field(completion, "pipe")}, {"endSource", end_source}, {"completionBytes", field(completion, "bytes")}, {"bodyRepresentation", field(response, "bodyRepresentation")}, {"priorErrors", value.errors}};
+      Json recovered_network_blob = Json(nullptr);
+      std::string recovered_network_request_id;
+      if (completion.is_null() && value.redirect.is_null()) open_gap(value, capture_boundary, "http-request-open-at-flush", {{"gapStage", "request-open-at-flush"}}); else if (field(completion, "success") == true && !response_bytes && str(request, "method") != "HEAD" && field(response, "status") != 204 && field(response, "status") != 205 && field(response, "status") != 304 && length != "0") { Json details{{"expected", expected}, {"capturedBytes", value.response_bytes}, {"bodyReject", body_reject}, {"expectedSource", expected >= 0 ? "completion-expectedDecodedBytes" : "none"}, {"expectedKind", "decoded-bytes"}, {"layer", field(request, "layer")}, {"encodedLayer", encoded_layer}, {"decodedBytes", decoded_bytes}, {"hasContentLength", !length.empty()}, {"contentLength", length.empty() ? Json(nullptr) : Json(length)}, {"contentEncoding", content_encoding.empty() ? Json(nullptr) : Json(content_encoding)}, {"responseBudget", value.response_budget}, {"requestBudget", value.request_budget}, {"completionPipe", field(completion, "pipe")}, {"endSource", end_source}, {"completionBytes", field(completion, "bytes")}, {"bodyRepresentation", field(response, "bodyRepresentation")}, {"priorErrors", value.errors}};
         const bool tee_pause_only = tee_pause_explains_body(value, body_reject);
         if (tee_pause_only) {
           details["nativeTeeGapBytes"] = value.trace_gap_bytes;
@@ -467,7 +501,52 @@ void import_browser(Trace& trace, Store& store, const Json& o, const Json* nativ
           details["criticalReason"] = "none: body bytes lost only while native tracing was paused";
           details["attributedToThisRecordingWindow"] = false;
         }
-        bad(value, "http-response-incomplete", std::move(details), !tee_pause_only);
+        // The browser completion record declares the full decoded length of the body and every one of
+        // those bytes was captured; only the resource-layer end marker was not observed before the
+        // capture boundary. The payload is therefore complete and the body is recovered from the
+        // spool, while the missing marker stays a boundary observation instead of a data-loss gap.
+        const bool end_marker_missing = body_reject == "no-response-end" && expected >= 0 && !encoded_layer
+            && expected_same_layer && value.response_bytes == uint64_t(expected) && !value.response_budget
+            && errors_excluding_peer_gaps(value) && !value.response_file.empty() && value.reuse.is_null();
+        bool recovered = false;
+        if (end_marker_missing) {
+          std::error_code size_error; const auto stored = fs::file_size(value.response_file, size_error);
+          if (!size_error && stored == value.response_bytes && stored <= maximum) {
+            auto data = read_file(value.response_file, maximum);
+            if (data.size() == value.response_bytes) { response_bytes = std::move(data); recovered = true; }
+          }
+        }
+        // When Blink consumes a warm V8 Code Cache entry on the renderer resource layer, the
+        // resource-layer Mojo pipe receives 0 bytes even though the network layer in the same
+        // capture already delivered every expected byte cleanly. Link that verified network blob
+        // and emit a non-critical notice instead of charging a false data-loss gap.
+        bool recovered_from_network = false;
+        if (!recovered && str(request, "layer") == "resource" && body_reject == "expected-bytes-mismatch"
+            && value.response_bytes == 0 && expected > 0 && !encoded_layer && expected_same_layer
+            && !value.response_budget && errors_excluding_peer_gaps(value) && value.reuse.is_null()
+            && field(response, "status").is_number_integer()) {
+          auto net_key = network_body_key(str(request, "method"), str(request, "url"), field(response, "status").get<int64_t>(), uint64_t(expected));
+          if (auto found = network_complete_bodies.find(net_key); found != network_complete_bodies.end()) {
+            recovered_network_blob = found->second.blob;
+            recovered_network_request_id = found->second.request_id;
+            recovered_from_network = true;
+          }
+        }
+        if (recovered) {
+          details["classification"] = "response-end-not-observed-at-capture-boundary";
+          details["dataLost"] = false;
+          details["bodyRecoveredFromSpool"] = true;
+          details["criticalReason"] = "none: the browser completion declared the full decoded length and every declared byte was captured; only the response end marker was not observed";
+          store.notice("http-response-end-not-observed", std::move(details));
+        } else if (recovered_from_network) {
+          details["requestId"] = value.key;
+          details["networkRequestId"] = recovered_network_request_id;
+          details["classification"] = "resource-layer-code-cache-served-network-layer-complete";
+          details["dataLost"] = false;
+          details["bodyRecoveredFromNetworkLayer"] = true;
+          details["criticalReason"] = "none: renderer resource layer received 0 pipe bytes (e.g. V8 Code Cache hit), while the network layer in this capture delivered the complete response body matching expectedDecodedBytes";
+          store.notice("http-resource-body-served-from-network-layer", std::move(details));
+        } else bad(value, "http-response-incomplete", std::move(details), !tee_pause_only);
       }
       Json body_prefix;
       if (!response_bytes && value.response_bytes && !value.response_budget && errors_excluding_peer_gaps(value) && !value.response_file.empty()) {
@@ -496,8 +575,19 @@ void import_browser(Trace& trace, Store& store, const Json& o, const Json* nativ
       record["requestSource"] = value.source_start;
       if (!record["requestSource"].is_null()) record["requestSource"]["end"] = value.source_end;
       record["postBodyObservation"] = post ? str(request, "layer") == "network" ? "upload-stream-read" : "renderer-request-source" : "not-observed";
-      record["failure"] = failure; record["conclusionReason"] = field(completion, "success") == true && response_bytes && post_complete && errors_excluding_peer_gaps(value) ? "complete-evidence" : field(completion, "success") == false ? "network-failure-observed" : "incomplete-evidence";
-      record.update({{"requestId", value.key}, {"nativeLayer", field(request, "layer")}, {"request", {{"url", field(request, "url")}, {"method", field(request, "method")}, {"headers", value.actual_headers.is_null() ? field(request, "headers") : value.actual_headers}, {"hasPostData", field(request, "requestBodyPresent")}}}, {"response", final_response}, {"type", type}, {"body", response_bytes ? store.blob(*response_bytes, "native-http-decoded-body") : Json(nullptr)}, {"encodedBody", encoded}, {"postBody", post ? store.blob(*post, "native-http-upload-bytes") : Json(nullptr)}, {"postBodyConclusion", post_complete ? "complete" : "external-upload-not-observed-at-this-layer"}, {"bodyConclusion", response_bytes ? "complete" : field(completion, "success") == true ? "not-observed-at-this-layer" : "failed-or-open"}, {"conclusion", field(completion, "success") == true && response_bytes && post_complete && errors_excluding_peer_gaps(value) ? "complete" : field(completion, "success") == false ? "failed" : "partial"}, {"startedAtTraceMicroseconds", value.started ? Json(*value.started) : Json(nullptr)}, {"finishedAtTraceMicroseconds", value.finished ? Json(*value.finished) : Json(nullptr)}, {"uploadAttempts", value.upload_attempts}, {"redirect", value.redirect}, {"redirectBodyCapture", value.redirect_capture}});
+      Json body_blob = response_bytes ? store.blob(*response_bytes, "native-http-decoded-body") : recovered_network_blob;
+      const bool has_complete_body = response_bytes.has_value() || !recovered_network_blob.is_null();
+      if (str(request, "layer") == "network" && response_bytes && !body_blob.is_null()
+          && field(completion, "success") == true && field(response, "status").is_number_integer()) {
+        auto net_key = network_body_key(str(request, "method"), str(request, "url"), field(response, "status").get<int64_t>(), response_bytes->size());
+        network_complete_bodies.emplace(std::move(net_key), NetworkBodyRef{value.key, body_blob});
+      }
+      record["failure"] = failure; record["conclusionReason"] = field(completion, "success") == true && has_complete_body && post_complete && errors_excluding_peer_gaps(value) ? "complete-evidence" : field(completion, "success") == false ? "network-failure-observed" : "incomplete-evidence";
+      record.update({{"requestId", value.key}, {"nativeLayer", field(request, "layer")}, {"request", {{"url", field(request, "url")}, {"method", field(request, "method")}, {"headers", value.actual_headers.is_null() ? field(request, "headers") : value.actual_headers}, {"hasPostData", field(request, "requestBodyPresent")}}}, {"response", final_response}, {"type", type}, {"body", body_blob}, {"encodedBody", encoded}, {"postBody", post ? store.blob(*post, "native-http-upload-bytes") : Json(nullptr)}, {"postBodyConclusion", post_complete ? "complete" : "external-upload-not-observed-at-this-layer"}, {"bodyConclusion", has_complete_body ? "complete" : field(completion, "success") == true ? "not-observed-at-this-layer" : "failed-or-open"}, {"conclusion", field(completion, "success") == true && has_complete_body && post_complete && errors_excluding_peer_gaps(value) ? "complete" : field(completion, "success") == false ? "failed" : "partial"}, {"startedAtTraceMicroseconds", value.started ? Json(*value.started) : Json(nullptr)}, {"finishedAtTraceMicroseconds", value.finished ? Json(*value.finished) : Json(nullptr)}, {"uploadAttempts", value.upload_attempts}, {"redirect", value.redirect}, {"redirectBodyCapture", value.redirect_capture}});
+      if (!recovered_network_request_id.empty()) {
+        record["bodySourceLayer"] = "network";
+        record["bodySourceRequestId"] = recovered_network_request_id;
+      }
       record["request"]["headersConclusion"] = headers_conclusion;
       if (request.contains("netLogSource")) record["request"]["netLogSource"] = request.at("netLogSource");
       record["wireHeaderAttempts"] = value.wire_header_attempts;

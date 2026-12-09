@@ -1,12 +1,11 @@
 #include "v8trace/core.h"
 #include "v8trace/index.h"
-#include <regex>
 
 namespace v8trace {
 namespace {
 void require_env(bool valid, std::string_view message) { if (!valid) throw std::runtime_error(std::string(message)); }
 std::string env_producer(const Json& event, const Json& record, const Json& thread) {
-  require_env(safe_uint(field(event, "pid")) && safe_uint(thread) && safe_uint(field(record, "epoch"), true) && std::regex_match(str(record, "producerId"), std::regex("[1-9][0-9]*")), "Invalid environment producer identity");
+  require_env(safe_uint(field(event, "pid")) && safe_uint(thread) && safe_uint(field(record, "epoch"), true) && is_positive_decimal(str(record, "producerId")), "Invalid environment producer identity");
   return text(field(event, "v8traceWindow", 0)) + '/' + text(event.at("pid")) + '/' + text(thread) + '/' + str(record, "producerId") + '/' + text(record.at("epoch"));
 }
 std::string env_producer(const Json& event, const Json& record) {
@@ -60,7 +59,7 @@ void import_environment(Trace& trace, Store& store, const Json& options) {
           if (str(record, "coverage") != "declared-raw-storage") store.gap("env-inventory-explicit-budget", {{"producer", key}, {"realmId", record.at("realmId")}, {"coverage", field(record, "coverage")}, {"propertyBudget", field(record, "propertyBudget")}});
           store.append("catalog/env-inventory.jsonl", {{"processId", event.at("pid")}, {"threadId", event.at("tid")}, {"record", record}}); ++inventories;
         } else if (phase == "property-entry" || phase == "query-entry") {
-          auto id = str(record, "operationId"); require_env(std::regex_match(id, std::regex("[1-9][0-9]*")) && record.contains("receiver") && record.contains("key") && !str(record, "operation").empty(), "Malformed environment operation entry");
+          auto id = str(record, "operationId"); require_env(is_positive_decimal(id) && record.contains("receiver") && record.contains("key") && !str(record, "operation").empty(), "Malformed environment operation entry");
           if (database.one("SELECT 1 AS present FROM pending WHERE k=? AND id=?", Json::array({key, id}))) store.gap("env-duplicate-operation-entry", {{"producer", key}, {"operationId", id}});
           database.run("INSERT OR REPLACE INTO pending VALUES(?,?,?,?)", Json::array({key, id, phase, dump(record)}));
           database.run("UPDATE producers SET entries=entries+1 WHERE k=?", Json::array({key}));
@@ -139,6 +138,6 @@ void import_environment(Trace& trace, Store& store, const Json& options) {
     else store.gap("env-observation-stream-unavailable", {{"producerStatsChannel", "V8TraceEnvStats"}, {"producerStatsObserved", false}, {"decodedEventsTotal", events}, {"malformed", malformed}, {"budgetLimited", budget_limited}});
   }
   if (field(options, "envInventory", false) == true && !inventories) store.gap("env-inventory-stream-unavailable");
-  store.json("native-env-summary.json", {{"protocol", "v8trace/env/1"}, {"events", events}, {"inventories", inventories}, {"counts", counts}, {"malformed", malformed}, {"finalStatistics", statistics}, {"openOperations", pending_at_stop}, {"filter", field(options, "envFilter")}, {"diskIndex", database.stats()}, {"methodIdentityChanged", false}, {"executionPolicy", "Ignition; JS optimization disabled"}, {"inventoryScope", "raw named storage; no getter, Proxy, lazy constructor or virtual property evaluation"}, {"presenceScope", "actual native query result or raw chain before interpreted access; dynamic/indexed presence stays unknown"}, {"observationBoundaries", "super/enumerated bytecodes and unobserved host implementation state are not inferred"}});
+  store.json("native-env-summary.json", {{"protocol", "v8trace/env/1"}, {"events", events}, {"inventories", inventories}, {"counts", counts}, {"malformed", malformed}, {"finalStatistics", statistics}, {"openOperations", pending_at_stop}, {"filter", field(options, "envFilter")}, {"diskIndex", database.stats()}, {"methodIdentityChanged", field(options, "hooks", false) == true}, {"executionPolicy", "Ignition; JS optimization disabled"}, {"inventoryScope", "raw named storage; no getter, Proxy, lazy constructor or virtual property evaluation"}, {"presenceScope", "actual native query result or raw chain before interpreted access; dynamic/indexed presence stays unknown"}, {"observationBoundaries", "super/enumerated bytecodes and unobserved host implementation state are not inferred"}});
 }
 }

@@ -79,7 +79,7 @@ namespace V8Trace {
         // sits under one. Log/capture/build containers are cut-outs: selecting one of them
         // (or a child of one) must not re-enable source-level protection, otherwise a stray
         // .exe/.cs copy inside a capture folder locks the whole folder from cleanup.
-        static readonly string[] containmentSegments = { "logs", "log", "captures", "capture", "evidence", "archive", "traces", "sessions", "profiles", "dist", "build", "out", "bin", "obj", ".cache", "artifacts", "tmp", "temp" };
+        static readonly string[] containmentSegments = { "logs", "log", "captures", "capture", "evidence", "archive", "traces", "sessions", "profiles", "tmp", "temp" };
         static bool ContainmentSegment(string name) {
             return name.Length > 0 && containmentSegments.Contains(name, StringComparer.OrdinalIgnoreCase);
         }
@@ -246,7 +246,8 @@ namespace V8Trace {
             return false;
         }
         // Zero-cleanable directories still need one usable navigation target: a deep cleanable child,
-        // a known container name, or the first open child that actually holds cleanable data.
+        // a known container name, or the first open child that actually holds cleanable data. A purely
+        // protected child (no cleanable entries at any depth) is never offered as a jump target.
         public static string NavigableChild(string installationRoot, string root, IEnumerable<string> protectedPaths, CancellationToken stop) {
             try {
                 root = Canonical(root);
@@ -259,7 +260,7 @@ namespace V8Trace {
                 if (!String.IsNullOrEmpty(deep)) return deep;
                 var probe = new LogStorage(installationRoot, System.IO.Path.Combine(System.IO.Path.GetTempPath(), "v8trace-nav-probe.jsonl"));
                 var protectedList = probe.Protected(protectedPaths); var strictPrograms = SourceScope(root);
-                string first = null; var visited = 0;
+                var visited = 0;
                 foreach (var child in System.IO.Directory.EnumerateDirectories(root).OrderBy(value => value, StringComparer.OrdinalIgnoreCase)) {
                     stop.ThrowIfCancellationRequested();
                     if (++visited > 200) break;
@@ -267,10 +268,9 @@ namespace V8Trace {
                     try { flags = File.GetAttributes(child); } catch (Exception) { continue; }
                     if ((flags & (FileAttributes.ReparsePoint | FileAttributes.System)) != 0) continue;
                     if (RootLockReason(installationRoot, child) != null) continue;
-                    if (first == null) first = child;
                     if (QuickCleanableProbe(child, protectedList, strictPrograms, stop)) return child;
                 }
-                return first;
+                return null;
             } catch (OperationCanceledException) { throw; }
             catch (Exception) { return null; }
         }
@@ -314,58 +314,74 @@ namespace V8Trace {
             if (values != null) foreach (var value in values) if (!String.IsNullOrWhiteSpace(value)) result.Add(Canonical(value));
             return result;
         }
-        static void Fingerprint(HashAlgorithm hash, string path) {
-            var info = new FileInfo(path);
-            var value = path + "\0" + ((int)File.GetAttributes(path)).ToString() + "\0" + File.GetCreationTimeUtc(path).Ticks + "\0" + File.GetLastWriteTimeUtc(path).Ticks + "\0" + (System.IO.Directory.Exists(path) ? 0 : info.Length) + "\n";
+        static bool IsCaptureFolder(string directory) {
+            return File.Exists(System.IO.Path.Combine(directory, "summary.json")) ||
+                File.Exists(System.IO.Path.Combine(directory, "launch.json")) ||
+                File.Exists(System.IO.Path.Combine(directory, "capture-options.json"));
+        }
+        static bool BinaryPayload(string path) {
+            var ext = System.IO.Path.GetExtension(path);
+            return String.Equals(ext, ".exe", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(ext, ".dll", StringComparison.OrdinalIgnoreCase) ||
+                String.Equals(ext, ".sys", StringComparison.OrdinalIgnoreCase);
+        }
+        static void FingerprintInfo(HashAlgorithm hash, FileSystemInfo info, string fullPath) {
+            var file = info as FileInfo;
+            long len = (info.Attributes & FileAttributes.Directory) != 0 || file == null ? 0 : file.Length;
+            var value = fullPath + "\0" + ((int)info.Attributes).ToString() + "\0" + info.CreationTimeUtc.Ticks + "\0" + info.LastWriteTimeUtc.Ticks + "\0" + len + "\n";
             var bytes = Encoding.UTF8.GetBytes(value); hash.TransformBlock(bytes, 0, bytes.Length, bytes, 0);
         }
         LogStorageItem Inspect(string path, List<string> protectedPaths, bool strictPrograms, bool payloadVcs, CancellationToken stop) {
             stop.ThrowIfCancellationRequested();
-            var item = new LogStorageItem { Path = Canonical(path), Name = System.IO.Path.GetFileName(path), State = "可清理", CanClean = true, SizeKnown = true };
+            var canonicalPath = Canonical(path);
+            var item = new LogStorageItem { Path = canonicalPath, Name = System.IO.Path.GetFileName(path), State = "可清理", CanClean = true, SizeKnown = true };
             try {
-                var attributes = File.GetAttributes(path); item.Directory = (attributes & FileAttributes.Directory) != 0; if (!item.Directory && ProgramContent(path)) item.ProgramLike = true;
-                item.ModifiedUtc = File.GetLastWriteTimeUtc(path);
-                if (VcsMetadata(path)) throw new IOException("版本库元数据，保留");
+                var attributes = File.GetAttributes(canonicalPath); item.Directory = (attributes & FileAttributes.Directory) != 0;
+                FileSystemInfo rootInfo = item.Directory ? (FileSystemInfo)new DirectoryInfo(canonicalPath) : new FileInfo(canonicalPath);
+                if (!item.Directory && ProgramContent(canonicalPath)) item.ProgramLike = true;
+                item.ModifiedUtc = rootInfo.LastWriteTimeUtc;
+                if (VcsMetadata(canonicalPath)) throw new IOException("版本库元数据，保留");
                 if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.System)) != 0) throw new IOException("链接 / 系统项，保留");
-                if (strictPrograms && !item.Directory && ProgramContent(path)) throw new IOException("程序 / 工程文件，保留");
-                if (protectedPaths.Any(value => Overlaps(path, value))) throw new IOException("当前使用中，保留");
+                if ((strictPrograms && !item.Directory && ProgramContent(canonicalPath)) || (!item.Directory && BinaryPayload(canonicalPath))) throw new IOException("程序 / 工程文件，保留");
+                if (protectedPaths.Any(value => Overlaps(canonicalPath, value))) throw new IOException("当前使用中，保留");
+                bool captureFolder = item.Directory && IsCaptureFolder(canonicalPath);
                 long count = 0;
                 using (var fingerprint = SHA256.Create()) {
-                Fingerprint(fingerprint, path);
-                var pending = new Stack<string>();
-                if (item.Directory) pending.Push(path);
-                else { item.Bytes = new FileInfo(path).Length; count = 1; }
+                FingerprintInfo(fingerprint, rootInfo, canonicalPath);
+                var pending = new Stack<DirectoryInfo>();
+                if (item.Directory) pending.Push((DirectoryInfo)rootInfo);
+                else { item.Bytes = ((FileInfo)rootInfo).Length; count = 1; }
                 while (pending.Count > 0) {
                     stop.ThrowIfCancellationRequested();
                     var directory = pending.Pop();
-                    if (strictPrograms && Project(directory)) throw new IOException("含工程 / 构建数据，保留");
-                    var children = System.IO.Directory.EnumerateFileSystemEntries(directory).Take((int)(200001 - count)).OrderBy(value => value, StringComparer.OrdinalIgnoreCase);
-                    foreach (var child in children) {
+                    var dirPath = directory.FullName;
+                    if ((strictPrograms || !captureFolder) && Project(dirPath)) throw new IOException("含工程 / 构建数据，保留");
+                    var children = directory.EnumerateFileSystemInfos().Take((int)(200001 - count)).OrderBy(value => value.FullName, StringComparer.OrdinalIgnoreCase);
+                    foreach (var childInfo in children) {
                         stop.ThrowIfCancellationRequested();
                         if (++count > 200000) throw new IOException("目录条目过多，请进入子目录管理");
-                        var flags = File.GetAttributes(child);
-                                                if (VcsMetadata(child)) {
+                        var child = childInfo.FullName;
+                        var flags = childInfo.Attributes;
+                        if (VcsMetadata(child)) {
                             if (!payloadVcs) throw new IOException("含版本库元数据，保留");
                             item.NestedVcs = true;
                             continue;
                         }
                         if ((flags & (FileAttributes.ReparsePoint | FileAttributes.System)) != 0) { item.ReservedEntries = true; continue; }
                         if (protectedPaths.Any(value => Overlaps(child, value))) throw new IOException("含使用中数据，保留");
-                        Fingerprint(fingerprint, child);
-                        if (strictPrograms && (flags & FileAttributes.Directory) == 0 && ProgramContent(child)) throw new IOException("含程序 / 工程文件，保留");
-                        if (!strictPrograms && (flags & FileAttributes.Directory) == 0 && ProgramContent(child)) item.ProgramLike = true;
-                        if ((flags & FileAttributes.Directory) != 0) pending.Push(child);
-                        else item.Bytes = checked(item.Bytes + new FileInfo(child).Length);
+                        FingerprintInfo(fingerprint, childInfo, child);
+                        bool isDir = (flags & FileAttributes.Directory) != 0;
+                        if (!isDir && ((strictPrograms && ProgramContent(child)) || (!captureFolder && BinaryPayload(child)))) throw new IOException("含程序 / 工程文件，保留");
+                        if (!strictPrograms && !isDir && ProgramContent(child)) item.ProgramLike = true;
+                        if (isDir) pending.Push((DirectoryInfo)childInfo);
+                        else item.Bytes = checked(item.Bytes + ((FileInfo)childInfo).Length);
                     }
                 }
                 fingerprint.TransformFinalBlock(new byte[0], 0, 0);
                 item.Stamp = BitConverter.ToString(fingerprint.Hash).Replace("-", "");
-                // A stray link or system entry inside a log folder must not lock the whole
-                // folder: keep the directory non-cleanable but let Scan expand its cleanable
-                // descendants so the user still gets a select-all set.
                 if (item.ReservedEntries) { item.CanClean = false; item.SizeKnown = false; item.State = "含链接 / 系统项，整目录保留；已展开其可清理子项，可逐项勾选"; }
-                                        if (item.CanClean && item.NestedVcs) item.State = item.ProgramLike ? "\u53ef\u6e05\u7406 \u00b7 \u542b\u7248\u672c\u5e93\u5143\u6570\u636e\u4e0e\u7a0b\u5e8f\u526f\u672c" : "\u53ef\u6e05\u7406 \u00b7 \u542b\u7248\u672c\u5e93\u5143\u6570\u636e";
-                    else if (item.CanClean && item.ProgramLike) item.State = item.Directory ? "\u53ef\u6e05\u7406 \u00b7 \u542b\u7a0b\u5e8f\u6587\u4ef6\u526f\u672c" : "\u53ef\u6e05\u7406 \u00b7 \u7a0b\u5e8f\u6587\u4ef6\u526f\u672c";
+                if (item.CanClean && item.NestedVcs) item.State = item.ProgramLike ? "\u53ef\u6e05\u7406 \u00b7 \u542b\u7248\u672c\u5e93\u5143\u6570\u636e\u4e0e\u7a0b\u5e8f\u526f\u672c" : "\u53ef\u6e05\u7406 \u00b7 \u542b\u7248\u672c\u5e93\u5143\u6570\u636e";
+                else if (item.CanClean && item.ProgramLike) item.State = item.Directory ? "\u53ef\u6e05\u7406 \u00b7 \u542b\u7a0b\u5e8f\u6587\u4ef6\u526f\u672c" : "\u53ef\u6e05\u7406 \u00b7 \u7a0b\u5e8f\u6587\u4ef6\u526f\u672c";
                 }
             } catch (OperationCanceledException) { throw; }
             catch (Exception error) { item.CanClean = false; item.SizeKnown = false; item.State = error is UnauthorizedAccessException ? "读取受限，保留" : error.Message; }
@@ -521,23 +537,75 @@ namespace V8Trace {
             }
             return result;
         }
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-        struct ShellOperation {
-            public IntPtr Window; public uint Function;
-            [MarshalAs(UnmanagedType.LPWStr)] public string From;
-            [MarshalAs(UnmanagedType.LPWStr)] public string To;
-            public ushort Flags;
-            [MarshalAs(UnmanagedType.Bool)] public bool Aborted;
-            public IntPtr Mappings;
-            [MarshalAs(UnmanagedType.LPWStr)] public string Title;
+        [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellItem { }
+        [ComImport, Guid("947AAB5F-0A5C-4C13-B4D6-4BF7836FC9F8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IFileOperation {
+            uint Advise(IntPtr pfops);
+            void Unadvise(uint dwCookie);
+            void SetOperationFlags(uint dwOperationFlags);
+            void SetProgressMessage([MarshalAs(UnmanagedType.LPWStr)] string pszMessage);
+            void SetProgressDialog(IntPtr popd);
+            void SetProperties(IntPtr pproparray);
+            void SetOwnerWindow(IntPtr hwndOwner);
+            void ApplyPropertiesToItem(IShellItem psiItem);
+            void ApplyPropertiesToItems(IntPtr punkItems);
+            void RenameItem(IShellItem psiItem, [MarshalAs(UnmanagedType.LPWStr)] string pszNewName, IntPtr pfopsItem);
+            void RenameItems(IntPtr pUnkItems, [MarshalAs(UnmanagedType.LPWStr)] string pszNewName);
+            void MoveItem(IShellItem psiItem, IShellItem psiDestinationFolder, [MarshalAs(UnmanagedType.LPWStr)] string pszNewName, IntPtr pfopsItem);
+            void MoveItems(IntPtr punkItems, IShellItem psiDestinationFolder);
+            void CopyItem(IShellItem psiItem, IShellItem psiDestinationFolder, [MarshalAs(UnmanagedType.LPWStr)] string pszCopyName, IntPtr pfopsItem);
+            void CopyItems(IntPtr punkItems, IShellItem psiDestinationFolder);
+            void DeleteItem(IShellItem psiItem, IntPtr pfopsItem);
+            void DeleteItems(IntPtr punkItems);
+            uint NewItem(IShellItem psiDestinationFolder, uint dwFileAttributes, [MarshalAs(UnmanagedType.LPWStr)] string pszName, [MarshalAs(UnmanagedType.LPWStr)] string pszTemplateName, IntPtr pfopsItem);
+            void PerformOperations();
+            [return: MarshalAs(UnmanagedType.Bool)]
+            bool GetAnyOperationsAborted();
         }
-        [DllImport("shell32.dll", CharSet = CharSet.Unicode)] static extern int SHFileOperation(ref ShellOperation operation);
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+        static extern void SHCreateItemFromParsingName([MarshalAs(UnmanagedType.LPWStr)] string pszPath, IntPtr pbc, [MarshalAs(UnmanagedType.LPStruct)] Guid riid, out IShellItem ppv);
+        static void ClearReadOnlyAttributes(string path) {
+            var attrs = File.GetAttributes(path);
+            if ((attrs & FileAttributes.ReparsePoint) != 0) return;
+            if ((attrs & FileAttributes.ReadOnly) != 0) File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+            if ((attrs & FileAttributes.Directory) == 0) return;
+            var stack = new Stack<DirectoryInfo>();
+            stack.Push(new DirectoryInfo(path));
+            while (stack.Count > 0) {
+                var dir = stack.Pop();
+                foreach (var child in dir.EnumerateFileSystemInfos()) {
+                    if ((child.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                    if ((child.Attributes & FileAttributes.ReadOnly) != 0) child.Attributes = child.Attributes & ~FileAttributes.ReadOnly;
+                    var sub = child as DirectoryInfo;
+                    if (sub != null) stack.Push(sub);
+                }
+            }
+        }
         static void Remove(string path, bool recycle) {
-            if (!recycle) { if (System.IO.Directory.Exists(path)) System.IO.Directory.Delete(path, true); else File.Delete(path); return; }
-            var operation = new ShellOperation { Function = 3, From = path + '\0' + '\0', Flags = 0x40 | 0x10 | 0x4 | 0x400 };
-            var error = SHFileOperation(ref operation);
-            if (operation.Aborted) throw new OperationCanceledException("清理已取消，剩余条目保持原样。");
-            if (error != 0) throw new IOException("回收站操作失败，条目保持原样（代码 " + error + "）。");
+            if (!recycle) {
+                ClearReadOnlyAttributes(path);
+                if (System.IO.Directory.Exists(path)) System.IO.Directory.Delete(path, true);
+                else File.Delete(path);
+                return;
+            }
+            IFileOperation op = null;
+            IShellItem item = null;
+            try {
+                op = (IFileOperation)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("3ad05575-8857-4850-9277-11b85bdb8e09"), true));
+                // FOFX_RECYCLEONDELETE (0x00080000) | FOF_NOCONFIRMATION (0x10) | FOF_SILENT (0x4) | FOF_NOERRORUI (0x400):
+                // strictly fails instead of falling back to permanent deletion when Recycle Bin quota is exceeded.
+                op.SetOperationFlags(0x00080000u | 0x0010u | 0x0004u | 0x0400u);
+                SHCreateItemFromParsingName(Canonical(path), IntPtr.Zero, typeof(IShellItem).GUID, out item);
+                op.DeleteItem(item, IntPtr.Zero);
+                op.PerformOperations();
+                if (op.GetAnyOperationsAborted()) throw new OperationCanceledException("清理已取消，剩余条目保持原样。");
+            } catch (OperationCanceledException) { throw; }
+            catch (Exception error) { throw new IOException("回收站操作失败（未转为永久删除），条目保持原样：" + error.Message, error); }
+            finally {
+                if (item != null && Marshal.IsComObject(item)) Marshal.ReleaseComObject(item);
+                if (op != null && Marshal.IsComObject(op)) Marshal.ReleaseComObject(op);
+            }
         }
     }
 }

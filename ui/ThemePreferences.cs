@@ -62,7 +62,6 @@ namespace V8Trace {
                     if (record.Colors.TryGetValue(theme.Id, out colors) && colors != null && TryColor(colors.Primary, out primary) && TryColor(colors.Secondary, out secondary)) preferences.Colors[theme.Id] = new ThemeColors { Primary = Hex(primary), Secondary = Hex(secondary) };
                 }
             } catch (Exception error) {
-                if (!(error is IOException || error is UnauthorizedAccessException || error is ArgumentException || error is InvalidOperationException)) throw;
                 preferences.Selected = DefaultTheme; preferences.Colors.Clear(); preferences.Warning = "主题偏好读取失败，已恢复幻影默认值：" + error.Message;
             }
             return preferences;
@@ -81,6 +80,7 @@ namespace V8Trace {
                 for (int attempt = 0; ; ++attempt) {
                     try { if (File.Exists(file)) File.Replace(temporary, file, null); else File.Move(temporary, file); break; }
                     catch (IOException) { if (attempt >= 4) throw; Thread.Sleep(30 * (attempt + 1)); }
+                    catch (UnauthorizedAccessException) { if (attempt >= 4) throw; Thread.Sleep(30 * (attempt + 1)); }
                 }
                 Warning = null;
             } finally { if (File.Exists(temporary)) File.Delete(temporary); }

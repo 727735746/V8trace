@@ -17,9 +17,19 @@ inline auto& States() {
   return states;
 }
 inline bool Enabled() { return v8trace_browser::Enabled("disabled-by-default-v8.http"); }
+inline void AppendHeaderField(base::DictValue& fields, std::string_view name, std::string_view value) {
+  if (const auto* existing = fields.FindString(name)) {
+    std::string combined = *existing;
+    combined.push_back('\n');
+    combined.append(value.data(), value.size());
+    fields.Set(name, std::move(combined));
+  } else {
+    fields.Set(name, value);
+  }
+}
 inline base::DictValue Headers(const net::HttpRequestHeaders& headers) {
   base::DictValue result;
-  for (net::HttpRequestHeaders::Iterator it(headers); it.GetNext();) result.Set(it.name(), it.value());
+  for (net::HttpRequestHeaders::Iterator it(headers); it.GetNext();) AppendHeaderField(result, it.name(), it.value());
   return result;
 }
 inline State& Begin(net::URLRequest* request) {
@@ -112,8 +122,8 @@ inline void WireRequestHeaders(net::URLRequest* request, const net::HttpRawReque
   record.Set("requestLine", headers.request_line()); record.Set("requestLineBytesHex", HeaderBytes(headers.request_line()));
   for (const auto& [name, value] : headers.headers()) {
     base::DictValue pair; pair.Set("name", name);
-    if (base::IsStringUTF8(value)) { fields.Set(name, value); pair.Set("value", value); }
-    else { fields.Set(name, base::Value()); pair.Set("value", base::Value()); }
+    if (base::IsStringUTF8(value)) { AppendHeaderField(fields, name, value); pair.Set("value", value); }
+    else { if (!fields.Find(name)) fields.Set(name, base::Value()); pair.Set("value", base::Value()); }
     pair.Set("nameBytesHex", HeaderBytes(name)); pair.Set("valueBytesHex", HeaderBytes(value)); pairs.Append(std::move(pair));
   }
   record.Set("headers", std::move(fields)); record.Set("headerPairs", std::move(pairs));
@@ -131,7 +141,7 @@ inline void Response(net::URLRequest* request, bool encoded) {
     record.Set("rawHeaders", headers->raw_headers());
     size_t iterator = 0; std::string name, value;
     while (headers->EnumerateHeaderLines(&iterator, &name, &value)) {
-      fields.Set(name, value); base::DictValue pair; pair.Set("name", name); pair.Set("value", value); pairs.Append(std::move(pair));
+      AppendHeaderField(fields, name, value); base::DictValue pair; pair.Set("name", name); pair.Set("value", value); pairs.Append(std::move(pair));
     }
   }
   record.Set("headers", std::move(fields)); record.Set("headerPairs", std::move(pairs));

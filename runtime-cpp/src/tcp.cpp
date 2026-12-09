@@ -2,7 +2,7 @@
 #include <array>
 #include <algorithm>
 #include <cstring>
-#include <regex>
+#include <optional>
 #include <thread>
 #include <zstd.h>
 #ifdef _WIN32
@@ -12,6 +12,7 @@
 #include <io.h>
 #else
 #include <netdb.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -29,6 +30,36 @@ using Handle = int;
 constexpr Handle invalid = -1;
 void close_socket(Handle handle) { ::close(handle); }
 #endif
+
+int poll_socket(Handle handle, bool write, int timeout_ms, bool& failed) {
+  failed = false;
+#ifdef _WIN32
+  WSAPOLLFD fd{};
+  fd.fd = handle;
+  fd.events = write ? POLLWRNORM : POLLRDNORM;
+  const int ready = WSAPoll(&fd, 1, timeout_ms);
+  if (ready > 0 && (fd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) failed = true;
+  return ready;
+#else
+  pollfd fd{};
+  fd.fd = handle;
+  fd.events = write ? POLLOUT : POLLIN;
+  const int ready = ::poll(&fd, 1, timeout_ms);
+  if (ready > 0 && (fd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) failed = true;
+  return ready;
+#endif
+}
+
+bool constant_time_equal(std::string_view expected, std::string_view candidate) noexcept {
+  volatile size_t diff = expected.size() ^ candidate.size();
+  const size_t n = expected.size();
+  for (size_t i = 0; i < n; ++i) {
+    const unsigned char b = i < candidate.size() ? static_cast<unsigned char>(candidate[i]) : 0u;
+    diff |= static_cast<size_t>(static_cast<unsigned char>(expected[i]) ^ b);
+  }
+  return diff == 0;
+}
+
 struct Network {
   Network() {
 #ifdef _WIN32
@@ -45,6 +76,7 @@ class Socket {
  public:
   Handle handle = invalid;
   const std::atomic_bool* stop = nullptr;
+  std::optional<std::chrono::steady_clock::time_point> read_deadline;
   Socket() = default;
   explicit Socket(Handle value) : handle(value) { configure(); }
   ~Socket() { if (handle != invalid) close_socket(handle); }
@@ -71,13 +103,19 @@ class Socket {
 #endif
       auto connected = ::connect(handle, address->ai_addr, int(address->ai_addrlen)) == 0;
       auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-      while (!connected && std::chrono::steady_clock::now() < deadline && !(stop && *stop)) { fd_set writable; FD_ZERO(&writable); FD_SET(handle, &writable); timeval timeout{0, 200000}; auto ready = select(int(handle + 1), nullptr, &writable, nullptr, &timeout); if (ready < 0) break; if (!ready) continue; int code = 0;
+      while (!connected && std::chrono::steady_clock::now() < deadline && !(stop && *stop)) {
+        bool poll_failed = false;
+        const auto ready = poll_socket(handle, true, 200, poll_failed);
+        if (ready < 0 || poll_failed) break;
+        if (!ready) continue;
+        int code = 0;
 #ifdef _WIN32
         int length = sizeof(code);
 #else
         socklen_t length = sizeof(code);
 #endif
-        if (!getsockopt(handle, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&code), &length) && !code) connected = true; break;
+        if (!getsockopt(handle, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&code), &length) && !code) connected = true;
+        break;
       }
 #ifdef _WIN32
       nonblocking = 0; ioctlsocket(handle, FIONBIO, &nonblocking);
@@ -95,7 +133,26 @@ class Socket {
     constexpr int flags = 0;
 #endif
     if (stop && *stop) throw std::runtime_error("TCP transfer cancelled; source retained"); auto n = ::send(handle, data.data() + at, int(std::min<size_t>(data.size() - at, 65536)), flags); if (n <= 0) throw std::runtime_error("TCP send failed or timed out"); at += size_t(n); } }
-  std::string read(size_t length) { std::string data(length, '\0'); size_t at = 0; while (at < length) { if (stop && *stop) throw std::runtime_error("TCP transfer cancelled; source retained"); auto n = recv(handle, data.data() + at, int(std::min<size_t>(length - at, 65536)), 0); if (n <= 0) throw std::runtime_error("TCP peer closed or timed out"); at += size_t(n); } return data; }
+  std::string read(size_t length) {
+    std::string data(length, '\0');
+    size_t at = 0;
+    while (at < length) {
+      if (stop && *stop) throw std::runtime_error("TCP transfer cancelled; source retained");
+      if (read_deadline) {
+        const auto now_tp = std::chrono::steady_clock::now();
+        if (now_tp >= *read_deadline) throw std::runtime_error("TCP pre-auth hello deadline exceeded");
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(*read_deadline - now_tp).count();
+        bool poll_failed = false;
+        const auto ready = poll_socket(handle, false, int(std::clamp<int64_t>(remaining, 1, 200)), poll_failed);
+        if (ready < 0) throw std::runtime_error("TCP peer closed or timed out");
+        if (ready == 0) continue;
+      }
+      auto n = recv(handle, data.data() + at, int(std::min<size_t>(length - at, 65536)), 0);
+      if (n <= 0) throw std::runtime_error("TCP peer closed or timed out");
+      at += size_t(n);
+    }
+    return data;
+  }
   void frame(Json header, std::string_view payload = {}) {
     if (payload.size() > 8 * 1024 * 1024) throw std::runtime_error("TCP payload exceeds 8 MiB"); header["wireBytes"] = payload.size(); auto data = dump(header); if (data.size() > 65536) throw std::runtime_error("TCP header exceeds 64 KiB"); std::string prefix = "V8T1"; auto n = uint32_t(data.size()); for (int shift = 24; shift >= 0; shift -= 8) prefix += char(n >> shift); send(prefix); send(data); send(payload);
   }
@@ -108,7 +165,7 @@ fs::path safe_file(const fs::path& root, const std::string& name) {
   auto relative = path(name); if (name.empty() || name.find('\\') != name.npos || name.find(':') != name.npos || relative.is_absolute() || relative.has_root_name()) throw std::runtime_error("Invalid TCP relative path");
   for (auto part : relative) {
     auto component = utf8(part); if (component == "." || component == ".." || component.empty() || component.back() == '.' || component.back() == ' ' || component.find_first_of("<>\"|?*") != component.npos || std::any_of(component.begin(), component.end(), [](unsigned char c) { return c < 32; })) throw std::runtime_error("TCP unsafe path component rejected");
-    auto stem = lower(component.substr(0, component.find('.'))); if (std::regex_match(stem, std::regex("con|prn|aux|nul|com[1-9]|lpt[1-9]"))) throw std::runtime_error("TCP Windows device path rejected");
+    if (is_windows_device_stem(component)) throw std::runtime_error("TCP Windows device path rejected");
   }
   auto file = root / relative; if (!inside(root, file)) throw std::runtime_error("TCP path leaves destination"); auto current = root; for (auto part : relative) { current /= part; if (fs::is_symlink(fs::symlink_status(current))) throw std::runtime_error("TCP symlink path rejected"); }
   return file;
@@ -121,10 +178,14 @@ void durable_append(const fs::path& file, std::string_view bytes, uint64_t offse
 #endif
 }
 void handle_client(Socket& socket, const fs::path& root, const std::string& secret, uint64_t quota, const Sink& progress, bool& completed) {
-  auto [hello, data] = socket.frame(); if (str(hello, "op") != "hello" || str(hello, "protocol") != "v8trace/tcp/1" || str(hello, "token") != secret) throw std::runtime_error("TCP handshake rejected"); auto id = str(hello, "id"); if (id.size() != 36 || id.find_first_not_of("0123456789abcdef-") != id.npos) throw std::runtime_error("TCP transfer ID invalid");
+  socket.read_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  auto [hello, data] = socket.frame();
+  if (str(hello, "op") != "hello" || str(hello, "protocol") != "v8trace/tcp/1" || !constant_time_equal(secret, str(hello, "token"))) throw std::runtime_error("TCP handshake rejected");
+  socket.read_deadline.reset();
+  auto id = str(hello, "id"); if (id.size() != 36 || id.find_first_not_of("0123456789abcdef-") != id.npos) throw std::runtime_error("TCP transfer ID invalid");
   auto incoming = root / ".incoming" / id; auto destination = root / id; fs::create_directories(incoming); if (!inside(root, incoming)) throw std::runtime_error("TCP incoming path leaves root"); auto manifest = parse(data); if (!manifest.is_array() || manifest.size() > 100000) throw std::runtime_error("TCP manifest invalid"); std::map<std::string, Json> files; uint64_t total = 0;
   std::set<std::string> portable_names;
-  for (auto& file : manifest) { auto name = str(file, "path"); safe_file(incoming / "data", name); if (!safe_uint(field(file, "bytes")) || file.at("bytes").get<uint64_t>() > quota - total || !std::regex_match(str(file, "sha256"), std::regex("[a-f0-9]{64}")) || !portable_names.insert(lower(name)).second || !files.emplace(name, file).second) throw std::runtime_error("TCP manifest file invalid, case-colliding or quota exceeded"); total += file.at("bytes").get<uint64_t>(); }
+  for (auto& file : manifest) { auto name = str(file, "path"); safe_file(incoming / "data", name); if (!safe_uint(field(file, "bytes")) || file.at("bytes").get<uint64_t>() > quota - total || !is_lower_hex64(str(file, "sha256")) || !portable_names.insert(lower(name)).second || !files.emplace(name, file).second) throw std::runtime_error("TCP manifest file invalid, case-colliding or quota exceeded"); total += file.at("bytes").get<uint64_t>(); }
   auto identity = sha256(data); if (str(hello, "manifestSha256") != identity) throw std::runtime_error("TCP manifest SHA256 mismatch");
   if (fs::exists(incoming / "manifest.json")) { if (read_file(incoming / "manifest.json") != data) throw std::runtime_error("TCP resumed manifest changed"); } else write_file(incoming / "manifest.json", data, true);
   if (fs::exists(destination)) { for (auto& [name, item] : files) { auto file = safe_file(destination, name); if (!fs::is_regular_file(file) || fs::file_size(file) != item.at("bytes") || file_sha256(file) != str(item, "sha256")) throw std::runtime_error("TCP committed destination differs"); } socket.frame({{"op", "ack"}, {"complete", true}, {"destination", utf8(destination)}}); completed = true; return; }
@@ -162,7 +223,7 @@ Json tcp_send(const fs::path& directory, const Json& options, const Sink& progre
         socket.frame({{"op", "commit"}}); auto receipt = socket.ack(); if (field(receipt, "complete") != true) throw std::runtime_error("TCP commit not acknowledged"); destination = str(receipt, "destination");
       }
       return {{"protocol", "v8trace/tcp/1"}, {"id", id}, {"conclusion", "transferred-and-sha256-verified"}, {"files", manifest.size()}, {"sourceBytes", total}, {"compressedPayloadBytesThisRun", wire}, {"compression", "zstd-3-lossless"}, {"destination", destination}, {"sourceRetained", true}, {"profileTransferred", false}, {"tls", false}, {"attempts", attempt + 1}};
-    } catch (const std::exception& e) { error = e.what(); if (stop && *stop) throw; if (progress) progress({{"type", "transfer-retry"}, {"attempt", attempt + 1}, {"error", error}, {"sourceRetained", true}}); if (attempt < 3) std::this_thread::sleep_for(std::chrono::milliseconds(200 * (attempt + 1))); }
+    } catch (const std::exception& e) { error = sanitize_utf8(e.what()); if (stop && *stop) throw; if (progress) progress({{"type", "transfer-retry"}, {"attempt", attempt + 1}, {"error", error}, {"sourceRetained", true}}); if (attempt < 3) std::this_thread::sleep_for(std::chrono::milliseconds(200 * (attempt + 1))); }
   }
   throw std::runtime_error("TCP transfer failed; source retained: " + error);
 }
@@ -176,7 +237,24 @@ int tcp_receive(const Json& options, std::atomic_bool& stop, const Sink& progres
     setsockopt(listener.handle, SOL_SOCKET, SO_REUSEADDR, &flag, sizeof(flag));
 #endif
     if (::bind(listener.handle, address->ai_addr, int(address->ai_addrlen)) == 0 && listen(listener.handle, 8) == 0) break; close_socket(listener.handle); listener.handle = invalid; } freeaddrinfo(addresses); if (listener.handle == invalid) throw std::runtime_error("TCP listener bind failed"); if (progress) progress({{"type", "listening"}, {"bind", bind}, {"port", port}, {"root", utf8(root)}, {"tls", false}});
-  while (!stop) { fd_set readable; FD_ZERO(&readable); FD_SET(listener.handle, &readable); timeval timeout{0, 200000}; auto ready = select(int(listener.handle + 1), &readable, nullptr, nullptr, &timeout); if (ready < 0) { if (stop) break; throw std::runtime_error("TCP listener select failed"); } if (!ready) continue; Socket client(accept(listener.handle, nullptr, nullptr)); if (client.handle == invalid) continue; bool complete = false; try { handle_client(client, root, secret, field(options, "maxBytes", 1099511627776ULL).get<uint64_t>(), progress, complete); } catch (const std::exception& e) { try { client.frame({{"op", "error"}, {"error", e.what()}}); } catch (...) {} if (progress) progress({{"type", "transfer-error"}, {"error", e.what()}, {"partialRetained", true}}); } if (complete && field(options, "once", false) == true) return 0; }
+  while (!stop) {
+    bool poll_failed = false;
+    auto ready = poll_socket(listener.handle, false, 200, poll_failed);
+    if (ready < 0 || poll_failed) { if (stop) break; throw std::runtime_error("TCP listener poll failed"); }
+    if (!ready) continue;
+    Socket client(accept(listener.handle, nullptr, nullptr));
+    if (client.handle == invalid) continue;
+    client.stop = &stop;
+    bool complete = false;
+    try {
+      handle_client(client, root, secret, field(options, "maxBytes", 1099511627776ULL).get<uint64_t>(), progress, complete);
+    } catch (const std::exception& e) {
+      const auto err = sanitize_utf8(e.what());
+      try { client.frame({{"op", "error"}, {"error", err}}); } catch (...) {}
+      if (progress) progress({{"type", "transfer-error"}, {"error", err}, {"partialRetained", true}});
+    }
+    if (complete && field(options, "once", false) == true) return 0;
+  }
   return 0;
 }
 }

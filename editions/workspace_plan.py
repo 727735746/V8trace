@@ -57,9 +57,39 @@ def windows_argv(command):
         ctypes.windll.kernel32.LocalFree(ctypes.cast(pointer, ctypes.c_void_p))
 
 
+def external_path(value):
+    if not value or '\0' in str(value) or not Path(value).is_absolute():
+        return None
+    try:
+        return a.plain_path(value, exists=False)
+    except ValueError:
+        return Path(os.path.abspath(value))
+
+
+def extract_roots(argv, cwd=None):
+    hints = []
+    for index, value in enumerate(argv):
+        if value in ('--build', '--install', '--test-dir', '-B', '-C', '-S', '-H') and index + 1 < len(argv):
+            hints.append(argv[index + 1])
+        elif value.startswith(('-B', '-C', '-S', '-H')) and len(value) > 2:
+            hints.append(value[2:])
+    if not hints:
+        for value in argv[1:]:
+            if not value.startswith('-') and Path(value).is_absolute():
+                hints.append(value)
+    if not hints and cwd:
+        hints.append(cwd)
+    roots = []
+    for value in hints:
+        resolved = external_path(value)
+        if resolved is not None:
+            roots.append(str(resolved))
+    return roots
+
+
 def active_owners():
     if os.name == 'nt':
-        code = "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);@(Get-CimInstance Win32_Process -Filter \"Name='ninja.exe' OR Name='cmake.exe' OR Name='ctest.exe'\" -ErrorAction Stop | ForEach-Object { [ordered]@{pid=[int]$_.ProcessId;parent=[int]$_.ParentProcessId;command=[string]$_.CommandLine;birth=$_.CreationDate.ToUniversalTime().ToString('o')} })|ConvertTo-Json -Compress"
+        code = "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);@(Get-CimInstance Win32_Process -Filter \"Name='ninja.exe' OR Name='cmake.exe' OR Name='ctest.exe'\" -ErrorAction Stop | ForEach-Object { [ordered]@{pid=[int]$_.ProcessId;parent=[int]$_.ParentProcessId;command=[string]$_.CommandLine;executable=[string]$_.ExecutablePath;birth=$_.CreationDate.ToUniversalTime().ToString('o')} })|ConvertTo-Json -Compress"
         result = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-Command', code], capture_output=True, encoding='utf-8', timeout=30, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
         rows = json.loads(result.stdout.strip() or '[]') or []
         if isinstance(rows, dict):
@@ -73,35 +103,34 @@ def active_owners():
             try:
                 argv = [os.fsdecode(v) for v in file.read_bytes().split(b'\0') if v]
                 if argv and Path(argv[0]).name in ('ninja', 'cmake', 'ctest'):
-                    rows.append(dict(pid=int(file.parent.name), argv=argv, cwd=str((file.parent / 'cwd').resolve()), parent=0))
+                    rows.append(dict(pid=int(file.parent.name), argv=argv, cwd=str((file.parent / 'cwd').resolve()), parent=0, command=' '.join(argv), executable=argv[0]))
             except (FileNotFoundError, ProcessLookupError):
                 pass
     by_pid = {row['pid']: row for row in rows}
     for row in rows:
-        hints = []
         argv = row['argv']
         if any(flag in argv for flag in ('--version', '--help', '-version')):
             row['readOnly'] = True
             continue
-        for index, value in enumerate(argv):
-            if value in ('--build', '--install', '--test-dir', '-B', '-C') and index + 1 < len(argv):
-                hints.append(argv[index + 1])
-            elif value.startswith(('-B', '-C')) and len(value) > 2:
-                hints.append(value[2:])
-        if not hints and row.get('cwd'):
-            hints.append(row['cwd'])
-        row['roots'] = [str(a.plain_path(value, exists=False)) for value in hints if Path(value).is_absolute()]
+        row['roots'] = extract_roots(argv, row.get('cwd'))
     owners = []
     for row in rows:
         if row.get('readOnly'):
             continue
         roots = list(row.get('roots', []))
+        commands = [row.get('command', '')] if row.get('command') else []
+        executables = [row.get('executable', '')] if row.get('executable') else []
         parent, visited = by_pid.get(row['parent']), set()
         while parent and parent['pid'] not in visited:
             visited.add(parent['pid'])
             roots.extend(parent.get('roots', []))
+            if parent.get('command'):
+                commands.append(parent['command'])
+            if parent.get('executable'):
+                executables.append(parent['executable'])
             parent = by_pid.get(parent['parent'])
-        owners.append(dict(pid=row['pid'], birth=row.get('birth'), roots=sorted(set(roots)), unknownWorkspace=not roots))
+        owners.append(dict(pid=row['pid'], birth=row.get('birth'), roots=sorted(set(roots)), unknownWorkspace=not roots,
+                           command=' '.join(commands), executable=executables[0] if executables else ''))
     return owners
 
 
@@ -111,13 +140,49 @@ def positive(value, name):
 
 
 def owner_roots(owner):
-    roots = [a.plain_path(value, exists=False) for value in owner.get('roots', [])]
+    roots = []
+    for value in owner.get('roots', []):
+        resolved = external_path(value)
+        if resolved is not None:
+            roots.append(resolved)
     for root in list(roots):
         for parent in (root, *root.parents):
-            if (parent / '.gn').is_file():
-                roots.append(parent)
+            try:
+                if (parent / '.gn').is_file():
+                    roots.append(parent)
+                    break
+            except OSError:
                 break
     return roots
+
+
+def normalize_match_text(text):
+    normalized = str(text).replace('/', '\\') if os.name == 'nt' else str(text)
+    return normalized.casefold() if os.name == 'nt' else normalized
+
+
+def owner_conflicts(owner, root, source=None):
+    if any(overlaps(root, value) for value in owner_roots(owner)):
+        return True
+    if not owner.get('unknownWorkspace'):
+        return False
+    if 'command' not in owner and 'executable' not in owner:
+        return True
+    targets = [root]
+    if source is not None:
+        targets.append(source)
+    executable = owner.get('executable') or ''
+    exec_path = external_path(executable) if executable else None
+    if exec_path is not None and any(overlaps(target, exec_path) for target in targets):
+        return True
+    haystack = normalize_match_text((owner.get('command') or '') + '\n' + executable)
+    if not haystack.strip():
+        return True
+    for target in targets:
+        needle = normalize_match_text(target).rstrip('\\/')
+        if needle and needle in haystack:
+            return True
+    return False
 
 
 def reject_evidence_ancestors(root):
@@ -190,7 +255,7 @@ def plan(request, *, probe=resources, owners=active_owners):
         if state['availableCommitBytes'] < commit:
             blockers.append('available-commit-below-request')
         for owner in observed_owners:
-            if owner.get('unknownWorkspace') or any(overlaps(root, value) for value in owner_roots(owner)):
+            if owner_conflicts(owner, root, source):
                 blockers.append('active-or-unattributed-build-owner:' + str(owner['pid']))
         resolved.append(dict(path=str(root), role=row['role'], edition=row['edition'], requiredBytes=required, source=str(source) if source else None, resources=state))
     if any(value['requiredBytes'] > value['freeBytes'] for value in volumes.values()):
@@ -277,7 +342,7 @@ def init_host(root, source, edition, jobs, required_bytes=GIB, required_memory_b
     required_commit = (4 + jobs * 4) * GIB if required_commit_bytes is None else positive(required_commit_bytes, 'requiredCommitBytes')
     a.require(observed['freeBytes'] >= required_bytes and observed['availableMemoryBytes'] >= required_memory and observed['availableCommitBytes'] >= required_commit, 'Host build capacity/memory preflight failed; no settings or applications changed; observed freeBytes=' + str(observed['freeBytes']) + ' availableMemoryBytes=' + str(observed['availableMemoryBytes']) + ' availableCommitBytes=' + str(observed['availableCommitBytes']))
     for owner in owners():
-        a.require(not owner.get('unknownWorkspace') and not any(overlaps(root, value) for value in owner_roots(owner)), 'An active/unattributed build owner prevents this host workspace')
+        a.require(not owner_conflicts(owner, root, source), 'An active/unattributed build owner prevents this host workspace')
     check_mutable_root(root, 'host-build', edition, source=source)
     if not root.exists():
         guards = DirectoryGuards()
@@ -304,7 +369,7 @@ def check_output(root, source, required_bytes, *, probe=resources, owners=active
     capacity = probe(root)
     a.require(capacity['freeBytes'] >= positive(required_bytes, 'requiredBytes'), 'Independent package capacity is insufficient')
     for owner in owners():
-        a.require(not owner.get('unknownWorkspace') and not any(overlaps(root, path) for path in owner_roots(owner)), 'An active checkout/output owner prevents this package destination')
+        a.require(not owner_conflicts(owner, root, source), 'An active checkout/output owner prevents this package destination')
     return dict(protocol='v8trace/package-output-preflight/1', output=str(root), resources=capacity, requiredBytes=required_bytes, createsOutput=False)
 
 

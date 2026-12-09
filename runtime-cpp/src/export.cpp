@@ -51,8 +51,9 @@ Json export_case(const fs::path& directory, const fs::path& destination) {
     else if(value.is_array())for(const auto& child:value)audit_blobs(child);
   };
   auto audit_journal=[&](const fs::path& file){if(!inside(root,fs::canonical(file)))throw std::runtime_error("Evidence journal leaves capture");std::ifstream source(file,std::ios::binary);std::string row;while(std::getline(source,row))if(row.find("blobs/sha256/")!=row.npos)audit_blobs(parse(row));if(!source.eof())throw std::runtime_error("Read evidence journal failed");};
-  for(auto directory:{root/"events",root/"catalog"})if(fs::is_directory(directory))for(const auto& entry:fs::directory_iterator(directory))if(entry.is_regular_file()&&entry.path().extension()==".jsonl")audit_journal(entry.path());
-  if(fs::exists(root/"gaps.jsonl"))audit_journal(root/"gaps.jsonl");
+  for(auto directory:{root/"events",root/"catalog"})if(fs::is_directory(directory)&&!fs::is_symlink(fs::symlink_status(directory)))for(const auto& entry:fs::directory_iterator(directory))if(!fs::is_symlink(entry.symlink_status())&&entry.is_regular_file()&&entry.path().extension()==".jsonl")audit_journal(entry.path());
+  if(!fs::is_symlink(fs::symlink_status(root/"gaps.jsonl"))&&fs::is_regular_file(root/"gaps.jsonl"))audit_journal(root/"gaps.jsonl");
+  if(!fs::is_symlink(fs::symlink_status(root/"notices.jsonl"))&&fs::is_regular_file(root/"notices.jsonl"))audit_journal(root/"notices.jsonl");
   index.checkpoint();
   const std::map<std::string, std::string> types{{"Document", "document"}, {"Script", "script"}, {"Stylesheet", "stylesheet"}, {"Font", "font"}, {"Fetch", "fetch"}, {"XHR", "fetch"}, {"Other", "fetch"}, {"Wasm", "wasm"}};
   auto omission = [&](const Json& row) { index.run("INSERT INTO omissions(data) VALUES(?)", Json::array({row})); };
@@ -61,8 +62,34 @@ Json export_case(const fs::path& directory, const fs::path& destination) {
     if (!types.contains(type) || (!url.starts_with("https://") && !url.starts_with("http://")) || str(request, "method") != "GET" || body.is_null() || str(row, "conclusion") != "complete" || !safe_uint(field(response, "status")) || response.at("status") < 100 || response.at("status") > 599) { omission({{"url", url}, {"requestId", field(row, "requestId")}, {"reason", "not-a-complete-supported-static-resource"}}); return; }
     auto mime = str(response, "mimeType");
     if (type == "Document" && !std::set<std::string>{"application/xhtml+xml", "application/xml", "image/svg+xml", "text/html", "text/xml"}.contains(mime)) { omission({{"url", url}, {"reason", "unsupported-document-mime"}}); return; }
-    Json headers = Json::object(); auto source_headers = field(response, "headers", Json::object());
-    if (source_headers.is_object()) for (auto it = source_headers.begin(); it != source_headers.end(); ++it) { auto key = lower(it.key()); if (key != "content-encoding" && key != "content-length" && key != "transfer-encoding") headers[key] = it.value(); }
+    Json headers = Json::object();
+    const auto header_pairs = field(response, "headerPairs");
+    if (header_pairs.is_array() && !header_pairs.empty()) {
+      for (const auto& pair : header_pairs) {
+        std::string name;
+        const Json* val = nullptr;
+        if (pair.is_object()) { name = str(pair, "name"); val = find_field(pair, "value"); }
+        else if (pair.is_array() && pair.size() >= 2) { name = text(pair.at(0)); val = &pair.at(1); }
+        auto key = lower(std::move(name));
+        if (key.empty() || key[0] == ':' || key == "content-encoding" || key == "content-length" || key == "transfer-encoding") continue;
+        if (val && val->is_string()) {
+          if (headers.contains(key) && headers[key].is_string())
+            headers[key] = headers[key].get_ref<const std::string&>() + "\n" + val->get_ref<const std::string&>();
+          else
+            headers[key] = *val;
+        } else if (val && !headers.contains(key)) {
+          headers[key] = *val;
+        }
+      }
+    } else {
+      auto source_headers = field(response, "headers", Json::object());
+      if (source_headers.is_object()) {
+        for (auto it = source_headers.begin(); it != source_headers.end(); ++it) {
+          auto key = lower(it.key());
+          if (key != "content-encoding" && key != "content-length" && key != "transfer-encoding") headers[key] = it.value();
+        }
+      }
+    }
     Json resource{{"url", url}, {"type", types.at(type)}, {"path", str(body, "path")}, {"sha256", str(body, "sha256")}, {"mimeType", mime}, {"responseStatus", response.at("status")}, {"responseHeaders", headers}};
     if (type == "Script") {
       auto modes = identifiers(index, "SELECT DISTINCT module FROM scripts WHERE url=? ORDER BY module LIMIT 2", Json::array({url}));
@@ -115,15 +142,29 @@ Json export_case(const fs::path& directory, const fs::path& destination) {
   });
   dependencies.finish(fs::exists(root / "native-env-summary.json") ? "],\"completeEnvironmentModel\":false,\"nativeEvidence\":{\"summary\":\"native-env-summary.json\",\"inventory\":\"env-inventory.jsonl\",\"events\":\"env.jsonl\",\"coverage\":\"observations-not-complete-environment\"}}\n" : "],\"completeEnvironmentModel\":false}\n");
   write("capture.reference.json", {{"captureId", capture["summary"]["captureId"]}, {"sourceDirectory", utf8(root)}, {"summarySha256", file_sha256(root / "summary.json")}, {"captureSummary", capture["summary"]}});
-  for (auto channel : {"opcode", "native", "jscall", "wasm", "env", "console", "exception", "websocket", "indexeddb", "cookie", "storage"}) if (fs::exists(root / "events" / (std::string(channel) + ".jsonl"))) fs::copy_file(root / "events" / (std::string(channel) + ".jsonl"), output / (std::string(channel) + ".jsonl"));
-  for (auto name : {"detail-summary.json", "opcode-summary.json", "correlation-summary.json", "native-env-summary.json", "native-env-producers.jsonl", "closure-summary.json", "gaps.jsonl", "gaps.json"}) if (fs::exists(root / name)) fs::copy_file(root / name, output / name);
-  for (auto name : {"native-state-summary.json", "native-state-sessions.jsonl", "native-state-producers.jsonl", "state-correlation-summary.json"}) if (fs::exists(root / name)) fs::copy_file(root / name, output / name);
-  for (auto name : {"state-operations", "state-chunks", "state-correlations"}) if (fs::exists(root / "catalog" / (std::string(name) + ".jsonl"))) fs::copy_file(root / "catalog" / (std::string(name) + ".jsonl"), output / (std::string(name) + ".jsonl"));
-  for (auto name : {"wasm-modules", "wasm-module-index", "vmp-probes", "vmp-instructions"}) if (fs::exists(root / "catalog" / (std::string(name) + ".jsonl"))) fs::copy_file(root / "catalog" / (std::string(name) + ".jsonl"), output / (std::string(name) + ".jsonl"));
-  if(fs::exists(root/"vmp-summary.json"))fs::copy_file(root/"vmp-summary.json",output/"vmp-summary.json");
-  if(fs::exists(root/"vmp-probe-spec.json"))fs::copy_file(root/"vmp-probe-spec.json",output/"vmp-probe-spec.json");
-  for (auto channel : {"wasm-module", "vmp"}) if (fs::exists(root / "events" / (std::string(channel) + ".jsonl"))) fs::copy_file(root / "events" / (std::string(channel) + ".jsonl"), output / (std::string(channel) + ".jsonl"));
-  for (auto name : {"calls", "correlations", "script-index", "hook-spans", "env-inventory"}) if (fs::exists(root / "catalog" / (std::string(name) + ".jsonl"))) fs::copy_file(root / "catalog" / (std::string(name) + ".jsonl"), output / (std::string(name) + ".jsonl"));
+  auto copy_optional = [&](const fs::path& src, const fs::path& dst) {
+    std::error_code ec;
+    const auto st = fs::symlink_status(src, ec);
+    if (ec || fs::is_symlink(st) || !fs::is_regular_file(st)) return;
+    if (!inside(root, fs::canonical(src))) throw std::runtime_error("Export evidence file leaves capture");
+    fs::copy_file(src, dst);
+  };
+  for (auto channel : {"opcode", "native", "jscall", "wasm", "env", "console", "exception", "websocket", "indexeddb", "cookie", "storage", "causality", "pointer"})
+    copy_optional(root / "events" / (std::string(channel) + ".jsonl"), output / (std::string(channel) + ".jsonl"));
+  for (auto name : {"detail-summary.json", "opcode-summary.json", "correlation-summary.json", "native-env-summary.json", "native-env-producers.jsonl", "closure-summary.json", "causality-summary.json", "gaps.jsonl", "gaps.json", "notices.jsonl"})
+    copy_optional(root / name, output / name);
+  for (auto name : {"native-state-summary.json", "native-state-sessions.jsonl", "native-state-producers.jsonl", "state-correlation-summary.json"})
+    copy_optional(root / name, output / name);
+  for (auto name : {"state-operations", "state-chunks", "state-correlations"})
+    copy_optional(root / "catalog" / (std::string(name) + ".jsonl"), output / (std::string(name) + ".jsonl"));
+  for (auto name : {"wasm-modules", "wasm-module-index", "vmp-probes", "vmp-instructions"})
+    copy_optional(root / "catalog" / (std::string(name) + ".jsonl"), output / (std::string(name) + ".jsonl"));
+  copy_optional(root / "vmp-summary.json", output / "vmp-summary.json");
+  copy_optional(root / "vmp-probe-spec.json", output / "vmp-probe-spec.json");
+  for (auto channel : {"wasm-module", "vmp"})
+    copy_optional(root / "events" / (std::string(channel) + ".jsonl"), output / (std::string(channel) + ".jsonl"));
+  for (auto name : {"calls", "correlations", "script-index", "hook-spans", "env-inventory"})
+    copy_optional(root / "catalog" / (std::string(name) + ".jsonl"), output / (std::string(name) + ".jsonl"));
   write_file(output / "main.template.js", "\"use strict\";\nfunction main(context) { return { status: \"pending-entry\", resourceManifest: \"resources.json\" }; }\n", true);
   write_file(output / path("交接说明.md"), "# 采集证据交接\n\n本目录由 C++ 内核导出，所有说明使用 UTF-8 中文。\n\n- 原始实参、返回值、源码及 HTTP 正文通过 SHA-256 引用校验。\n- replay.network.jsonl 是网络证据，不是已完成的协议实现。\n- main.template.js 仅为待选业务入口，尚未执行补环境或纯算复现。\n- 请先检查 capture.reference.json 的缺口及完整性结论；partial 不代表复现成功。\n- 最终复现禁止依赖浏览器自动化、CDP 或浏览器代算，也不做自动化兜底。\n", true);
   Json summary{{"schemaVersion", 1}, {"captureId", capture["summary"]["captureId"]}, {"conclusion", "exported-pending-entry"}, {"resources", resources.count()}, {"networkRecords", network_count}, {"scripts", scripts.count()}, {"dependencies", dependencies.count()}, {"conflicts", conflicts.count()}, {"omissions", omissions.count()}, {"captureIntegrity", capture["summary"]["integrityConclusion"]}, {"diskIndex", index.stats()}};

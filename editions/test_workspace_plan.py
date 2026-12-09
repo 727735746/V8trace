@@ -58,6 +58,17 @@ class WorkspaceTests(unittest.TestCase):
         owner = dict(pid=123, roots=[str(self.root / 'community')], unknownWorkspace=False)
         self.assertFalse(self.plan(owners=[owner])['readyToPrepare'])
         self.assertFalse(self.plan(owners=[dict(pid=124, roots=[], unknownWorkspace=True)])['readyToPrepare'])
+        unrelated_unrooted = dict(pid=125, roots=[], unknownWorkspace=True, command='ninja.exe -C out/Debug', executable=r'C:\Tools\ninja.exe')
+        self.assertTrue(self.plan(owners=[unrelated_unrooted])['readyToPrepare'])
+        referencing_source = dict(pid=126, roots=[], unknownWorkspace=True, command=f'cmake.exe -S "{self.source}" -B build', executable=r'C:\Tools\cmake.exe')
+        self.assertFalse(self.plan(owners=[referencing_source])['readyToPrepare'])
+
+    def test_parent_traversal_in_external_process_argv_does_not_crash(self):
+        outside = self.root.parent / 'unrelated-external-project' / 'sub' / '..' / 'build'
+        roots = w.extract_roots(['cmake.exe', '-B', str(outside)])
+        self.assertEqual(roots, [os.path.abspath(str(outside))])
+        owner = dict(pid=777, roots=[str(outside)], unknownWorkspace=False, command='cmake.exe -B ' + str(outside), executable='cmake.exe')
+        self.assertTrue(self.plan(owners=[owner])['readyToPrepare'])
 
     def test_aliases_overlap_read_only_dependencies_and_hardlink_mode(self):
         for path in [self.request['roots'][0]['path'], str(self.root / 'community/child'), str(self.source / 'new'), str(self.root / 'dependency-json/child')]:

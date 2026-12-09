@@ -1,0 +1,11 @@
+{
+  "protocol": "v8trace/perfetto-converter/1",
+  "platform": "windows-amd64",
+  "fileName": "trace_processor_shell.exe",
+  "bytes": 13313024,
+  "sha256": "9ac8c04ca44cc22f0aa6eff2ff8d25c3a87011b48aca554e7a10f677cbbfaaa0",
+  "url": "https://commondatastorage.googleapis.com/perfetto-luci-artifacts/v56.1/windows-amd64/trace_processor_shell.exe",
+  "version": "Perfetto v56.1-c794fceab (c794fceabe584dc9172e5512aaaeecc21019a635)",
+  "exportMethod": "PerfettoSQL SELECT EXPORT_JSON to a fresh owned file",
+  "browserPerfettoSourcePin": "ec4b996c753b3e301b183736f54566239b0df68d"
+}

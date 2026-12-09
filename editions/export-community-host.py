@@ -30,11 +30,13 @@ def export_into(output):
         'editions/发行恢复与导出说明.md',
         'editions/verify-source-boundary.py', 'editions/source-policy.json', 'editions/版本拆分说明.md',
         'editions/community/LICENSE', 'editions/community/NOTICE',
-        'native/JSCall优化说明.md', 'native/network-http.h', 'native/v8trace-recording-control.h', 'native/v8trace-recording-browser.h', 'native/v8trace-function-cache.h', 'native/v8trace-call-ledger.h', 'native/v8trace-json.h', 'native/v8trace-script-intern-cache.h', 'native/v8trace-sha256.h',
+        'native/JSCall优化说明.md', 'native/network-http.h', 'native/v8trace-recording-control.h', 'native/v8trace-recording-browser.h', 'native/v8trace-function-cache.h', 'native/v8trace-call-ledger.h', 'native/v8trace-json.h', 'native/v8trace-wire-string-table.h', 'native/v8trace-script-intern-cache.h', 'native/v8trace-sha256.h',
         'runtime-cpp/CMakeLists.txt', 'runtime-cpp/CMakePresets.json',
-        'runtime-cpp/cmake/edition_build.h.in', 'runtime-cpp/cmake/msvc_utf8_launcher.py',
-        'runtime-cpp/licenses/sqlite.txt', 'runtime-cpp/mcp-client.example.json',
+        'runtime-cpp/cmake/edition_build.h.in', 'runtime-cpp/cmake/extract_diagnostic_hooks.cmake', 'runtime-cpp/cmake/msvc_utf8_launcher.py',
+        'runtime-cpp/cmake/prepare_perfetto_converter.py', 'runtime-cpp/cmake/perfetto-converter.json',
+        'runtime-cpp/licenses/sqlite.txt', 'runtime-cpp/licenses/perfetto.txt', 'runtime-cpp/mcp-client.example.json',
         'runtime-cpp/tests/fixtures/correlation_legacy.cpp',
+        'runtime-cpp/tests/import_spool_regression.ps1',
     }
     sources = '''browser_import.cpp capture.cpp causality_import.cpp cdp.cpp closure.cpp community_services.cpp
 configuration.cpp scenario_contract.cpp share.cpp correlate.cpp edition.cpp env_import.cpp env_options.cpp export.cpp http_drain.cpp import.cpp index.cpp
@@ -80,6 +82,8 @@ HTTP首栈与参数DOM插桩说明.md 后台HTTP与常驻Job完整性说明.md M
         data = source.read_text('utf-8-sig')
         if re.search(r'github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----', data):
             raise RuntimeError('Credential-shaped content requires review: ' + relative)
+        if re.search(r'/(?:Users|home)/[A-Za-z0-9._-]+/|[A-Za-z]:[\\/]+Users[\\/]+[A-Za-z0-9._-]+[\\/]+', data):
+            raise RuntimeError('Unredacted developer home path in public export input: ' + relative)
     output.mkdir(parents=True)
     for relative in sorted(allowed):
         target = output / relative

@@ -1,12 +1,146 @@
 #include "v8trace/core.h"
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <charconv>
 #include <cmath>
 #include <queue>
 #include <regex>
 
 namespace v8trace {
 namespace {
+void check_trace_cancel(const std::atomic_bool* stop) {
+  if (stop && stop->load(std::memory_order_relaxed)) throw std::runtime_error("Native trace decode cancelled");
+}
+struct SortKey {
+  int64_t window = 0;
+  double ts = 0.0;
+  uint64_t sequence = 0;
+  uint64_t index = 0;
+  std::string producer;
+};
+bool compare_sort_key(const SortKey& a, const SortKey& b, bool browser_group) noexcept {
+  if (a.window != b.window) return a.window < b.window;
+  if (browser_group) {
+    if (a.ts != b.ts) return a.ts < b.ts;
+    return a.index < b.index;
+  }
+  if (a.producer != b.producer) return a.producer < b.producer;
+  if (a.sequence != b.sequence) return a.sequence < b.sequence;
+  return a.index < b.index;
+}
+SortKey extract_sort_key(const Json& row) {
+  SortKey key;
+  const auto& event = row.at("event");
+  if (const auto* w = find_field(event, "v8traceWindow")) {
+    if (w->is_number_unsigned()) key.window = static_cast<int64_t>(w->get<uint64_t>());
+    else if (w->is_number_integer()) key.window = w->get<int64_t>();
+  }
+  if (const auto* t = find_field(event, "ts"); t && t->is_number()) {
+    key.ts = t->get<double>();
+  }
+  if (const auto* p = find_field(row, "producer"); p && p->is_string()) {
+    key.producer = p->get_ref<const std::string&>();
+  }
+  if (const auto* s = find_field(row, "sequence"); s && (s->is_number_unsigned() || s->is_number_integer())) {
+    key.sequence = s->get<uint64_t>();
+  }
+  if (const auto* idx = find_field(row, "index"); idx && (idx->is_number_unsigned() || idx->is_number_integer())) {
+    key.index = idx->get<uint64_t>();
+  }
+  return key;
+}
+std::string escape_producer_header(std::string_view p) {
+  if (p.find_first_of("\r\n%") == std::string_view::npos) return std::string(p);
+  std::string out;
+  out.reserve(p.size() + 8);
+  for (char c : p) {
+    if (c == '%') out += "%25";
+    else if (c == '\n') out += "%0A";
+    else if (c == '\r') out += "%0D";
+    else out += c;
+  }
+  return out;
+}
+std::string unescape_producer_header(std::string_view p) {
+  if (p.find('%') == std::string_view::npos) return std::string(p);
+  std::string out;
+  out.reserve(p.size());
+  for (size_t i = 0; i < p.size(); ++i) {
+    if (p[i] == '%' && i + 2 < p.size()) {
+      const auto code = p.substr(i + 1, 2);
+      if (code == "25") { out += '%'; i += 2; continue; }
+      if (code == "0A") { out += '\n'; i += 2; continue; }
+      if (code == "0D") { out += '\r'; i += 2; continue; }
+    }
+    out += p[i];
+  }
+  return out;
+}
+std::string format_spool_prefix(const SortKey& key) {
+  const auto escaped = escape_producer_header(key.producer);
+  const uint64_t ts_bits = std::bit_cast<uint64_t>(key.ts);
+  char num_buf[128];
+  char* p = num_buf;
+  auto put_int = [&](auto val, char sep) {
+    auto res = std::to_chars(p, num_buf + sizeof(num_buf), val);
+    p = res.ptr;
+    *p++ = sep;
+  };
+  *p++ = '#';
+  put_int(key.window, '\t');
+  put_int(ts_bits, '\t');
+  put_int(key.sequence, '\t');
+  put_int(key.index, '\t');
+  put_int(escaped.size(), ':');
+  std::string prefix;
+  prefix.reserve(size_t(p - num_buf) + escaped.size() + 1);
+  prefix.append(num_buf, size_t(p - num_buf));
+  prefix.append(escaped);
+  prefix.push_back('\t');
+  return prefix;
+}
+bool parse_spool_header(std::string_view line, SortKey& key, size_t& json_offset) {
+  if (line.empty() || line[0] != '#') return false;
+  size_t pos = 1;
+  auto next_num = [&](auto& out, char term) -> bool {
+    const auto end = line.find(term, pos);
+    if (end == std::string_view::npos) return false;
+    const auto res = std::from_chars(line.data() + pos, line.data() + end, out);
+    if (res.ec != std::errc{} || res.ptr != line.data() + end) return false;
+    pos = end + 1;
+    return true;
+  };
+  uint64_t ts_bits = 0;
+  size_t prod_len = 0;
+  if (!next_num(key.window, '\t') || !next_num(ts_bits, '\t') || !next_num(key.sequence, '\t') ||
+      !next_num(key.index, '\t') || !next_num(prod_len, ':')) {
+    return false;
+  }
+  if (pos + prod_len >= line.size() || line[pos + prod_len] != '\t') return false;
+  key.ts = std::bit_cast<double>(ts_bits);
+  key.producer = unescape_producer_header(line.substr(pos, prod_len));
+  json_offset = pos + prod_len + 1;
+  return true;
+}
+std::string_view strip_spool_header(std::string_view line) {
+  if (line.empty() || line[0] != '#') return line;
+  size_t pos = 1;
+  for (int tab = 0; tab < 4; ++tab) {
+    const auto next = line.find('\t', pos);
+    if (next == std::string_view::npos) return line;
+    pos = next + 1;
+  }
+  const auto colon = line.find(':', pos);
+  if (colon == std::string_view::npos) return line;
+  size_t prod_len = 0;
+  const auto res = std::from_chars(line.data() + pos, line.data() + colon, prod_len);
+  if (res.ec != std::errc{} || res.ptr != line.data() + colon) return line;
+  const size_t json_pos = colon + 1 + prod_len + 1;
+  if (json_pos > line.size() || line[colon + 1 + prod_len] != '\t') return line;
+  return line.substr(json_pos);
+}
+
 Json decoded(Json event, uint64_t index) {
   Json record;
   try { auto args = field(event, "args", Json::object()); auto raw = field(args, "record"); record = raw.is_string() ? parse(text(raw)) : raw; } catch (...) {}
@@ -54,30 +188,9 @@ Json decoded(Json event, uint64_t index) {
   }
   return {{"event", std::move(event)}, {"record", std::move(record)}, {"index", index}, {"producer", producer}, {"sequence", seq}};
 }
-bool compare(const Json& a, const Json& b, std::string_view group) {
-  auto aw = field(a.at("event"), "v8traceWindow", 0), bw = field(b.at("event"), "v8traceWindow", 0);
-  if (aw != bw) return aw < bw;
-  if (group == "browser") {
-    auto at = field(a.at("event"), "ts", 0.0), bt = field(b.at("event"), "ts", 0.0);
-    if (at != bt) return at < bt;
-    // Cross-producer ties keep arrival order; inventing a process order implies causality.
-    return a.at("index") < b.at("index");
-  }
-  if (a.at("producer") != b.at("producer")) return a.at("producer") < b.at("producer");
-  if (a.at("sequence") != b.at("sequence")) return a.at("sequence") < b.at("sequence");
-  return a.at("index") < b.at("index");
-}
-Json sort_projection(const Json& row) {
-  const auto& event = row.at("event");
-  return {{"event", {{"v8traceWindow", field(event, "v8traceWindow", 0)}, {"ts", field(event, "ts", 0.0)}}},
-          {"producer", row.at("producer")}, {"sequence", row.at("sequence")}, {"index", row.at("index")}};
-}
-void sort_file(const fs::path& directory, const std::string& group) {
+
+void sort_file(const fs::path& directory, const std::string& group, const std::atomic_bool* stop) {
   auto source = directory / (group + ".jsonl"); if (!fs::exists(source)) return;
-  // Run generation writes one 64 MiB block per input segment and the merge pass
-  // writes a second full copy before deleting the runs. Require about 2x the
-  // spool plus one block of headroom on the destination volume so a nearly full
-  // disk fails with a dedicated gap instead of an ENOSPC mid-merge.
   {
     const uint64_t input_bytes = fs::file_size(source);
     const Json disk = platform_disk_free(directory);
@@ -87,28 +200,39 @@ void sort_file(const fs::path& directory, const std::string& group) {
       if (available < required) throw SortDiskSpaceShortage(group, input_bytes, required, available);
     }
   }
-  struct Row { std::string line; Json key; };
+  const bool browser_group = group == "browser";
+  struct Row { std::string line; SortKey key; };
   std::vector<fs::path> runs; std::vector<Row> batch; uint64_t bytes = 0;
   constexpr uint64_t run_bytes = 64ULL * 1024 * 1024;
+  auto read_sort_row = [&](std::string&& line) -> Row {
+    SortKey key;
+    size_t json_offset = 0;
+    if (!parse_spool_header(line, key, json_offset)) {
+      key = extract_sort_key(parse(line));
+      line = format_spool_prefix(key) + line;
+    }
+    return Row{std::move(line), std::move(key)};
+  };
   auto save = [&] {
     if (batch.empty()) return;
-    std::stable_sort(batch.begin(), batch.end(), [&](const Row& a, const Row& b) { return compare(a.key, b.key, group); });
+    check_trace_cancel(stop);
+    std::stable_sort(batch.begin(), batch.end(), [&](const Row& a, const Row& b) { return compare_sort_key(a.key, b.key, browser_group); });
+    check_trace_cancel(stop);
     auto name = directory / (group + "-run-" + std::to_string(runs.size()));
     std::ofstream out(name, std::ios::binary); if (!out) throw std::runtime_error("Sort run open failed");
-    // Spool lines are already one compact JSON object each: pass the original
-    // bytes through and keep only the sort projection in memory. Re-serializing
-    // every row here cost 2.8 GB of churn on a 1.1 GB jscall detail stream.
-    for (const auto& row : batch) { out << row.line; out.put('\n'); }
+    for (const auto& row : batch) { out.write(row.line.data(), std::streamsize(row.line.size())); out.put('\n'); }
     out.flush(); if (!out) throw std::runtime_error("Sort run write failed");
     runs.push_back(name); batch.clear(); bytes = 0;
   };
   {
     std::ifstream input(source, std::ios::binary); if (!input) throw std::runtime_error("Sort source open failed");
     std::string line;
+    uint64_t scanned = 0;
     while (std::getline(input, line)) {
-      if (trim(line).empty()) continue;
-      auto key = sort_projection(parse(line));
-      bytes += line.size() + 1; batch.push_back({std::move(line), std::move(key)});
+      if ((++scanned & 4095ULL) == 0) check_trace_cancel(stop);
+      if (line.find_first_not_of(" \r\n\t") == std::string::npos) continue;
+      bytes += line.size() + 1;
+      batch.push_back(read_sort_row(std::move(line)));
       if (bytes >= run_bytes) save();
     }
     if (input.bad()) throw std::runtime_error("Sort source read failed");
@@ -116,50 +240,79 @@ void sort_file(const fs::path& directory, const std::string& group) {
   save();
   if (runs.empty()) return;
   unsigned pass = 0;
+  constexpr size_t merge_fan_in = 32;
   while (runs.size() > 1) {
     std::vector<fs::path> next;
-    for (size_t start = 0; start < runs.size(); start += 16) {
-      auto end = std::min<size_t>(start + 16, runs.size()); std::vector<std::ifstream> inputs; std::vector<Row> heads; std::vector<bool> live;
-      for (size_t i = start; i < end; ++i) {
-        inputs.emplace_back(runs[i], std::ios::binary); if (!inputs.back()) throw std::runtime_error("Sort merge input failed");
-        std::string line; bool got = static_cast<bool>(std::getline(inputs.back(), line));
-        if (!got && inputs.back().bad()) throw std::runtime_error("Sort merge read failed");
-        Json key = got ? sort_projection(parse(line)) : Json();
-        live.push_back(got); heads.push_back(Row{std::move(line), std::move(key)});
+    for (size_t start = 0; start < runs.size(); start += merge_fan_in) {
+      check_trace_cancel(stop);
+      const auto end = std::min<size_t>(start + merge_fan_in, runs.size());
+      const size_t width = end - start;
+      std::vector<std::ifstream> inputs;
+      inputs.reserve(width);
+      std::vector<Row> heads(width);
+      for (size_t i = 0; i < width; ++i) {
+        inputs.emplace_back(runs[start + i], std::ios::binary);
+        if (!inputs.back()) throw std::runtime_error("Sort merge input failed");
       }
-      auto target = directory / (group + "-pass-" + std::to_string(pass) + "-" + std::to_string(start)); std::ofstream out(target, std::ios::binary); if (!out) throw std::runtime_error("Sort merge output failed");
-      while (true) {
-        size_t best = heads.size();
-        for (size_t i = 0; i < heads.size(); ++i) if (live[i] && (best == heads.size() || compare(heads[i].key, heads[best].key, group))) best = i;
-        if (best == heads.size()) break;
-        out << heads[best].line; out.put('\n');
+      struct HeapItem { size_t stream; };
+      auto heap_greater = [&](const HeapItem& left, const HeapItem& right) {
+        if (compare_sort_key(heads[left.stream].key, heads[right.stream].key, browser_group)) return false;
+        if (compare_sort_key(heads[right.stream].key, heads[left.stream].key, browser_group)) return true;
+        return left.stream > right.stream;
+      };
+      std::priority_queue<HeapItem, std::vector<HeapItem>, decltype(heap_greater)> heap(heap_greater);
+      for (size_t i = 0; i < width; ++i) {
         std::string line;
-        if (std::getline(inputs[best], line)) { heads[best].line = std::move(line); heads[best].key = sort_projection(parse(heads[best].line)); }
-        else { if (inputs[best].bad()) throw std::runtime_error("Sort merge read failed"); live[best] = false; }
+        while (std::getline(inputs[i], line)) {
+          if (line.find_first_not_of(" \r\n\t") == std::string::npos) continue;
+          heads[i] = read_sort_row(std::move(line));
+          heap.push(HeapItem{i});
+          break;
+        }
+        if (inputs[i].bad()) throw std::runtime_error("Sort merge read failed");
+      }
+      auto target = directory / (group + "-pass-" + std::to_string(pass) + "-" + std::to_string(start));
+      std::ofstream out(target, std::ios::binary); if (!out) throw std::runtime_error("Sort merge output failed");
+      uint64_t merged_rows = 0;
+      while (!heap.empty()) {
+        if ((++merged_rows & 4095ULL) == 0) check_trace_cancel(stop);
+        const size_t best = heap.top().stream;
+        heap.pop();
+        out.write(heads[best].line.data(), std::streamsize(heads[best].line.size()));
+        out.put('\n');
+        std::string line;
+        while (std::getline(inputs[best], line)) {
+          if (line.find_first_not_of(" \r\n\t") == std::string::npos) continue;
+          heads[best] = read_sort_row(std::move(line));
+          heap.push(HeapItem{best});
+          break;
+        }
+        if (inputs[best].bad()) throw std::runtime_error("Sort merge read failed");
       }
       out.flush(); if (!out) throw std::runtime_error("Sort merge write failed");
-      inputs.clear(); for (size_t i = start; i < end; ++i) fs::remove(runs[i]); next.push_back(target);
+      inputs.clear();
+      for (size_t i = start; i < end; ++i) fs::remove(runs[i]);
+      next.push_back(target);
     }
     runs = std::move(next); ++pass;
   }
   fs::remove(source); fs::rename(runs[0], source);
 }
-Json expand_calls(const fs::path& directory, uint64_t budget_bytes, uint64_t max_detail_events = 0, uint64_t timeout_ms = 0) {
+
+Json expand_calls(const fs::path& directory, uint64_t budget_bytes, uint64_t max_detail_events, uint64_t timeout_ms,
+                  uint64_t initial_detail_bytes, const std::atomic_bool* stop) {
   Json report{{"enabled", false}, {"budgetBytes", budget_bytes}, {"maxDetailEvents", max_detail_events}, {"timeoutMs", timeout_ms}, {"bytesWritten", 0ULL}, {"compactRows", 0ULL}, {"expandedRows", 0ULL}, {"skippedRows", 0ULL}, {"retainedRows", 0ULL}, {"retainedProducers", 0ULL}, {"retainedSequenceRanges", Json::object()}, {"truncated", false}, {"truncationReason", nullptr}, {"truncationProducerKey", nullptr}, {"truncationSequence", nullptr}, {"lastExpandedSequence", nullptr}, {"truncatedWindowSemantics", "compact rows are sorted by producer key (pid/tid/instance/isolate/functionId) then producerSeq; a row budget keeps a per-function prefix, so holes inside the retained seq range are expected and are not evidence of native drops"}, {"elapsedMs", 0ULL}};
   if (!fs::exists(directory / "compact.jsonl")) return report;
   report["enabled"] = true;
-  uint64_t written = fs::exists(directory / "detail.jsonl") ? fs::file_size(directory / "detail.jsonl") : 0;
+  uint64_t written = initial_detail_bytes;
   if (budget_bytes == 0) budget_bytes = UINT64_MAX;
   const auto expansion_started = std::chrono::steady_clock::now();
   auto expansion_elapsed_ms = [&] { return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - expansion_started).count()); };
-  // A row budget keeps a per-function prefix of the producer-sorted compact stream.
-  // Record which producer/sequence the cut stopped at and how much of each producer
-  // survived, so the importer can tell a derived hole from a real native drop.
   Json last_sequence = nullptr, retained_ranges = Json::object();
   uint64_t retained_rows = 0;
   auto row_sequence = [](const Json& record) -> Json {
-    auto slot = record.find("producerSeq");
-    if (slot == record.end()) return Json();
+    const auto* slot = find_field(record, "producerSeq");
+    if (!slot) return Json();
     if (slot->is_number_unsigned() || slot->is_number_integer()) return *slot;
     if (slot->is_string()) { try { return Json(decimal(text(*slot))); } catch (...) {} }
     return Json();
@@ -225,9 +378,6 @@ Json expand_calls(const fs::path& directory, uint64_t budget_bytes, uint64_t max
       record.erase("functionValue");
     } catch (const std::exception& e) { error = e.what(); }
     for (auto key_name : {"phase", "callId", "functionId", "frameAddress", "isolateId", "producerSeq", "producerId", "contextId", "valuesCaptured", "boundary", "argc", "parentCallId", "parentExact"}) if (raw.contains(key_name)) record[key_name] = raw.at(key_name);
-    // Import validates producerSeq/argc/functionInstanceType as JSON integers, and every
-    // native writer emits them as numbers. A compact spool may still carry the decimal
-    // string form, so canonicalise here instead of letting the consumer reject the row.
     for (auto key_name : {"producerSeq", "argc", "functionInstanceType"}) {
       auto slot = record.find(key_name);
       if (slot == record.end() || slot->is_number()) continue;
@@ -238,35 +388,37 @@ Json expand_calls(const fs::path& directory, uint64_t budget_bytes, uint64_t max
     if (!error.empty()) record["compactDecodeError"] = error;
     auto normalized = event; normalized["name"] = "V8TraceDetail"; normalized["args"] = {{"record", record}};
     auto detail_row = decoded(std::move(normalized), row.at("index").get<uint64_t>());
-    // decoded() moved the expanded record to the top level. The same object stayed
-    // under event.args.record, which doubled every detail line and exhausted the
-    // decode budget before a large jscall stream finished expanding.
     if (detail_row.contains("event") && detail_row["event"].is_object()) {
       auto& detail_event = detail_row["event"];
       if (detail_event.contains("args") && detail_event["args"].is_object()) detail_event["args"].erase("record");
     }
+    const auto detail_key = extract_sort_key(detail_row);
+    const auto prefix = format_spool_prefix(detail_key);
     auto line = dump(detail_row);
-    // Three independent guards bound a runaway expansion: the per-row count from the
-    // capture budget, a wall-clock budget so a value-heavy stream cannot outrun the
-    // caller, and the byte guard that protects the destination volume. Whichever
-    // trips first is recorded so the truncation can be reported as a gap instead of
-    // the process being killed without a summary.
     if (max_detail_events && expanded >= max_detail_events) { truncate("maxDetailEvents", key, row_sequence(record)); return false; }
     if (timeout_ms && expansion_elapsed_ms() > timeout_ms) { truncate("detail-expansion-timeout", key, row_sequence(record)); return false; }
     if (written + line.size() + 1 > budget_bytes) { truncate("detailDecodeBudgetBytes", key, row_sequence(record)); return false; }
-    output << line; output.put('\n');
+    output.write(prefix.data(), std::streamsize(prefix.size()));
+    output.write(line.data(), std::streamsize(line.size()));
+    output.put('\n');
     if (!output) throw std::runtime_error("Compact call decoder write failed");
     written += line.size() + 1; ++expanded; retain(key, row_sequence(record));
     return true;
   };
   std::string line;
   while (std::getline(input, line)) {
-    if (trim(line).empty()) continue;
+    if ((compact_rows & 1023ULL) == 0) check_trace_cancel(stop);
+    if (line.find_first_not_of(" \r\n\t") == std::string::npos) continue;
     ++compact_rows;
-    if (!expand_row(parse(line))) { report["truncated"] = true; ++skipped; break; }
+    if (!expand_row(parse(strip_spool_header(line)))) { report["truncated"] = true; ++skipped; break; }
   }
   if (input.bad()) throw std::runtime_error("Compact call decoder read failed");
-  if (report["truncated"] == true) while (std::getline(input, line)) if (!trim(line).empty()) ++skipped;
+  if (report["truncated"] == true) {
+    while (std::getline(input, line)) {
+      if ((skipped & 4095ULL) == 0) check_trace_cancel(stop);
+      if (line.find_first_not_of(" \r\n\t") != std::string::npos) ++skipped;
+    }
+  }
   output.flush(); if (!output) throw std::runtime_error("Compact call decoder flush failed");
   report["bytesWritten"] = written; report["compactRows"] = compact_rows; report["expandedRows"] = expanded; report["skippedRows"] = skipped; report["elapsedMs"] = expansion_elapsed_ms();
   report["retainedRows"] = retained_rows; report["retainedProducers"] = retained_ranges.size(); report["retainedSequenceRanges"] = retained_ranges;
@@ -275,18 +427,21 @@ Json expand_calls(const fs::path& directory, uint64_t budget_bytes, uint64_t max
 }
 }
 Trace::Trace(const fs::path& file, std::string array_key, uint64_t detail_budget_bytes, uint64_t decode_timeout_ms,
-             std::function<void(uint64_t, uint64_t, uint64_t)> progress, uint64_t max_detail_events) {
+             std::function<void(uint64_t, uint64_t, uint64_t)> progress, uint64_t max_detail_events,
+             const std::atomic_bool* stop) {
   directory_ = file.parent_path() / ("decode-cpp-" + uuid()); if (!fs::create_directory(directory_)) throw std::runtime_error("Create decoder temporary directory failed");
   try {
     std::ifstream input(file, std::ios::binary); if (!input) throw std::runtime_error("Open trace failed"); JsonReader reader(input); reader.expect('{'); std::map<std::string, std::ofstream> outputs; std::set<std::string> keys; reader.white();
     const auto decode_started = std::chrono::steady_clock::now(); auto last_report_at = decode_started;
     auto decode_guard = [&](bool force) {
+      check_trace_cancel(stop);
       const auto point = std::chrono::steady_clock::now();
       const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(point - decode_started).count();
       if (decode_timeout_ms && elapsed > static_cast<long long>(decode_timeout_ms)) throw std::runtime_error("Native trace decode exceeded decodeTimeout " + std::to_string(decode_timeout_ms) + " ms after " + std::to_string(event_count) + " events and " + std::to_string(reader.consumed()) + " bytes");
       if (progress && (force || point - last_report_at >= std::chrono::milliseconds(1000))) { last_report_at = point; progress(event_count, reader.consumed(), uint64_t(elapsed)); }
     };
-    std::map<std::string, Json> previous_keys; std::map<std::string, bool> ordered; std::map<std::string, uint64_t> raw_rows;
+    std::map<std::string, SortKey> previous_keys; std::map<std::string, bool> ordered; std::map<std::string, uint64_t> raw_rows;
+    uint64_t initial_detail_bytes = 0;
     if (reader.peek() != '}') while (true) {
       auto key = reader.value(); if (!key.is_string()) throw std::runtime_error("Trace root key must be string"); auto name = text(key); if (!keys.insert(name).second) throw std::runtime_error("Duplicate trace root key"); reader.expect(':');
       if (name == array_key) {
@@ -295,11 +450,20 @@ Trace::Trace(const fs::path& file, std::string array_key, uint64_t detail_budget
           auto event = reader.value(); auto event_name = str(event, "name"); std::string group = (event_name == "V8TraceState" || event_name == "V8TraceAux") ? "state" : (event_name == "V8TraceStateStats" || event_name == "V8TraceAuxStats") ? "state-stats" : (event_name == "V8TraceStateSession" || event_name == "V8TraceAuxSession") ? "state-session" : event_name == "V8TraceEnv" ? "env-probe" : event_name == "V8TraceEnvStats" ? "env-stats" : (event_name == "V8TraceCall" || event_name == "V8TraceFunction") ? "compact" : event_name == "V8TraceCallStats" ? "call-stats" : event_name == "V8TraceDetail" ? "detail" : event_name == "V8TraceCausality" ? "causality" : event_name == "V8TraceBrowser" ? "browser" : event_name == "V8TraceOpcode" ? "opcode" : event_name == "V8TraceFilter" ? "filter" : "generic";
           if (event_name == "V8TraceCausalEvent") group = "causality";
           auto it = outputs.find(group); if (it == outputs.end()) it = outputs.emplace(group, std::ofstream(directory_ / (group + ".jsonl"), std::ios::binary)).first;
-          auto row = decoded(std::move(event), event_count++); auto projection = sort_projection(row); auto previous = previous_keys.find(group);
+          auto row = decoded(std::move(event), event_count++);
+          auto projection = extract_sort_key(row);
+          const auto prefix = format_spool_prefix(projection);
+          const auto json_line = dump(row);
+          if (group == "detail") initial_detail_bytes += json_line.size() + 1;
+          auto previous = previous_keys.find(group);
           if (previous == previous_keys.end()) ordered[group] = true;
-          else if (compare(projection, previous->second, group)) ordered[group] = false;
+          else if (compare_sort_key(projection, previous->second, group == "browser")) ordered[group] = false;
           previous_keys[group] = std::move(projection); ++raw_rows[group];
-          it->second << dump(row) << '\n'; if (!it->second) throw std::runtime_error("Trace spool write failed"); decode_guard(false);
+          it->second.write(prefix.data(), std::streamsize(prefix.size()));
+          it->second.write(json_line.data(), std::streamsize(json_line.size()));
+          it->second.put('\n');
+          if (!it->second) throw std::runtime_error("Trace spool write failed");
+          if ((event_count & 255ULL) == 0) decode_guard(false);
           reader.white(); if (reader.peek() == ']') break; reader.expect(',');
         }
         reader.expect(']'); decode_guard(true);
@@ -309,62 +473,49 @@ Trace::Trace(const fs::path& file, std::string array_key, uint64_t detail_budget
     reader.expect('}'); if (!reader.ended()) throw std::runtime_error("Trailing trace JSON");
     for (auto& [key, output] : outputs) { output.flush(); if (!output) throw std::runtime_error("Trace spool flush failed"); } outputs.clear();
     auto sort_group = [&](const std::string& group, bool force = false) {
+      check_trace_cancel(stop);
       if (!fs::exists(directory_ / (group + ".jsonl"))) return;
       bool skip = !force && ordered[group];
       sort_statistics[group] = {{"rawRows", raw_rows[group]}, {"sourceOrderValidated", ordered[group]}, {"sortSkipped", skip}, {"expandedCallsRequireSort", force}};
-      if (!skip) sort_file(directory_, group);
+      if (!skip) sort_file(directory_, group, stop);
     };
     sort_group("compact");
     bool compact = fs::exists(directory_ / "compact.jsonl");
-    // Expansion is the expensive phase when call values are captured: a long window
-    // spools compact calls whose expanded rows cost far more than the decode itself.
-    // Bound it to half the decode budget (hard ceiling 7 min) so the forced second
-    // sort still fits inside one capture cell, and report the truncation as a gap.
     const uint64_t expansion_timeout_ms = decode_timeout_ms ? std::min<uint64_t>(decode_timeout_ms / 2, 420000ULL) : 0;
-    detail_expansion = expand_calls(directory_, detail_budget_bytes, max_detail_events, expansion_timeout_ms);
+    detail_expansion = expand_calls(directory_, detail_budget_bytes, max_detail_events, expansion_timeout_ms, initial_detail_bytes, stop);
     detail_expansion["compactStream"] = compact;
-    // Expanded detail rows are appended after any native detail rows, and their producer
-    // key drops functionId (pid/tid/instance:<id>/jscall), so compact grouping order can
-    // never prove detail order: sequences interleave across functions and restart below
-    // the native tail. Any compact spool therefore forces the detail sort; expansion
-    // order itself is never claimed to preserve it.
     detail_expansion["expansionOrderPreservesSort"] = false;
     detail_expansion["secondSortRequired"] = compact;
     detail_expansion["detailStreamRows"] = raw_rows["detail"];
     for (auto group : {"detail", "browser", "causality", "opcode", "env-probe", "state"}) sort_group(group, group == std::string("detail") && compact);
-  } catch (...) { fs::remove_all(directory_); throw; }
+  } catch (...) { std::error_code ec; fs::remove_all(directory_, ec); throw; }
 }
 Trace::~Trace() { std::error_code error; fs::remove_all(directory_, error); }
-void Trace::each(std::string_view group, const Sink& visit) const { lines(directory_ / (std::string(group) + ".jsonl"), visit); }
+void Trace::each(std::string_view group, const Sink& visit) const {
+  const auto file = directory_ / (std::string(group) + ".jsonl");
+  if (!fs::exists(file)) return;
+  std::ifstream input(file, std::ios::binary);
+  if (!input) throw std::runtime_error("Open JSONL failed: " + utf8(file));
+  std::string line;
+  while (std::getline(input, line)) {
+    if (line.find_first_not_of(" \r\n\t") != std::string::npos) visit(parse(strip_spool_header(line)));
+  }
+  if (input.bad()) throw std::runtime_error("JSONL read failed");
+}
 Json diagnostics(const Json& properties) {
   auto metadata = field(properties, "metadata", Json::object()); auto stats = field(metadata, "trace_processor_stats"); Json losses = Json::array(), global = Json::array();
-  // traced_buf is the perfetto tracing-service ring. chunks_discarded records
-  // producer chunk commits that the service rejected because the SMB slice was
-  // full; the producer retries, so the counter alone is backpressure, not proof
-  // of missing events. Measured on this host 2026-11-24 (nopecha
-  // jscall-structure): traced_buf.0.chunks_discarded=610294,
-  // chunks_written=65536, chunks_read=65533, bytes_overwritten=0,
-  // chunks_overwritten=0, and the decoded jscall stream held 1,423,508 rows
-  // with zero sequence holes. Loss is proven only by an overwrite counter or a
-  // ring that wrote chunks and drained none of them. The whole traced_buf block
-  // goes to globalCounters and record_global_counters decides attribution and
-  // severity.
-  const std::regex loss("^(data_loss_.*|.*packet_loss|packet_skipped_seq_needs_incremental_state_invalid|traced_(flushes_failed|final_flush_failed|invalid_packets)|json_(parser|tokenizer)_failure|track_event_(parser_errors|tokenizer_errors))$");
+  static const std::regex loss("^(data_loss_.*|.*packet_loss|packet_skipped_seq_needs_incremental_state_invalid|traced_(flushes_failed|final_flush_failed|invalid_packets)|json_(parser|tokenizer)_failure|track_event_(parser_errors|tokenizer_errors))$");
   auto lifetime_counter = [](const std::string& name) {
     return name == "traced_chunks_discarded" || name == "traced_patches_discarded"
         || name == "chunks_discarded" || name == "chunks_overwritten" || name == "bytes_overwritten"
-        || name == "patches_failed" || name == "abi_violations" || name == "incremental_sequences_dropped"
+        || name == "patches_failed" || name == "readaheads_failed" || name == "readaheads_succeeded"
+        || name == "abi_violations" || name == "incremental_sequences_dropped"
         || name == "chunks_committed_out_of_order" || name == "chunks_rewritten";
   };
   std::function<void(const Json&, std::string, std::string)> visit = [&](const Json& value, std::string location, std::string name) {
     if (value.is_array()) { for (size_t i = 0; i < value.size(); ++i) visit(value[i], location + '.' + std::to_string(i), name); return; }
     if (value.is_object()) { for (auto it = value.begin(); it != value.end(); ++it) visit(it.value(), location.empty() ? it.key() : location + '.' + it.key(), it.key()); return; }
     if (!value.is_number() || value <= 0) return;
-    // Older Perfetto builds expose per-buffer ring accounting as flat
-    // "traced_buf_<metric>" arrays instead of the nested traced_buf array. Map
-    // every ring metric onto the same traced_buf.<index>.<metric> coordinate so
-    // record_global_counters can rebuild the ring and apply one severity rule.
-    // A flat scalar (no index) keeps its name and stays unattributed evidence.
     std::string flat_metric, flat_index;
     if (name.starts_with("traced_buf_")) {
       flat_metric = name.substr(std::string_view("traced_buf_").size());
@@ -372,7 +523,8 @@ Json diagnostics(const Json& properties) {
     }
     const bool ring_metric_name = flat_metric == "buffer_size" || flat_metric == "bytes_written" || flat_metric == "bytes_read"
         || flat_metric == "bytes_overwritten" || flat_metric == "chunks_written" || flat_metric == "chunks_read"
-        || flat_metric == "chunks_discarded" || flat_metric == "chunks_overwritten" || flat_metric == "write_wrap_count";
+        || flat_metric == "chunks_discarded" || flat_metric == "chunks_overwritten" || flat_metric == "write_wrap_count"
+        || flat_metric == "readaheads_failed" || flat_metric == "readaheads_succeeded";
     bool flat_index_digits = !flat_index.empty();
     for (char c : flat_index) if (c < '0' || c > '9') { flat_index_digits = false; break; }
     if (ring_metric_name) {
@@ -380,9 +532,6 @@ Json diagnostics(const Json& properties) {
       global.push_back({{"stat", flat_stat}, {"value", value}, {"scope", "tracing-service-lifetime"}, {"attributedToThisRecordingWindow", false}});
       return;
     }
-    // Loss families outside the ring accounting (packet loss, writer failures,
-    // patch failures) must keep their indexed coordinates in losses. The rest
-    // of the traced_* family is a lifetime counter, never a window loss.
     const bool buffer_stat_loss = name.starts_with("traced_buf_") && (name.find("discard") != std::string::npos || name.find("loss") != std::string::npos || name.ends_with("_failed"));
     if (std::regex_match(name, loss) || buffer_stat_loss) losses.push_back({{"stat", location}, {"value", value}});
     else if (location.starts_with("traced_buf.") || lifetime_counter(name) || (name.starts_with("traced_") && name != "traced_final_flush_succeeded")) global.push_back({{"stat", location}, {"value", value}, {"scope", "tracing-service-lifetime"}, {"attributedToThisRecordingWindow", false}});
@@ -405,7 +554,7 @@ namespace {
 struct RingCounters {
   uint64_t bufferSize = 0, bytesWritten = 0, bytesRead = 0, bytesOverwritten = 0;
   uint64_t chunksWritten = 0, chunksRead = 0, chunksDiscarded = 0, chunksOverwritten = 0;
-  uint64_t writeWrapCount = 0;
+  uint64_t writeWrapCount = 0, patchesFailed = 0, readaheadsFailed = 0;
 };
 bool ring_metric(std::string_view stat, std::string& index, std::string& metric) {
   constexpr std::string_view prefix = "traced_buf.";
@@ -418,7 +567,14 @@ bool ring_metric(std::string_view stat, std::string& index, std::string& metric)
   metric.assign(stat.substr(dot + 1));
   return true;
 }
-Json ring_json(const RingCounters& r) {
+std::string ring_record_mode(const Json& options) {
+  if (options.is_object() && options.contains("nativeRecordMode") && options.at("nativeRecordMode").is_string()) return options.at("nativeRecordMode").get<std::string>();
+  return "record-until-full";
+}
+bool ring_continuous(const std::string& mode) {
+  return mode == "record-continuously" || mode == "record-as-much-as-possible";
+}
+Json ring_json(const RingCounters& r, const std::string& record_mode, bool continuous) {
   return Json{{"bufferSize", std::to_string(r.bufferSize)},
               {"bytesWritten", std::to_string(r.bytesWritten)},
               {"bytesRead", std::to_string(r.bytesRead)},
@@ -428,30 +584,30 @@ Json ring_json(const RingCounters& r) {
               {"chunksDiscarded", std::to_string(r.chunksDiscarded)},
               {"chunksOverwritten", std::to_string(r.chunksOverwritten)},
               {"writeWrapCount", std::to_string(r.writeWrapCount)},
+              {"patchesFailed", std::to_string(r.patchesFailed)},
+              {"readaheadsFailed", std::to_string(r.readaheadsFailed)},
+              {"ringUsagePermille", r.bufferSize == 0 ? std::string("0") : std::to_string(r.bytesWritten >= r.bufferSize ? 1000ULL : r.bytesWritten * 1000 / r.bufferSize)},
+              {"recordMode", record_mode},
+              {"ringWrapped", r.writeWrapCount > 0 || (r.bufferSize > 0 && r.bytesWritten >= r.bufferSize)},
+              {"ringTruncated", r.patchesFailed > 0 || r.bytesOverwritten > 0 || r.chunksOverwritten > 0 || (!continuous && (r.writeWrapCount > 0 || (r.bufferSize > 0 && r.bytesWritten >= r.bufferSize))) || (r.chunksWritten > 0 && r.chunksRead == 0)},
               {"unreadChunks", std::to_string(r.chunksWritten > r.chunksRead ? r.chunksWritten - r.chunksRead : 0)}};
 }
-// A perfetto tracing-service ring records producer chunk commits that were rejected
-// because the SMB slice was full as chunks_discarded. The producer retries, and the
-// retry normally lands, so the counter alone is backpressure rather than data loss.
-// Loss is proven only by an overwrite counter, a data_loss_* family (promoted in
-// diagnostics losses), or a ring that wrote chunks and drained none of them.
-// Measured 2026-11-24 on nopecha jscall-structure: chunks_discarded=610294 with
-// chunks_written=65536, chunks_read=65533, no bytes_overwritten, and the decoded
-// jscall stream held 1,423,508 rows with zero sequence holes.
-bool ring_lost(const RingCounters& r) {
-  return r.bytesOverwritten > 0 || r.chunksOverwritten > 0
+bool ring_lost(const RingCounters& r, bool continuous) {
+  const bool wrapped = r.writeWrapCount > 0 || (r.bufferSize > 0 && r.bytesWritten >= r.bufferSize);
+  const bool replaced = r.bytesOverwritten > 0 || r.chunksOverwritten > 0;
+  const bool read_failed = r.patchesFailed > 0;
+  return replaced || read_failed || (!continuous && wrapped)
       || (r.chunksWritten > 0 && r.chunksRead == 0);
 }
-// chunks_discarded alone is not ring evidence: without at least one write-side
-// or read-side metric the ring cannot say whether anything was drained, so the
-// record stays unattributed instead of claiming backpressure.
 bool ring_observed(const RingCounters& r) {
   return r.bufferSize > 0 || r.bytesWritten > 0 || r.bytesRead > 0 || r.bytesOverwritten > 0
       || r.chunksWritten > 0 || r.chunksRead > 0 || r.chunksOverwritten > 0 || r.writeWrapCount > 0;
 }
 }
 
-void record_global_counters(Store& store, const Json& stats) {
+void record_global_counters(Store& store, const Json& stats, const Json& options) {
+  const std::string record_mode = ring_record_mode(options);
+  const bool continuous = ring_continuous(record_mode);
   const auto counters = field(stats, "globalCounters", Json::array());
   if (!counters.is_array() || counters.empty()) return;
   std::map<std::string, Json> aggregate;
@@ -477,6 +633,8 @@ void record_global_counters(Store& store, const Json& stats) {
       else if (metric == "chunks_discarded") ring.chunksDiscarded = value;
       else if (metric == "chunks_overwritten") ring.chunksOverwritten = value;
       else if (metric == "write_wrap_count") ring.writeWrapCount = value;
+      else if (metric == "patches_failed") ring.patchesFailed = value;
+      else if (metric == "readaheads_failed") ring.readaheadsFailed = value;
     }
     auto found = aggregate.find(stat);
     if (found == aggregate.end()) {
@@ -492,16 +650,22 @@ void record_global_counters(Store& store, const Json& stats) {
     slot["perWindowDelta"].push_back({{"window", window}, {"value", std::to_string(value)}});
     ++window;
   }
-  // A tracing service that only ever ran one session has no lifetime history
-  // besides this capture, so its counters are attributable to this window.
   uint64_t sessions = 0; bool sessions_observed = false;
   for (const auto& counter : counters) if (str(counter, "stat") == "traced_tracing_sessions") { try { sessions = counter_value(counter); sessions_observed = true; } catch (const std::exception&) {} }
-  // No sessions counter means no evidence of a single session, so the values
-  // stay unattributed instead of being promoted to this-window loss.
   const bool single_session = sessions_observed && sessions <= 1;
+  std::map<std::string, std::string> ring_truncation;
+  for (const auto& ring_index : ring_order) {
+    const auto& ring = rings.at(ring_index);
+    if (!ring_lost(ring, continuous)) continue;
+    if (!continuous && ring.writeWrapCount > 0) ring_truncation[ring_index] = "write_wrap_count";
+    else if (!continuous && ring.bufferSize > 0 && ring.bytesWritten >= ring.bufferSize) ring_truncation[ring_index] = "bytes_written_reached_buffer_size";
+    else if (ring.patchesFailed > 0) ring_truncation[ring_index] = "patches_failed";
+    else if (ring.bytesOverwritten > 0) ring_truncation[ring_index] = "bytes_overwritten";
+    else if (ring.chunksOverwritten > 0) ring_truncation[ring_index] = "chunks_overwritten";
+    else ring_truncation[ring_index] = "chunks_written_without_read";
+  }
+  std::set<std::string> truncation_reported;
   for (const auto& stat : order) {
-    // traced_tracing_sessions is the attribution basis, not a loss counter; it is
-    // already reflected in every other record's scope/classification fields.
     if (stat == "traced_tracing_sessions") continue;
     Json summary = aggregate.at(stat);
     summary["attributedToThisRecordingWindow"] = single_session;
@@ -512,21 +676,25 @@ void record_global_counters(Store& store, const Json& stats) {
     const bool indexed = ring_metric(stat, index, metric);
     const RingCounters* ring = nullptr;
     if (indexed) { auto it = rings.find(index); if (it != rings.end()) ring = &it->second; }
-    // The counter is attributed to this window only when the tracing service ran a
-    // single session, so its final absolute value is the window total; totalDelta
-    // stays last-minus-first and would be zero for a one-observation capture.
+    if (single_session && indexed && ring != nullptr) {
+      auto truncation = ring_truncation.find(index);
+      if (truncation != ring_truncation.end()) {
+        if (truncation_reported.insert(index).second) {
+          Json evidence = summary;
+          evidence["ringTruncationCause"] = truncation->second;
+          evidence["ring"] = ring_json(*ring, record_mode, continuous);
+          evidence["dataLossObserved"] = true;
+          evidence["interpretation"] = continuous ? "the trace ring replaced a chunk the reader had not drained, or the reader failed patches, so events from this window are absent from trace.json" : "the record-until-full ring filled or wrapped, or the reader failed patches, so events after the truncation point are absent from trace.json";
+          store.gap("native-trace-ring-truncated", std::move(evidence), true);
+        }
+        continue;
+      }
+    }
     const bool positive = decimal(summary.at("finalValue").get<std::string>()) > 0;
-    // Severity rule: a discarded-chunk counter proves missing events only when
-    // the same ring reports overwritten bytes/chunks, or when it wrote chunks
-    // and drained none of them. A ring with write/read evidence and no
-    // overwrite is backpressure: the producer retried and the retry landed.
-    // Without any per-buffer evidence the capture can neither prove nor rule
-    // out loss, so the gap asks for the per-buffer statistics and stays
-    // non-critical instead of asserting either outcome.
     bool critical = false;
     std::string reason = "native-trace-service-global-counter-aggregated";
     if (discard_stat && single_session && positive) {
-      if (ring != nullptr && ring_lost(*ring)) {
+      if (ring != nullptr && ring_lost(*ring, continuous)) {
         critical = true;
         reason = "native-trace-chunks-discarded";
         summary["chunksDiscardedSemantics"] = "ring-overwrite-observed";
@@ -545,7 +713,7 @@ void record_global_counters(Store& store, const Json& stats) {
       Json accounting = Json{{"scope", ring_order.empty() ? "service-without-per-buffer-stats" : "per-buffer"}, {"chunksDiscardedSemantics", summary["chunksDiscardedSemantics"]}};
       if (!ring_order.empty()) {
         Json per = Json::object();
-        for (const auto& ring_index : ring_order) per[ring_index] = ring_json(rings.at(ring_index));
+        for (const auto& ring_index : ring_order) per[ring_index] = ring_json(rings.at(ring_index), record_mode, continuous);
         accounting["perBuffer"] = per;
       }
       if (indexed) accounting["bufferIndex"] = index;
@@ -554,7 +722,7 @@ void record_global_counters(Store& store, const Json& stats) {
     if (positive) {
       Json evidence = Json::object();
       if (ring != nullptr) {
-        evidence["ring"] = ring_json(*ring);
+        evidence["ring"] = ring_json(*ring, record_mode, continuous);
         evidence["ringOverwritten"] = ring->bytesOverwritten > 0 || ring->chunksOverwritten > 0;
         evidence["ringWroteButNeverDrained"] = ring->chunksWritten > 0 && ring->chunksRead == 0;
       } else {
@@ -563,12 +731,14 @@ void record_global_counters(Store& store, const Json& stats) {
       if (indexed) evidence["bufferIndex"] = index;
       summary["ringEvidence"] = evidence;
     }
-    // Lifetime counters and producer backpressure carry no missing-evidence
-    // claim; only overwrite-proven loss and unattributed discard counters stay
-    // gaps.
     const bool informational = !critical && (reason == "native-trace-service-global-counter-aggregated" || reason == "native-trace-chunks-discarded-backpressure");
     if (informational) store.notice(std::move(reason), std::move(summary));
     else store.gap(std::move(reason), std::move(summary), critical);
+  }
+  if (!ring_order.empty()) {
+    Json per = Json::object();
+    for (const auto& ring_index : ring_order) per[ring_index] = ring_json(rings.at(ring_index), record_mode, continuous);
+    store.notice("native-trace-record-mode", Json{{"recordMode", record_mode}, {"continuous", continuous}, {"perBuffer", per}, {"interpretation", continuous ? "record-continuously keeps the ring accepting writes after wrap; wrap counters are the designed steady state and only replaced chunks or reader failures count as loss" : "record-until-full stops accepting events once the ring is full or wrapped"}});
   }
 }
 }

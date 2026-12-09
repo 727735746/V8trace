@@ -30,6 +30,7 @@ namespace V8Trace {
             panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 70)); panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 28)); panel.RowStyles.Add(new RowStyle(SizeType.Percent, 40)); panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 110)); panel.RowStyles.Add(new RowStyle(SizeType.Percent, 60)); panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
             var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = true, AutoScroll = true };
             actions.Controls.Add(StudioButton("CausalBuild", "建立 / 重建因果图", () => {
+                if (logsDeleting) throw new InvalidOperationException("正在清理日志，请稍候。");
                 if (captureDirectory == null) throw new InvalidOperationException("请先载入或完成采集包。");
                 causalGeneration = causalRootCursor = causalNodeCursor = causalCheckpointCursor = null; causalRoots.Rows.Clear(); causalDetails.Clear(); causalRootId.Clear(); ClearCausalFunctions();
                 StudioSend("causality-index", new Dictionary<string, object> { { "capture", captureDirectory } }, "正在索引原始因果账本…");
@@ -130,7 +131,7 @@ namespace V8Trace {
             var type = Value(message, "type");
             if (type == "causality-progress") { causalStatus.Text = "正在建立因果图：" + Value(message, "records") + " · " + Value(message, "source"); return true; }
             studioRequestId = studioRequestKind = null; SetBusy(false);
-            if (type == "causality-function-read") { causalValueOffset = Count(message, "offset"); causalValueNext = Count(message, "nextOffset"); causalValueMore = Value(message, "hasMore") == "True"; causalDetails.Text = "[原始字节 " + causalValueOffset + " .. " + causalValueNext + " / " + Value(message, "totalBytes") + "；本页 UTF-8 显示，原始内容保持完整]\n\n" + System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(Value(message, "base64"))); return true; }
+            if (type == "causality-function-read") { causalValueOffset = Count(message, "offset"); causalValueNext = Count(message, "nextOffset"); causalValueMore = Value(message, "hasMore") == "True"; causalDetails.Text = "[原始字节 " + causalValueOffset + " .. " + causalValueNext + " / " + Value(message, "totalBytes") + "；本页安全文本显示，原始内容保持完整]\n\n" + DecodePreviewBytes(Convert.FromBase64String(Value(message, "base64"))); return true; }
             causalFunctionSplit.Panel1Collapsed = type != "causality-functions";
             if (type == "causality-closed") { causalGeneration = null; causalRootCursor = causalNodeCursor = causalCheckpointCursor = null; causalRoots.Rows.Clear(); causalDetails.Clear(); causalRootId.Clear(); ClearCausalFunctions(); causalStatus.Text = "因果图已关闭；原始日志保持不变。"; return true; }
             causalDetails.Text = Pretty(message);

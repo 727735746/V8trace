@@ -5,7 +5,6 @@
 #include <condition_variable>
 #include <iomanip>
 #include <mutex>
-#include <regex>
 #include <sstream>
 #include <thread>
 #include <zstd.h>
@@ -20,7 +19,7 @@ namespace v8trace {
 namespace {
 constexpr uint64_t chunk_size = 1048576;
 void require(bool valid, std::string_view error) { if (!valid) throw std::runtime_error(std::string(error)); }
-bool digest(const Json& value) { return value.is_string() && std::regex_match(text(value), std::regex("[a-f0-9]{64}")); }
+bool digest(const Json& value) { return value.is_string() && is_lower_hex64(value.get_ref<const std::string&>()); }
 std::string ordinal(uint64_t value) { std::ostringstream out; out << std::setfill('0') << std::setw(20) << value; return out.str(); }
 fs::path safe(const fs::path& root, const std::string& relative) {
   auto name = path(relative); require(!relative.empty() && !name.is_absolute() && !name.has_root_name() && relative.find_first_of(":\\") == relative.npos, "Unsafe stream path");
@@ -63,7 +62,7 @@ struct ChunkSpool::Impl {
   fs::path root;
   std::string id;
   std::unique_ptr<DiskIndex> index;
-  uint64_t sequence = 0, raw_bytes = 0, encoded_bytes = 0, maximum;
+  uint64_t sequence = 0, raw_bytes = 0, encoded_bytes = 0, dirty_chunks = 0, maximum;
   std::atomic_uint64_t sealed_sequence = 0, acknowledged = 0;
   std::atomic_bool sealed = false, done = false, cancel = false;
   bool online;
@@ -96,12 +95,16 @@ struct ChunkSpool::Impl {
       write_json(temporary / "chunk.json", record); durable(temporary / "chunk.json"); replace(temporary, destination);
       offset += part.size(); raw_bytes += part.size(); encoded_bytes += encoded.size(); sequence = seq;
       index->run("INSERT INTO files VALUES(?,?) ON CONFLICT(path) DO UPDATE SET bytes=excluded.bytes", Json::array({name, offset}));
-      sealed_sequence = seq; save("recording"); changed.notify_all(); bytes.remove_prefix(part.size());
+      sealed_sequence = seq;
+      if (++dirty_chunks >= 16) { save("recording"); dirty_chunks = 0; }
+      changed.notify_all();
+      bytes.remove_prefix(part.size());
     }
   }
   void flush_pending() {
     for (auto& [name, bytes] : pending) if (!bytes.empty()) write_parts(name, bytes);
     pending.clear(); pending_bytes = 0;
+    if (dirty_chunks > 0 && !sealed) { save("recording"); dirty_chunks = 0; }
   }
   void flush() { std::lock_guard lock(writer_mutex); flush_pending(); }
   void buffer_append(std::string_view relative, std::string_view bytes) {
@@ -118,14 +121,14 @@ struct ChunkSpool::Impl {
     uint64_t next = 1;
     while (!cancel) {
       auto available = sealed_sequence.load(); bool commit = sealed && next == available + 1;
-      if (next > available && !commit) { if (done) break; { std::unique_lock lock(mutex); changed.wait_for(lock, std::chrono::milliseconds(1000)); } try { flush(); } catch (const std::exception& exception) { std::lock_guard lock(mutex); error = exception.what(); cancel = true; } continue; }
+      if (next > available && !commit) { if (done) break; { std::unique_lock lock(mutex); changed.wait_for(lock, std::chrono::milliseconds(1000)); } try { flush(); } catch (const std::exception& exception) { std::lock_guard lock(mutex); error = sanitize_utf8(exception.what()); cancel = true; } continue; }
       if (sealed && next > available + 1) break;
       auto directory = commit ? root / "commit" : root / "chunks" / ordinal(next);
       try {
         auto receipt = tcp_send(directory, options, {}, &cancel); atomic_json(root / "acks" / (ordinal(next) + ".json"), receipt); acknowledged = next; ++next;
         { std::lock_guard lock(mutex); error.clear(); }
         if (progress) progress(status());
-      } catch (const std::exception& exception) { { std::lock_guard lock(mutex); error = exception.what(); } if (done || cancel) break; std::unique_lock lock(mutex); changed.wait_for(lock, std::chrono::milliseconds(500)); }
+      } catch (const std::exception& exception) { { std::lock_guard lock(mutex); error = sanitize_utf8(exception.what()); } if (done || cancel) break; std::unique_lock lock(mutex); changed.wait_for(lock, std::chrono::milliseconds(500)); }
     }
   }
   Json seal(const fs::path& directory) {
@@ -142,9 +145,20 @@ struct ChunkSpool::Impl {
     });
     flush_pending(); manifest.flush(); require(bool(manifest), "Flush stream file manifest failed"); manifest.close(); durable(commit / "files.jsonl");
     Json value{{"protocol", "v8trace/chunk-commit/1"}, {"streamId", id}, {"chunkCount", sequence}, {"files", files}, {"filesSha256", file_sha256(commit / "files.jsonl")}, {"profileIncluded", false}, {"localCommit", true}, {"completeCaptureClaimed", false}};
-    write_json(commit / "stream-commit.json", value); durable(commit / "stream-commit.json"); replace(commit, root / "commit"); sealed = true; save("sealed"); writer_lock.unlock(); changed.notify_all();
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(field(options, "streamDrainTimeout", 5000).get<uint64_t>());
-    while (online && acknowledged < sequence + 1 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    write_json(commit / "stream-commit.json", value); durable(commit / "stream-commit.json"); replace(commit, root / "commit"); sealed = true; dirty_chunks = 0; save("sealed"); writer_lock.unlock(); changed.notify_all();
+    const auto timeout_window = std::chrono::milliseconds(field(options, "streamDrainTimeout", 5000).get<uint64_t>());
+    auto deadline = std::chrono::steady_clock::now() + timeout_window;
+    uint64_t last_ack = acknowledged.load();
+    while (online && acknowledged.load() < sequence + 1) {
+      const auto current_ack = acknowledged.load();
+      const auto now_tp = std::chrono::steady_clock::now();
+      if (current_ack > last_ack) {
+        last_ack = current_ack;
+        deadline = now_tp + timeout_window;
+      }
+      if (now_tp >= deadline) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
     done = true; cancel = true; changed.notify_all(); if (sender.joinable()) sender.join(); save("sealed"); return status();
   }
 };

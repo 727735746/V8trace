@@ -45,8 +45,14 @@ class HttpDrainNavigation final : public content::WebContentsObserver {
     web_contents()->GetController().LoadURLWithParams(params);
   }
   void DidFinishNavigation(content::NavigationHandle* navigation) override {
-    if (navigation->IsInPrimaryMainFrame() && navigation->HasCommitted())
-      Finish(navigation->GetURL() == GURL("about:blank") && !navigation->IsErrorPage());
+    if (!navigation->IsInPrimaryMainFrame()) return;
+    if (navigation->GetURL() != GURL("about:blank")) return;
+    if (!navigation->HasCommitted()) {
+      Finish(false);
+      return;
+    }
+    if (navigation->IsSameDocument()) return;
+    Finish(!navigation->IsErrorPage());
   }
   void WebContentsDestroyed() override { Finish(false); }
  private:

@@ -7,6 +7,7 @@ function installDiagnosticHooks(bindingName, maxEvents, recordingGate) {
     if (typeof emitBinding !== "function") return;
     delete global[bindingName];
     const apply = Reflect.apply;
+    const construct = Reflect.construct;
     const stringify = JSON.stringify;
     const keys = Object.keys;
     const descriptorOf = Object.getOwnPropertyDescriptor;
@@ -14,19 +15,28 @@ function installDiagnosticHooks(bindingName, maxEvents, recordingGate) {
     const isArray = Array.isArray;
     const finite = Number.isFinite;
     const is = Object.is;
+    const ErrorCtor = Error;
+    const origToString = Function.prototype.toString;
     const bigintToString = BigInt.prototype.toString;
     const weakGet = WeakMap.prototype.get;
+    const weakHas = WeakMap.prototype.has;
     const weakSet = WeakMap.prototype.set;
+    const arrayFilter = Array.prototype.filter;
+    const arrayJoin = Array.prototype.join;
+    const stringIncludes = String.prototype.includes;
     const stringSlice = String.prototype.slice;
+    const stringSplit = String.prototype.split;
     const nowMs = Date.now;
-    // Primitive values are recorded without shortening (cookie/header fidelity);
-    // the hard cap only stops a pathological single event from exhausting the budget.
+    const HOOK_URL_A = "v8trace://diagnostic-hooks";
+    const HOOK_URL_B = "v8trace://native-env-bootstrap";
     const STRING_LIMIT = 262144;
     const DEPTH_LIMIT = 6;
     const NODE_LIMIT = 512;
     const PER_BINDING_PER_SECOND = 300;
     const GLOBAL_PER_SECOND = 3000;
     const references = new WeakMap();
+    const nativeStrings = new WeakMap();
+    const sanitizedErrors = new WeakMap();
     let referenceId = 0;
     let sequence = 0;
     let spanSequence = 0;
@@ -38,6 +48,152 @@ function installDiagnosticHooks(bindingName, maxEvents, recordingGate) {
     let windowEvents = 0;
     let windowSuppressed = 0;
     let bindingWindows = Object.create(null);
+
+    function isInternalFrameText(text) {
+        return typeof text === "string" && (apply(stringIncludes, text, [HOOK_URL_A]) || apply(stringIncludes, text, [HOOK_URL_B]));
+    }
+
+    function cleanStackText(stack) {
+        if (typeof stack !== "string" || (!apply(stringIncludes, stack, [HOOK_URL_A]) && !apply(stringIncludes, stack, [HOOK_URL_B]))) {
+            return stack;
+        }
+        const lines = apply(stringSplit, stack, ["\n"]);
+        const kept = apply(arrayFilter, lines, [(line, index) => index === 0 || !isInternalFrameText(line)]);
+        return apply(arrayJoin, kept, ["\n"]);
+    }
+
+    function filterCallSites(sites) {
+        if (!isArray(sites)) return sites;
+        return apply(arrayFilter, sites, [(site) => {
+            if (!site || (typeof site !== "object" && typeof site !== "function")) return true;
+            try {
+                if (typeof site.getFileName === "function" && isInternalFrameText(site.getFileName())) return false;
+                if (typeof site.getScriptNameOrSourceURL === "function" && isInternalFrameText(site.getScriptNameOrSourceURL())) return false;
+                if (typeof site.toString === "function" && isInternalFrameText(site.toString())) return false;
+            } catch (_) {}
+            return true;
+        }]);
+    }
+
+    function copyFunctionIdentity(target, original, nativeText) {
+        for (const key of ["length", "name"]) {
+            const descriptor = descriptorOf(original, key);
+            if (descriptor && "value" in descriptor) {
+                try { define(target, key, descriptor); } catch (_) {}
+            }
+        }
+        let text = nativeText;
+        if (typeof text !== "string") {
+            try { text = apply(origToString, original, []); }
+            catch (_) { text = "function () { [native code] }"; }
+        }
+        apply(weakSet, nativeStrings, [target, text]);
+        return target;
+    }
+
+    function wrapStackGetter(origStackGet) {
+        const nameDesc = descriptorOf(origStackGet, "name");
+        const fnName = nameDesc && typeof nameDesc.value === "string" ? nameDesc.value : "get stack";
+        const getter = ({
+            [fnName]() {
+                const prepDesc = descriptorOf(ErrorCtor, "prepareStackTrace");
+                const userPrep = prepDesc && "value" in prepDesc && typeof prepDesc.value === "function" ? prepDesc.value : null;
+                let canRestore = false;
+                if (userPrep && (prepDesc.writable || prepDesc.configurable)) {
+                    const wrappedPrep = function (err, structured) {
+                        return apply(userPrep, this, [err, filterCallSites(structured)]);
+                    };
+                    try {
+                        define(ErrorCtor, "prepareStackTrace", {
+                            value: wrappedPrep,
+                            writable: prepDesc.writable,
+                            enumerable: prepDesc.enumerable,
+                            configurable: prepDesc.configurable
+                        });
+                        canRestore = true;
+                    } catch (_) {}
+                }
+                try {
+                    const value = apply(origStackGet, this, []);
+                    return typeof value === "string" ? cleanStackText(value) : value;
+                } finally {
+                    if (canRestore) {
+                        try { define(ErrorCtor, "prepareStackTrace", prepDesc); } catch (_) {}
+                    }
+                }
+            }
+        })[fnName];
+        return copyFunctionIdentity(getter, origStackGet);
+    }
+
+    function sanitizeError(error) {
+        if (!error || (typeof error !== "object" && typeof error !== "function")) return error;
+        if (apply(weakHas, sanitizedErrors, [error])) return error;
+        apply(weakSet, sanitizedErrors, [error, true]);
+        try {
+            const stackDesc = descriptorOf(error, "stack");
+            if (!stackDesc) return error;
+            if (typeof stackDesc.get === "function" && stackDesc.configurable) {
+                define(error, "stack", {
+                    get: wrapStackGetter(stackDesc.get),
+                    set: stackDesc.set,
+                    enumerable: stackDesc.enumerable,
+                    configurable: true
+                });
+            } else if (typeof stackDesc.value === "string" && (stackDesc.writable || stackDesc.configurable)) {
+                define(error, "stack", {
+                    value: cleanStackText(stackDesc.value),
+                    writable: stackDesc.writable,
+                    enumerable: stackDesc.enumerable,
+                    configurable: stackDesc.configurable
+                });
+            }
+        } catch (_) {}
+        return error;
+    }
+
+    function callOriginal(original, receiver, args) {
+        try {
+            return apply(original, receiver, args);
+        } catch (error) {
+            throw sanitizeError(error);
+        }
+    }
+
+    const toStringDesc = descriptorOf(Function.prototype, "toString");
+    if (toStringDesc && toStringDesc.configurable && typeof origToString === "function") {
+        const wrappedToString = ({
+            toString() {
+                if (typeof this === "function" && apply(weakHas, nativeStrings, [this])) {
+                    return apply(weakGet, nativeStrings, [this]);
+                }
+                return callOriginal(origToString, this, arguments);
+            }
+        }).toString;
+        copyFunctionIdentity(wrappedToString, origToString);
+        try {
+            define(Function.prototype, "toString", {
+                value: wrappedToString,
+                writable: toStringDesc.writable,
+                enumerable: toStringDesc.enumerable,
+                configurable: toStringDesc.configurable
+            });
+        } catch (_) {}
+    }
+
+    if (typeof global.DOMException === "function" && global.DOMException.prototype) {
+        const domStackDesc = descriptorOf(global.DOMException.prototype, "stack");
+        if (domStackDesc && domStackDesc.configurable && typeof domStackDesc.get === "function") {
+            try {
+                define(global.DOMException.prototype, "stack", {
+                    get: wrapStackGetter(domStackDesc.get),
+                    set: domStackDesc.set,
+                    enumerable: domStackDesc.enumerable,
+                    configurable: true
+                });
+            } catch (_) {}
+        }
+    }
 
     function enabled() {
         if (recordingGate === undefined) return true;
@@ -152,15 +308,15 @@ function installDiagnosticHooks(bindingName, maxEvents, recordingGate) {
     }
 
     function invoke(original, receiver, args, binding, operation) {
-        if (recording || exhausted || !enabled()) return apply(original, receiver, args);
+        if (recording || exhausted || !enabled()) return callOriginal(original, receiver, args);
         announceReady();
-        if (!readySent) return apply(original, receiver, args);
-        if (!allow(binding)) return apply(original, receiver, args);
+        if (!readySent) return callOriginal(original, receiver, args);
+        if (!allow(binding)) return callOriginal(original, receiver, args);
         const spanId = `hook:${++spanSequence}`;
         const parentSpanId = currentSpan;
         const values = [];
         for (let index = 0; index < args.length; index += 1) define(values, index, { value: valueRecord(args[index]), enumerable: true, configurable: true, writable: true });
-        if (!emit({ kind: "enter", binding, operation, spanId, parentSpanId, receiver: valueRecord(receiver), arguments: values })) return apply(original, receiver, args);
+        if (!emit({ kind: "enter", binding, operation, spanId, parentSpanId, receiver: valueRecord(receiver), arguments: values })) return callOriginal(original, receiver, args);
         currentSpan = spanId;
         try {
             const result = apply(original, receiver, args);
@@ -168,17 +324,27 @@ function installDiagnosticHooks(bindingName, maxEvents, recordingGate) {
             return result;
         } catch (error) {
             emit({ kind: "throw", binding, operation, spanId, parentSpanId, exception: valueRecord(error) });
-            throw error;
+            throw sanitizeError(error);
         } finally { currentSpan = parentSpanId; }
     }
 
     function wrap(original, binding, operation) {
-        const wrapped = function () { return invoke(original, this, arguments, binding, operation); };
-        for (const key of ["name", "length"]) {
-            const descriptor = descriptorOf(original, key);
-            if (descriptor && "value" in descriptor) define(wrapped, key, descriptor);
-        }
-        return wrapped;
+        const nameDesc = descriptorOf(original, "name");
+        const fnName = nameDesc && typeof nameDesc.value === "string" ? nameDesc.value : "";
+        const useMethod = operation === "get" || operation === "set" || !("prototype" in original);
+        const wrapped = useMethod
+            ? ({ [fnName]() { return invoke(original, this, arguments, binding, operation); } }[fnName])
+            : function () {
+                if (new.target) {
+                    try {
+                        return construct(original, arguments, new.target === wrapped ? original : new.target);
+                    } catch (error) {
+                        throw sanitizeError(error);
+                    }
+                }
+                return invoke(original, this, arguments, binding, operation);
+            };
+        return copyFunctionIdentity(wrapped, original);
     }
 
     function install(owner, interfaceName, members) {

@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <regex>
 #include <streambuf>
 
 namespace v8trace {
@@ -96,7 +95,7 @@ class ProjectionReader {
         if (scalar && (name == "path" || name == "sha256" || name == "bytes" || name == "representation")) reference[name] = *scalar;
         white(); if (input.peek() == '}') { input.get(); break; } expect(',');
       }
-      if (str(reference,"path").starts_with("blobs/sha256/") && std::regex_match(str(reference,"sha256"),std::regex("[a-f0-9]{64}")) && safe_uint(field(reference,"bytes"))) {
+      if (str(reference,"path").starts_with("blobs/sha256/") && is_lower_hex64(str(reference,"sha256")) && safe_uint(field(reference,"bytes"))) {
         if(str(reference,"representation").size()>128){reference["representation"]=prefix(str(reference,"representation"),128);++result.boundaries;}
         if (result.references.size() < 64) result.references.push_back(reference); else ++result.boundaries;
       }
@@ -157,7 +156,7 @@ struct EvidenceViewer::Impl {
     if(options.contains("rowId")){
       auto id=decimal(text(options.at("rowId")));viewer_require(id&&id<=INT64_MAX,"Invalid viewer row identity");auto row=index.one("SELECT file,offset,bytes FROM records WHERE id=?",Json::array({id}));viewer_require(row.has_value(),"Viewer row not found");auto number=row->at(0).get<size_t>();unchanged(files.at(number));return {files[number].path,row->at(1).get<uint64_t>(),row->at(2).get<uint64_t>(),number};
     }
-    auto ref=field(options,"reference");auto relative=path(str(ref,"path"));auto hash=str(ref,"sha256");viewer_require(std::regex_match(hash,std::regex("[a-f0-9]{64}"))&&utf8(relative)=="blobs/sha256/"+hash,"Select a real content-addressed blob reference");
+    auto ref=field(options,"reference");auto relative=path(str(ref,"path"));auto hash=str(ref,"sha256");viewer_require(is_lower_hex64(hash)&&utf8(relative)=="blobs/sha256/"+hash,"Select a real content-addressed blob reference");
     auto file=fs::canonical(root/relative);viewer_require(inside(root,file)&&safe_uint(field(ref,"bytes"))&&fs::file_size(file)==ref.at("bytes").get<uint64_t>()&&file_sha256(file)==hash,"Evidence blob identity/hash mismatch");return {file,0,fs::file_size(file),std::nullopt};
   }
 };
@@ -173,7 +172,6 @@ Json EvidenceViewer::query(const Json& options) {
   }
   sql+=backward?" ORDER BY r.id DESC LIMIT ?":" ORDER BY r.id LIMIT ?";parameters.push_back(limit.get<uint64_t>()+1);Json rows=Json::array();bool more=false;std::string cursor=std::to_string(after);uint64_t response_bytes=0;
   impl_->index.each(sql,parameters,[&](const Json& item){if(more)return;auto encoded=text(item.at(1));if(rows.size()==limit.get<size_t>()||(!rows.empty()&&response_bytes+encoded.size()>2097152)){more=true;return;}auto row=parse(encoded);row["rowId"]=text(item.at(0));row["generation"]=impl_->generation;row["sourceFileSha256"]=impl_->files.at(item.at(2).get<size_t>()).hash;cursor=text(item.at(0));response_bytes+=encoded.size()+256;rows.push_back(row);});
-  impl_->index.release_queries();
   return {{"protocol","v8trace/viewer/1"},{"generation",impl_->generation},{"rows",rows},{"nextCursor",cursor},{"hasMore",more},{"records",impl_->records},{"filteringStage","viewer-only; exact metadata, never producer filtering"},{"indexBoundaryCount",impl_->boundaries}};
 }
 Json EvidenceViewer::read(const Json& options) {

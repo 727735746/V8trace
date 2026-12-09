@@ -1,0 +1,24 @@
+{
+  "protocol": "v8trace/community-native-validation/1",
+  "version": "2.3.0",
+  "validatedAt": "2026-12-09T10:50:00Z",
+  "conclusion": "PASS",
+  "edition": "community",
+  "platform": "windows-x64",
+  "chromiumVersion": "151.0.7922.72",
+  "runtimeSha256": "0844eb92acb66490a22bdfaa7d78e09f5e8ff8667eff94c4d96bf22ba9a7429b",
+  "uiSha256": "81bda264e3cbdf93f8a8dd9f304d1c9f24c800df65374bda803e26fb52b715cb",
+  "packageBindingSha256": "debc194ba6ebb124fde719e1691af2fa680cb6b6f6b751d8bc5a69460d1cef0a",
+  "descriptorSha256": "83dac9a17a700cc716529db171b2d4e0b4b729a6e599bf4b9070fa86c932b360",
+  "binaryHashes": {
+    "chrome.exe": "0ce48f21b93db36a2232b37c09a71a0e415689cdc177233a89e9cc782935f8b3",
+    "chrome.dll": "dd0742e45484aa52b7cbace0fb4eb95dd98a3e7a5a25ee24c76ba0848365e0f4",
+    "chrome_elf.dll": "23d75fca808d39eaa2d160603ddda72302a044ca7ae3dc513136b09fcc75716c",
+    "v8_context_snapshot.bin": "12905de1d0948f9f5ad1f62539902338a99f85c1538f6ea1b80bcfe29e05f55f"
+  },
+  "playbackValidated": true,
+  "encodingValidated": true,
+  "environmentPresetsValidated": true,
+  "uiEditionGatesValidated": true,
+  "uiThemesValidated": true
+}

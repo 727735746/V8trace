@@ -3,11 +3,33 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <map>
+#include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
 
 namespace v8trace_script_intern {
+
+struct PairHash {
+  static std::uint64_t Mix(std::uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+  }
+  std::size_t operator()(const std::pair<std::string, std::size_t>& key) const noexcept {
+    std::uint64_t h = 0xcbf29ce484222325ULL;
+    for (unsigned char byte : key.first) {
+      h ^= byte;
+      h *= 0x100000001b3ULL;
+    }
+    return static_cast<std::size_t>(Mix(h ^ Mix(static_cast<std::uint64_t>(key.second))));
+  }
+};
 
 struct CacheTraits {
   static constexpr std::size_t kCapacity = 256;
@@ -41,7 +63,12 @@ struct CacheTraits {
 
    private:
     struct Entry { std::size_t iid, last_used; };
-    std::map<Key, Entry> values_;
+    using FastKey = std::pair<std::string, std::size_t>;
+    using Storage = std::conditional_t<
+        std::is_same_v<Key, FastKey>,
+        std::unordered_map<Key, Entry, PairHash>,
+        std::map<Key, Entry>>;
+    Storage values_;
     std::size_t next_ = 0;
     std::size_t clock_ = 0;
   };

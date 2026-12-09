@@ -43,6 +43,16 @@ Json wire_fixture(bool multiplexed=false,unsigned attempts=1,bool cached=false,b
   add("complete",{{"requestId","wire1"},{"success",!failed},{"errorCode",failed?-2:0},{"bytes",failed?"0":"5"},{"wireHeadersProtocol","v8trace/http-wire-headers/1"},{"wireHeaderCount",std::to_string(attempts)},{"wasCached",cached},{"networkAccessed",!cached&&!failed}});
   return rows;
 }
+Json end_marker_fixture(unsigned captured_bytes,unsigned expected_bytes){
+  Json rows=Json::array();
+  auto add=[&](const char* kind,Json record){record.update({{"schema","v8trace/browser/1"},{"producer","chromium"},{"producerSeq",std::to_string(rows.size()+1)},{"channel","http"},{"kind",kind}});rows.push_back({{"name","V8TraceBrowser"},{"cat","disabled-by-default-v8.http"},{"pid",71},{"tid",4},{"ts",100+rows.size()},{"args",{{"record",dump(record)}}}});};
+  const std::string payload(captured_bytes,'z');
+  add("request",{{"requestId","res1"},{"layer","resource"},{"url","https://target.fixture.test/data.json"},{"method","GET"},{"headers",Json::object()},{"requestBodyPresent",false}});
+  add("response",{{"requestId","res1"},{"status",200},{"bodyRepresentation","decoded-browser-bytes"},{"headers",{{"content-type","application/json"}}}});
+  add("body-chunk",{{"requestId","res1"},{"direction","response"},{"offset","0"},{"bytes",captured_bytes},{"base64",base64(payload)}});
+  add("complete",{{"requestId","res1"},{"success",true},{"errorCode",0},{"bytes",std::to_string(captured_bytes)},{"pipe",true},{"expectedDecodedBytes",std::to_string(expected_bytes)}});
+  return rows;
+}
 }
 int main(){
   const auto root=fs::temp_directory_path()/("v8trace-http-integrity-"+uuid());fs::create_directory(root);
@@ -123,6 +133,19 @@ int main(){
     bound=Json();lines(root/"cross-origin-upload-not-finalized/notices.jsonl",[&](const Json& row){if(str(row,"reason")=="http-upload-not-finalized")bound=row;});
     check(!bound.is_null()&&bound.at("details").at("openAtStopScope")=="background"&&bound.at("details").at("criticalForTargetDocument")==false,"upload-not-finalized uses the same background scope decision");
     check(summary.at("totalGapCount")==0,"cross-origin unanswered upload never raises the gap count");
+    summary=run(end_marker_fixture(5,5),"end-marker-missing");
+    check(summary.at("criticalGapCount")==0,"a complete body whose end marker was not observed stays non-critical");
+    check(summary.at("totalGapCount")==0,"an unobserved end marker is a boundary observation, not a gap");
+    Json end_marker_notice;lines(root/"end-marker-missing/notices.jsonl",[&](const Json& row){if(str(row,"reason")=="http-response-end-not-observed")end_marker_notice=row;});
+    check(!end_marker_notice.is_null(),"the unobserved end marker is recorded as a notice");
+    check(end_marker_notice.at("details").at("dataLost")==false&&end_marker_notice.at("details").at("expected")==5&&end_marker_notice.at("details").at("capturedBytes")==5,"the notice states the declared and captured byte counts and claims no data loss");
+    lines(root/"end-marker-missing/catalog/resources.jsonl",[&](const Json& row){resource=row;});
+    check(resource.at("body").at("bytes")==5&&resource.at("bodyConclusion")=="complete","the complete body is recovered from the spool instead of being dropped");
+    check(read_file(root/"end-marker-missing"/str(resource.at("body"),"path"))==std::string(5,'z'),"the recovered body bytes are byte-identical to the captured payload");
+    summary=run(end_marker_fixture(5,9),"end-marker-missing-short-body");
+    check(summary.at("criticalGapCount")>0,"a body shorter than the declared length stays a critical gap");
+    Json incomplete_gap;lines(root/"end-marker-missing-short-body/gaps.jsonl",[&](const Json& row){if(str(row,"reason")=="http-response-incomplete")incomplete_gap=row;});
+    check(!incomplete_gap.is_null()&&incomplete_gap.at("critical")==true,"a short body is never reclassified by the end marker rule");
     options.erase("url");
     options["browserIdentity"]={{"httpWireHeadersProtocol","v8trace/http-wire-headers/1"}};
     check(run(wire_fixture(),"wire-http1").at("criticalGapCount")==0,"actual wire header fields retained without pre-send overwrite");
@@ -222,6 +245,41 @@ int main(){
       lines(root/(name+"-cancelled")/"catalog/resources.jsonl",[&](const Json& row){if(str(row,"requestId")=="72/n1")resource=row;});
       check(resource.at("body").is_null()&&read_file(root/(name+"-cancelled")/str(resource.at("bodyPrefix"),"path"))==prefix,"long-path spool retains cancelled binary prefix without claiming a complete body");
       for(const auto& capture:{name+"-complete",name+"-cancelled"})for(const auto& entry:fs::directory_iterator(io_path(root/capture/"native-output")))check(!utf8(entry.path().filename()).starts_with("body-cpp-"),"owned HTTP spool directory removed after import");
+    }
+    {
+      // Renderer resource layer receiving 0 pipe bytes (V8 Code Cache hit) while the network layer
+      // captured the complete response body matching expectedDecodedBytes.
+      auto make_code_cache = [&](bool with_network_layer) {
+        Json rows = Json::array();
+        uint64_t nseq = 0, rseq = 0;
+        auto add_net = [&](const char* kind, Json rec) {
+          rec.update({{"schema","v8trace/browser/1"},{"producer","chromium"},{"producerSeq",std::to_string(++nseq)},{"channel","http"},{"kind",kind}});
+          rows.push_back({{"name","V8TraceBrowser"},{"cat","disabled-by-default-v8.http"},{"pid",71},{"tid",4},{"ts",100+nseq},{"args",{{"record",dump(rec)}}}});
+        };
+        auto add_res = [&](const char* kind, Json rec) {
+          rec.update({{"schema","v8trace/browser/1"},{"producer","chromium"},{"producerSeq",std::to_string(++rseq)},{"channel","http"},{"kind",kind}});
+          rows.push_back({{"name","V8TraceBrowser"},{"cat","disabled-by-default-v8.http"},{"pid",72},{"tid",5},{"ts",200+rseq},{"args",{{"record",dump(rec)}}}});
+        };
+        const std::string body = "export const ok = 1;";
+        if (with_network_layer) {
+          add_net("request", {{"requestId","net1"},{"layer","network"},{"url","https://target.fixture.test/chunk.js"},{"method","GET"},{"headers",Json::object()},{"requestBodyPresent",false}});
+          add_net("response", {{"requestId","net1"},{"status",200},{"bodyRepresentation","decoded-browser-bytes"},{"headers",{{"content-type","application/javascript"},{"content-length",std::to_string(body.size())}}}});
+          add_net("body-chunk", {{"requestId","net1"},{"direction","response"},{"offset","0"},{"bytes",body.size()},{"base64",base64(body)}});
+          add_net("response-body-end", {{"requestId","net1"},{"direction","response"},{"complete",true},{"bytes",std::to_string(body.size())}});
+          add_net("complete", {{"requestId","net1"},{"success",true},{"pipe",true},{"bytes",std::to_string(body.size())},{"expectedDecodedBytes",std::to_string(body.size())}});
+        }
+        add_res("request", {{"requestId","res1"},{"layer","resource"},{"url","https://target.fixture.test/chunk.js"},{"method","GET"},{"headers",Json::object()},{"requestBodyPresent",false}});
+        add_res("response", {{"requestId","res1"},{"status",200},{"bodyRepresentation","decoded-browser-bytes"},{"headers",{{"content-type","application/javascript"},{"content-length",std::to_string(body.size())}}}});
+        add_res("response-body-end", {{"requestId","res1"},{"direction","response"},{"complete",true},{"bytes","0"}});
+        add_res("complete", {{"requestId","res1"},{"success",true},{"pipe",true},{"bytes","0"},{"expectedDecodedBytes",std::to_string(body.size())}});
+        return rows;
+      };
+      auto ok_summary = run(make_code_cache(true), "code-cache-linked");
+      check(ok_summary.at("criticalGapCount") == 0 && ok_summary.at("integrityConclusion") == "complete", "resource-layer 0-byte code-cache hit links matching network-layer complete body");
+      Json linked_notice; lines(root/"code-cache-linked/notices.jsonl", [&](const Json& row) { if (str(row, "reason") == "http-resource-body-served-from-network-layer") linked_notice = row; });
+      check(!linked_notice.is_null() && linked_notice.at("details").at("dataLost") == false && linked_notice.at("details").at("networkRequestId") == "71/net1", "linked code-cache notice identifies network request with dataLost=false");
+      auto missing_summary = run(make_code_cache(false), "code-cache-unlinked");
+      check(missing_summary.at("criticalGapCount") > 0 && missing_summary.at("integrityConclusion") == "partial", "resource-layer 0-byte mismatch without matching network body still fails critically");
     }
     fs::remove_all(root);std::cout<<"PASS "<<checks<<" checks\n";return 0;
   }catch(const std::exception& error){std::cerr<<"FAIL "<<checks<<": "<<error.what()<<'\n';fs::remove_all(io_path(root));return 1;}

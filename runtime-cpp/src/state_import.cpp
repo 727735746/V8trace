@@ -2,7 +2,6 @@
 #include "v8trace/index.h"
 #include "v8trace/vmp_probe.h"
 #include <array>
-#include <regex>
 
 namespace v8trace {
 namespace {
@@ -148,7 +147,7 @@ void import_state(Trace& trace, Store& store, const Json& options) {
         state_require(number(field(record, "operationId")) > 0, "Native state operation ID missing");
         if (record.contains("identity")) {
           const auto& identity = record.at("identity");
-          state_require(str(identity, "protocol") == "v8trace/identity/1" && std::regex_match(str(identity, "isolateId"), std::regex("[a-f0-9]{1,16}")), "Invalid native shared identity protocol");
+          state_require(str(identity, "protocol") == "v8trace/identity/1" && is_lower_hex_range(str(identity, "isolateId"), 1, 16), "Invalid native shared identity protocol");
           for (auto key : {"realmId", "jsCallId", "nativeCallId", "callProducerId", "callEpoch"}) number(field(identity, key));
           if (number(identity.at("jsCallId"))) state_require(number(identity.at("callProducerId")) > 0 && number(identity.at("callEpoch")) > 0, "Selected shared JS call requires producer and epoch");
         }

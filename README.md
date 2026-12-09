@@ -6,7 +6,7 @@
 
 媒体构建包含 H.264/AAC、Chrome FFmpeg、OpenH264 软件编码及 VP8/VP9。编译选项与采集时实际播放/编码分开验收，DRM 和硬件专属能力按实测单列。
 
-当前为完整社区源码候选；配套浏览器编译/运行验收仍在进行，尚未标记为稳定整包发行。
+原生完整包已有独立验收回执，见 verification/native-validation.json。
 
 ## macOS 本机验收（2026-11-05）
 
