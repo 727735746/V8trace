@@ -474,6 +474,16 @@ void trace_tmp_checks(const fs::path& root) {
     auto result = await_native_trace_file(file, 5000);
     check(!result.adopted_temporary && result.bytes == payload.size(), "finalized trace file is accepted without a .tmp");
   }
+  {
+    auto dir = root / "trace-large-metadata-tail"; fs::create_directories(dir);
+    auto file = dir / "trace.json";
+    std::string large_meta = "{\"traceEvents\":[],\"metadata\":{\"command_line\":\"";
+    large_meta.append(90000, 'x');
+    large_meta += "\",\"trace_processor_stats\":{\"ok\":1}}}";
+    write_file(file, large_meta);
+    auto result = await_native_trace_file(file, 5000);
+    check(!result.adopted_temporary && result.bytes == large_meta.size(), "finalized trace with >64KB Perfetto metadata footer is accepted immediately");
+  }
 }
 int main(int argc, char** argv) {
   if (argc == 4 && std::string(argv[1]) == "--native-fixture") {

@@ -1,24 +1,210 @@
 {
-  "protocol": "v8trace/community-native-validation/1",
-  "version": "2.3.0",
-  "validatedAt": "2026-12-09T10:50:00Z",
+  "protocol": "v8trace/media-runtime-validation/1",
   "conclusion": "PASS",
   "edition": "community",
-  "platform": "windows-x64",
-  "chromiumVersion": "151.0.7922.72",
-  "runtimeSha256": "0844eb92acb66490a22bdfaa7d78e09f5e8ff8667eff94c4d96bf22ba9a7429b",
-  "uiSha256": "81bda264e3cbdf93f8a8dd9f304d1c9f24c800df65374bda803e26fb52b715cb",
-  "packageBindingSha256": "debc194ba6ebb124fde719e1691af2fa680cb6b6f6b751d8bc5a69460d1cef0a",
-  "descriptorSha256": "83dac9a17a700cc716529db171b2d4e0b4b729a6e599bf4b9070fa86c932b360",
+  "runtimeSha256": "6c8222dbf3604bdb35725138f3c7e1272b5db1bdbba4d2edbce41642a0545530",
   "binaryHashes": {
     "chrome.exe": "0ce48f21b93db36a2232b37c09a71a0e415689cdc177233a89e9cc782935f8b3",
-    "chrome.dll": "dd0742e45484aa52b7cbace0fb4eb95dd98a3e7a5a25ee24c76ba0848365e0f4",
+    "chrome.dll": "705ffcb27451a82d98fca3cf76aadd2ee7abf4bda0fbb6b7e21a3288e935b454",
     "chrome_elf.dll": "23d75fca808d39eaa2d160603ddda72302a044ca7ae3dc513136b09fcc75716c",
     "v8_context_snapshot.bin": "12905de1d0948f9f5ad1f62539902338a99f85c1538f6ea1b80bcfe29e05f55f"
   },
+  "fixtureScriptSha256": "041c781730236541bce9112eb6ca9779bd778c5b1c1212f7fb024bb434b61822",
+  "fixtureHashes": {
+    "fixture.mp4": "ae957838d672e5f5ee952c9bd4a7a5a54c919982a0558340dcd56d492ca66eae",
+    "fixture.webm": "86612049778af78e034201ee79abe5c0eb301d940f40975586a9efc5493aed0c"
+  },
+  "descriptorSha256": "4075b9cdeb3b717660a4045870fb79b4cfa868bde58c0422d17f3d8ede988b43",
+  "cases": [
+    {
+      "mode": "baseline",
+      "conclusion": "PASS",
+      "counts": {
+        "http": 182,
+        "script": 7
+      },
+      "media": {
+        "playback": [
+          {
+            "src": "/fixture.mp4",
+            "time": 2,
+            "totalFrames": 30,
+            "droppedFrames": 0,
+            "callbacks": 30,
+            "width": 160,
+            "height": 96
+          },
+          {
+            "src": "/fixture.webm",
+            "time": 2.008,
+            "totalFrames": 30,
+            "droppedFrames": 0,
+            "callbacks": 30,
+            "width": 160,
+            "height": 96
+          }
+        ],
+        "roundtrips": [
+          {
+            "codec": "avc1.42001E",
+            "chunks": 12,
+            "bytes": 1356,
+            "decoded": 12,
+            "acceleration": "prefer-software"
+          },
+          {
+            "codec": "vp8",
+            "chunks": 12,
+            "bytes": 661,
+            "decoded": 12,
+            "acceleration": "prefer-software"
+          },
+          {
+            "codec": "vp09.00.10.08",
+            "chunks": 12,
+            "bytes": 1557,
+            "decoded": 12,
+            "acceleration": "prefer-software"
+          }
+        ],
+        "aac": {
+          "frames": 96000,
+          "sampleRate": 48000,
+          "channels": 1
+        },
+        "recording": {
+          "bytes": 1782,
+          "mimeType": "video/webm;codecs=vp8",
+          "playback": {
+            "src": "blob:http://127.0.0.1:54640/b44acf09-712e-45f3-9fc4-bca7486f93eb",
+            "time": 1.373,
+            "totalFrames": 16,
+            "droppedFrames": 0,
+            "callbacks": 16,
+            "width": 160,
+            "height": 96
+          }
+        },
+        "ok": true
+      },
+      "criticalGaps": 0
+    },
+    {
+      "mode": "detailed",
+      "conclusion": "PASS",
+      "counts": {
+        "jscall": 608,
+        "native": 2022,
+        "http": 183,
+        "script": 10,
+        "env": 265
+      },
+      "media": {
+        "playback": [
+          {
+            "src": "/fixture.mp4",
+            "time": 2,
+            "totalFrames": 30,
+            "droppedFrames": 0,
+            "callbacks": 30,
+            "width": 160,
+            "height": 96
+          },
+          {
+            "src": "/fixture.webm",
+            "time": 2.008,
+            "totalFrames": 30,
+            "droppedFrames": 0,
+            "callbacks": 30,
+            "width": 160,
+            "height": 96
+          }
+        ],
+        "roundtrips": [
+          {
+            "codec": "avc1.42001E",
+            "chunks": 12,
+            "bytes": 1356,
+            "decoded": 12,
+            "acceleration": "prefer-software"
+          },
+          {
+            "codec": "vp8",
+            "chunks": 12,
+            "bytes": 661,
+            "decoded": 12,
+            "acceleration": "prefer-software"
+          },
+          {
+            "codec": "vp09.00.10.08",
+            "chunks": 12,
+            "bytes": 1557,
+            "decoded": 12,
+            "acceleration": "prefer-software"
+          }
+        ],
+        "aac": {
+          "frames": 96000,
+          "sampleRate": 48000,
+          "channels": 1
+        },
+        "recording": {
+          "bytes": 1782,
+          "mimeType": "video/webm;codecs=vp8",
+          "playback": {
+            "src": "blob:http://127.0.0.1:54640/db1f4078-d643-4ad0-be3d-e62eb7d908fb",
+            "time": 1.387,
+            "totalFrames": 16,
+            "droppedFrames": 0,
+            "callbacks": 16,
+            "width": 160,
+            "height": 96
+          }
+        },
+        "ok": true
+      },
+      "criticalGaps": 0
+    }
+  ],
+  "temporaryFixturesRemoved": true,
   "playbackValidated": true,
   "encodingValidated": true,
-  "environmentPresetsValidated": true,
-  "uiEditionGatesValidated": true,
-  "uiThemesValidated": true
+  "liveZeroCdpChecks": {
+    "stealthSelfcheck": {
+      "passedChecks": 16,
+      "totalChecks": 16,
+      "score": 100,
+      "cdpConnected": false
+    },
+    "networkOverrideV3": {
+      "autoCorsUpstreamHits": 0,
+      "concurrentPostRebindExact": true,
+      "multiRuleComposed": true
+    },
+    "wsOverride": {
+      "text": true,
+      "blob": true,
+      "matchPayloadHex": true
+    },
+    "selectiveJit": {
+      "flagEmitted": true,
+      "targetExecuted": true
+    },
+    "localAuthProxy": {
+      "authenticatedRequests": 11,
+      "credentialsRedacted": true,
+      "webrtcAutoDisabled": true
+    },
+    "headfulActionsPng": {
+      "executedSteps": 2,
+      "failedSteps": 0,
+      "genuinePngHeader": true
+    },
+    "mcpStdio": {
+      "protocolVersion": "2025-06-18",
+      "toolCount": 39,
+      "proToolLeaks": 0,
+      "undocumentedTools": 0
+    }
+  }
 }

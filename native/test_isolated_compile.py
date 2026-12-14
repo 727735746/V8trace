@@ -113,6 +113,14 @@ class RecoveryFlowTests(unittest.TestCase):
         self.assertTrue(result['releaseDefaults']['parallelismReducedAfterAllocationFailure'])
         self.assertEqual(result['releaseDefaults']['ninjaJobs'], 1)
 
+    def test_parallelism_steps_down_gradually_instead_of_locking_to_one(self):
+        result = isolated.run_build(self.supervisor, self.checkout, self.output, self.checkout / 'evidence',
+            ['ninja.exe', '-C', str(self.output), 'chrome', '-j', '8'], ['input.cc'], ['chrome.exe'], build_defaults=dict(ninjaJobs=8))
+        self.assertEqual(self.calls[0]['command'][-1], '8')
+        self.assertEqual(self.calls[-1]['command'][-1], '4')
+        self.assertTrue(result['releaseDefaults']['parallelismReducedAfterAllocationFailure'])
+        self.assertEqual(result['releaseDefaults']['ninjaJobs'], 4)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

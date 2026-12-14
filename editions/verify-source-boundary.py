@@ -52,6 +52,10 @@ def main():
         'professional/runtime/src/causal_queries.cpp',
         'professional/runtime/src/jsvmp.cpp',
         'professional/runtime/src/vmp_probe.cpp',
+        'professional/runtime/src/taint_ingest.cpp',
+        'professional/runtime/src/taint_backward.cpp',
+        'professional/runtime/src/taint_codegen.cpp',
+        'professional/runtime/src/taint.cpp',
     }
     community_stub = 'runtime-cpp/src/community_services.cpp'
     if args.edition == 'community':

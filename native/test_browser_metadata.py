@@ -114,6 +114,48 @@ class BrowserMetadataTests(unittest.TestCase):
         m.write_metadata(self.output, self.projection, self.receipt, self.dependencies)
         self.assertEqual(m.load(self.output / 'v8trace-opcode.json')['httpDrainProtocol'], 'v8trace/http-drain/1')
 
+    def test_v27_zero_cdp_protocols_bound_to_compiled_sources(self):
+        fixtures = {
+            'v8/src/runtime/v8trace-stealth.h': 'FindReplacementRule(); HasAnyStripDebugger(); FindWasmOverrideRule(); HasAnyWasmOverride(); DeterministicDateNow();',
+            'base/trace_event/v8trace-deterministic.h': 'NextAnimationFrameTime();',
+            'chrome/browser/v8trace-recording-control.h': 'v8trace/trigger/2 request_key',
+            'third_party/blink/renderer/bindings/core/v8/local_window_proxy.cc': 'v8trace_env::EmitLifecycle("context-created");',
+            'third_party/blink/renderer/bindings/core/v8/v8trace-env.h': 'v8trace/lifecycle/1',
+            'components/embedder_support/user_agent_utils.cc': 'v8-trace-normalize-headless-ua v8-trace-ua-brand',
+            'third_party/blink/renderer/core/timezone/timezone_controller.cc': 'v8-trace-timezone',
+            'third_party/blink/renderer/modules/websockets/v8trace-ws-override.h': 'v8trace/ws-override/1',
+            'v8/src/flags/flag-definitions.h': 'DEFINE_BOOL(trace_selective_jit, false, "")',
+            'v8/src/runtime/v8trace-detail-filter.h': 'v8_flags.trace_selective_jit',
+            'services/network/url_loader.cc': 'v8trace_http::WireRequestHeaders(url_request_.get(), headers);\nv8trace_http::ApplyRequestOverrides(url_request_.get()); v8trace_http::TrySendPreflightMock(); v8trace_http::TrySendReplacementBody();\n',
+        }
+        rows = [dict(path='services/network/v8trace-http.h', sha256=m.digest(m.native_source_dir() / 'network-http.h'))]
+        for rel, content in fixtures.items():
+            f = self.root / 'apply-check' / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(content, encoding='utf-8')
+            rows.append(dict(path=rel, sha256=m.digest(f)))
+        projection = m.load(self.projection)
+        projection['files'].extend(rows)
+        m.write(self.projection, projection)
+        self.receipt_data['sources'] = projection['files']
+        self.receipt_data['releaseDefaults']['sourceProjectionSha256'] = m.digest(self.projection)
+        m.write(self.receipt, self.receipt_data)
+        m.write_metadata(self.output, self.projection, self.receipt, self.dependencies)
+        desc = m.load(self.output / 'v8trace-opcode.json')
+        self.assertEqual(desc['scriptOverrideProtocol'], 'v8trace/script-override/1')
+        self.assertEqual(desc['wasmOverrideProtocol'], 'v8trace/wasm-override/1')
+        self.assertEqual(desc['deterministicSeedProtocol'], 'v8trace/deterministic-seed/1')
+        self.assertEqual(desc['deterministicClockScope'], 'per-isolate-date+perf+event+raf+timeline')
+        self.assertEqual(desc['nativeTriggerProtocol'], 'v8trace/trigger/2')
+        self.assertEqual(desc['nativeTriggerCorrelation'], 'per-request-key-lru-512')
+        self.assertEqual(desc['lifecycleProtocol'], 'v8trace/lifecycle/1')
+        self.assertEqual(desc['uaNormalizationProtocol'], 'v8trace/ua-consistency/1')
+        self.assertEqual(desc['networkOverrideProtocol'], 'v8trace/network-override/3')
+        self.assertEqual(desc['selectiveJitProtocol'], 'v8trace/selective-jit/1')
+        self.assertEqual(desc['wsOverrideProtocol'], 'v8trace/ws-override/1')
+        self.assertEqual(desc['envConsistencyProtocol'], 'v8trace/env-consistency/1')
+        self.assertIn('lifecycle', desc['browserFeatures'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -90,7 +90,10 @@ def write_metadata(output, projection_file, receipt_file, dependencies_file):
                 or first in ('initialexe', 'gen', 'pyproto', 'test_data', 'test_fonts', 'gpu_data')
                 or leaf in ('fonts.conf', 'setup.exe')
                 or leaf.startswith(('mini_installer.exe', 'vklayer_khronos_validation', 'vkicd_mock_icd', 'dbghelp', 'dbgcore'))
-                or (first == 'locales' and leaf not in ('en-us.pak', 'zh-cn.pak'))):
+                or (first == 'locales' and leaf not in (
+                    'en-us.pak', 'en-gb.pak', 'zh-cn.pak', 'zh-tw.pak',
+                    'de.pak', 'ja.pak', 'fr.pak', 'es.pak', 'ko.pak',
+                    'pt-br.pak', 'ru.pak', 'it.pak'))):
             continue
         if relative.is_absolute() or '..' in relative.parts or ':' in str(relative):
             raise RuntimeError('GN runtime dependency leaves output: ' + entry)
@@ -252,6 +255,68 @@ def write_metadata(output, projection_file, receipt_file, dependencies_file):
             and wire_loader.is_file() and compiled.get('services/network/url_loader.cc') == digest(wire_loader)
             and wire_loader.read_text('utf-8').count('v8trace_http::WireRequestHeaders(url_request_.get(), headers);') == 1):
         descriptor['httpWireHeadersProtocol'] = 'v8trace/http-wire-headers/1'
+        wire_header_text = wire_header.read_text('utf-8')
+        wire_loader_text = wire_loader.read_text('utf-8')
+        if ('v8trace/network-override/3' in wire_header_text
+                and 'v8trace_http::TrySendPreflightMock(' in wire_loader_text
+                and 'v8trace_http::TrySendReplacementBody(' in wire_loader_text):
+            descriptor['networkOverrideProtocol'] = 'v8trace/network-override/3'
+        elif ('v8trace/network-override/2' in wire_header_text
+                and 'v8trace_http::TrySendPreflightMock(' in wire_loader_text
+                and 'v8trace_http::TrySendReplacementBody(' in wire_loader_text):
+            descriptor['networkOverrideProtocol'] = 'v8trace/network-override/2'
+        elif ('v8trace/network-override/1' in wire_header_text
+                and 'v8trace_http::TrySendReplacementBody(' in wire_loader_text):
+            descriptor['networkOverrideProtocol'] = 'v8trace/network-override/1'
+    ws_ov = projected_source_path(projection_file, root, 'third_party/blink/renderer/modules/websockets/v8trace-ws-override.h')
+    if ws_ov.is_file() and compiled.get('third_party/blink/renderer/modules/websockets/v8trace-ws-override.h') == digest(ws_ov):
+        if 'v8trace/ws-override/1' in ws_ov.read_text('utf-8'):
+            descriptor['wsOverrideProtocol'] = 'v8trace/ws-override/1'
+    sj_flags = projected_source_path(projection_file, root, 'v8/src/flags/flag-definitions.h')
+    sj_filter = projected_source_path(projection_file, root, 'v8/src/runtime/v8trace-detail-filter.h')
+    if (sj_flags.is_file() and compiled.get('v8/src/flags/flag-definitions.h') == digest(sj_flags)
+            and 'trace_selective_jit' in sj_flags.read_text('utf-8')
+            and sj_filter.is_file() and compiled.get('v8/src/runtime/v8trace-detail-filter.h') == digest(sj_filter)
+            and 'trace_selective_jit' in sj_filter.read_text('utf-8')):
+        descriptor['selectiveJitProtocol'] = 'v8trace/selective-jit/1'
+    ua_src = projected_source_path(projection_file, root, 'components/embedder_support/user_agent_utils.cc')
+    if (ua_src.is_file() and compiled.get('components/embedder_support/user_agent_utils.cc') == digest(ua_src)
+            and 'v8-trace-normalize-headless-ua' in ua_src.read_text('utf-8')
+            and 'v8-trace-ua-brand' in ua_src.read_text('utf-8')):
+        descriptor['uaNormalizationProtocol'] = 'v8trace/ua-consistency/1'
+    tz_src = projected_source_path(projection_file, root, 'third_party/blink/renderer/core/timezone/timezone_controller.cc')
+    if (tz_src.is_file() and compiled.get('third_party/blink/renderer/core/timezone/timezone_controller.cc') == digest(tz_src)
+            and 'v8-trace-timezone' in tz_src.read_text('utf-8')):
+        descriptor['envConsistencyProtocol'] = 'v8trace/env-consistency/1'
+    stealth_src = projected_source_path(projection_file, root, 'v8/src/runtime/v8trace-stealth.h')
+    if stealth_src.is_file() and compiled.get('v8/src/runtime/v8trace-stealth.h') == digest(stealth_src):
+        stealth_text = stealth_src.read_text('utf-8')
+        if 'FindReplacementRule(' in stealth_text and ('HasAnyStripDebugger(' in stealth_text or 'ShouldStripDebuggerUrl(' in stealth_text):
+            descriptor['scriptOverrideProtocol'] = 'v8trace/script-override/1'
+        if 'FindWasmOverrideRule(' in stealth_text and 'HasAnyWasmOverride(' in stealth_text:
+            descriptor['wasmOverrideProtocol'] = 'v8trace/wasm-override/1'
+        if 'DeterministicDateNow(' in stealth_text:
+            descriptor['deterministicSeedProtocol'] = 'v8trace/deterministic-seed/1'
+            blink_det = projected_source_path(projection_file, root, 'base/trace_event/v8trace-deterministic.h')
+            if (blink_det.is_file() and compiled.get('base/trace_event/v8trace-deterministic.h') == digest(blink_det)
+                    and 'NextAnimationFrameTime(' in blink_det.read_text('utf-8')):
+                descriptor['deterministicClockScope'] = 'per-isolate-date+perf+event+raf+timeline'
+    trigger_src = projected_source_path(projection_file, root, 'chrome/browser/v8trace-recording-control.h')
+    if trigger_src.is_file() and compiled.get('chrome/browser/v8trace-recording-control.h') == digest(trigger_src):
+        trigger_text = trigger_src.read_text('utf-8')
+        if 'v8trace/trigger/2' in trigger_text:
+            descriptor['nativeTriggerProtocol'] = 'v8trace/trigger/2'
+            if 'request_key' in trigger_text:
+                descriptor['nativeTriggerCorrelation'] = 'per-request-key-lru-512'
+    browser_features = ['env', 'http', 'script', 'console', 'exception']
+    lifecycle_src = projected_source_path(projection_file, root, 'third_party/blink/renderer/bindings/core/v8/local_window_proxy.cc')
+    lifecycle_hdr = projected_source_path(projection_file, root, 'third_party/blink/renderer/bindings/core/v8/v8trace-env.h')
+    if (lifecycle_src.is_file() and compiled.get('third_party/blink/renderer/bindings/core/v8/local_window_proxy.cc') == digest(lifecycle_src)
+            and 'v8trace_env::EmitLifecycle(' in lifecycle_src.read_text('utf-8')
+            and lifecycle_hdr.is_file() and compiled.get('third_party/blink/renderer/bindings/core/v8/v8trace-env.h') == digest(lifecycle_hdr)
+            and 'v8trace/lifecycle/1' in lifecycle_hdr.read_text('utf-8')):
+        descriptor['lifecycleProtocol'] = 'v8trace/lifecycle/1'
+        browser_features.append('lifecycle')
     for key in ['detailFilter', 'envProbe', 'closure', 'identity', 'aux']:
         descriptor[key + 'PatchSha256'] = v8_hash
     for key in ['state', 'browser']:
@@ -260,7 +325,7 @@ def write_metadata(output, projection_file, receipt_file, dependencies_file):
         descriptor[key + 'PatchSha256'] = root_hash
     descriptor.update(detailFeatures=['jscall', 'native'], envProbeFeatures=['absent', 'interfaces', 'mutations', 'inventory'],
         stateFeatures=['websocket', 'indexeddb', 'cookie', 'storage', 'wasm-module'],
-        browserFeatures=['env', 'http', 'script', 'console', 'exception'],
+        browserFeatures=browser_features,
         preferredLanguages=['en-US', 'en'], applicationLocale='en-US', fieldTrialTestingConfig=False,
         gnArgsSha256=digest(output / 'args.gn'), apiKeyInfoBarSuppressed=True,
         imeCompatScope='tsf-native-calls;thread-policy-restored;process-policy-preserved',

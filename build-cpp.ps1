@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$OutputPath,
     [string]$BuildRoot,
@@ -88,25 +88,20 @@ $encoding = [System.Text.UTF8Encoding]::new($false)
 [System.IO.File]::WriteAllText((Join-Path $runtime 'edition.json'), ($identity.edition | ConvertTo-Json -Depth 6), $encoding)
 $arguments = @('/nologo','/target:winexe','/platform:x64','/optimize+','/codepage:65001',('/out:' + (Join-Path $output 'V8Trace.exe')),('/win32manifest:' + (Join-Path $PSScriptRoot 'ui\V8Trace.exe.manifest')),'/reference:System.dll','/reference:System.Core.dll','/reference:System.Drawing.dll','/reference:System.Windows.Forms.dll','/reference:System.Web.Extensions.dll')
 $arguments += '/win32icon:' + (Join-Path $PSScriptRoot 'ui\assets\alcohol-v8trace.ico')
-foreach ($name in @('TraceWindow.cs','TraceWindow.Studio.cs','TraceWindow.Causality.cs','TraceWindow.Edition.cs','TraceWindow.Mcp.cs','TraceWindow.Cyber.cs','TraceWindow.Logs.cs','LogStorage.cs','ThemePreferences.cs','McpService.cs','WorkerClient.cs','AssemblyInfo.cs')) { $arguments += Join-Path $PSScriptRoot ('ui\' + $name) }
+foreach ($name in @('TraceWindow.cs','TraceWindow.Studio.cs','TraceWindow.Arsenal.cs','TraceWindow.Causality.cs','TraceWindow.Edition.cs','TraceWindow.Mcp.cs','TraceWindow.Cyber.cs','TraceWindow.Logs.cs','LogStorage.cs','ThemePreferences.cs','McpService.cs','WorkerClient.cs','AssemblyInfo.cs')) { $arguments += Join-Path $PSScriptRoot ('ui\' + $name) }
 & $compiler @arguments
 if ($LASTEXITCODE -ne 0) { throw "UI 编译失败：$LASTEXITCODE" }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ui\V8Trace.exe.config') -Destination $output
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'runtime-cpp\README.md') -Destination (Join-Path $output 'README.md')
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'native\JSCall优化说明.md') -Destination (Join-Path $output 'JSCall优化说明.md')
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'runtime-cpp\JSVMP与缓冲说明.md') -Destination (Join-Path $output 'JSVMP与缓冲说明.md')
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'runtime-cpp\大日志索引说明.md') -Destination (Join-Path $output '大日志索引说明.md')
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'runtime-cpp\原生环境取证说明.md') -Destination (Join-Path $output '原生环境取证说明.md')
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'runtime-cpp\闭包快照说明.md') -Destination (Join-Path $output '闭包快照说明.md')
-foreach ($name in @('网络状态专项说明.md','持续分块说明.md','VM探针与WASM模块说明.md','配置与证据索引说明.md','HTTP首栈与参数DOM插桩说明.md','后台HTTP与常驻Job完整性说明.md','分享副本说明.md')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot ('runtime-cpp\'+$name)) -Destination (Join-Path $output $name) }
-foreach ($name in @('MCP搜索分析说明.md','trace-search来源与适配.md','mcp-client.example.json')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot ('runtime-cpp\'+$name)) -Destination (Join-Path $output $name) }
-foreach ($name in @('README-cheatsheet.md','操作手册.md','编译指令.txt','UI主题与日志管理说明.md')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $output $name) }
+foreach ($name in @('README.md','README-cheatsheet.md','操作手册.md','逆向武器库与反向污点使用说明.md','UI主题与日志管理说明.md','编译指令.txt')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $output $name) }
+foreach ($name in @('MCP搜索分析说明.md','mcp-client.example.json')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot ('runtime-cpp\'+$name)) -Destination (Join-Path $output $name) }
+$docsOut = Join-Path $output 'docs'
+New-Item -ItemType Directory -Path $docsOut -Force | Out-Null
+foreach ($name in @('高级采集通道与过滤指南.md','HTTP因果根链与完整性边界.md','配置索引与分享副本.md','构建绑定与发行规范.md')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot ('docs\'+$name)) -Destination (Join-Path $docsOut $name) }
 $licenses = Join-Path $output 'licenses'
 New-Item -ItemType Directory -Path $licenses -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'editions\community\LICENSE') -Destination (Join-Path $licenses 'v8trace-community-Apache-2.0.txt')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'editions\community\NOTICE') -Destination (Join-Path $licenses 'v8trace-community-NOTICE.txt')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'editions\版本拆分说明.md') -Destination (Join-Path $output '版本拆分说明.md')
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'editions\产物绑定与工作区说明.md') -Destination (Join-Path $output '产物绑定与工作区说明.md')
 if ($Edition -eq 'community') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'editions\community\LICENSE') -Destination (Join-Path $output 'LICENSE')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'editions\community\NOTICE') -Destination (Join-Path $output 'NOTICE')
@@ -118,10 +113,12 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'runtime-cpp\licenses\perfetto.t
 & cmake --install $build --prefix $output --component Runtime --config Release
 if ($LASTEXITCODE -ne 0) { throw 'CMake Runtime 安装或实际依赖许可证复制失败' }
 $readmePath=Join-Path $output 'README.md'
-$readme=[IO.File]::ReadAllText($readmePath,$encoding)
-$editionNotice=if($Edition -eq 'community'){'Community 社区版，Apache-2.0。两种补环境组合、目标 JSCall/Native 完整原值、HTTP 正文和基础搜索/MCP 保留；标注专业版的采集/高级分析不在此内核中。'}else{'Professional 专业版，保留当前全部采集与分析能力；专业独有实现闭源，第三方及共享组件许可见 licenses。'}
-$browserNotice=if($NativeChromePath){'随包包含浏览器；打包身份校验不等于原生运行验收，状态以配套验收回执为准。'}else{'本包为 host-only 开发候选，不包含配套定制 Chromium，不是已完成原生验收的整包。'}
-[IO.File]::WriteAllText($readmePath,('# 版本与产物状态'+"`n`n"+$editionNotice+"`n`n"+$browserNotice+"`n`n请先阅读《版本拆分说明.md》。下列历史功能说明按当前版本能力与真实验收范围使用。`n`n"+$readme),$encoding)
+$readme=[IO.File]::ReadAllText($readmePath,$encoding).Replace('(editions/版本拆分说明.md)','(版本拆分说明.md)').Replace('(runtime-cpp/MCP搜索分析说明.md)','(MCP搜索分析说明.md)')
+$editionDocPath=Join-Path $output '版本拆分说明.md'
+[IO.File]::WriteAllText($editionDocPath,[IO.File]::ReadAllText($editionDocPath,$encoding).Replace('(../编译指令.txt)','(编译指令.txt)').Replace('(../docs/构建绑定与发行规范.md)','(docs/构建绑定与发行规范.md)'),$encoding)
+$editionNotice=if($Edition -eq 'community'){'Community 社区版（Apache-2.0）：完整保留补环境取证、定向 JSCall/Native 原值、HTTP 正文、认证代理本地桥接、原生无 CDP 触发/动作剧本与持久化 Profile/脚本与 WASM 热替换/网络层 v3 自动 CORS Mock 与 POST/WS 帧覆写/选择性 JIT/统一确定性时钟/UA 与 ICU 时区语言一致性/上下文生命周期、全套社区逆向武器库与 16 项隐身自检（含一键分诊/全文检索/高阶加密常量/压缩 gRPC 与二进制协议解码/补环境真值包/纯算自动验真/动静结合 CFF 反混淆/交互式 HTML v2 报告）与 39 工具 C++ MCP；标注专业版的采集/高级分析不在此内核中。'}else{'Professional 专业版：完整保留全部采集、HTTP 因果根链、认证代理本地桥接、原生无 CDP 动作剧本与持久化 Profile/脚本与 WASM 热替换/网络层 v3 自动 CORS Mock 与 POST/WS 帧覆写/选择性 JIT/统一确定性时钟/UA 与 ICU 时区语言一致性/双门控触发/上下文生命周期、全套逆向武器库与 16 项隐身自检（含数据流绑定 JSVMP v4 结构化反编译、跨帧/async-await/i64/BigInt/DataView/ContextSlot/call_indirect/多步长循环折叠反向污点、压缩 gRPC 与二进制协议解码、补环境真值包、纯算自动验真、动静结合 CFF 反混淆与交互式 HTML v2 报告）及 46 工具 C++ MCP；专业独有实现闭源，共享与第三方许可见 licenses。'}
+$browserNotice=if($NativeChromePath){'随包包含配套定制浏览器；打包身份校验不等于原生运行验收，状态以配套验收回执为准。'}else{'本包为 host-only 开发候选，不包含配套定制 Chromium，不是已完成原生验收的整包。'}
+[IO.File]::WriteAllText($readmePath,('# 版本与产物状态'+"`n`n"+$editionNotice+"`n`n"+$browserNotice+"`n`n版本边界详见 [版本拆分说明.md](版本拆分说明.md)。`n`n"+$readme),$encoding)
 if ($NativeChromePath) {
     $source = (Resolve-Path -LiteralPath $NativeChromePath).Path
     $config = Join-Path $build ('package-verification-'+[guid]::NewGuid().ToString('N')+'.json')
@@ -180,7 +177,7 @@ try {
         [ordered]@{ path=$_.FullName.Substring($prefixLen); bytes=$_.Length; sha256=$digest }
     })
 } finally { $sha256Alg.Dispose() }
-$manifest = [ordered]@{ schemaVersion=1; product='V8 Trace Studio'; author='Alcohol'; runtime='cpp'; runtimeVersion='2.0.0'; target='Windows x64'; frontend='WinForms'; nodeRequired=$false; automaticRuntimeFallback=$false; builtAt=[DateTimeOffset]::UtcNow.ToString('o'); codeSigned=$false; files=$files }
+$manifest = [ordered]@{ schemaVersion=1; product='V8 Trace Studio'; author='Alcohol'; runtime='cpp'; runtimeVersion=$identity.version; target='Windows x64'; frontend='WinForms'; nodeRequired=$false; automaticRuntimeFallback=$false; builtAt=[DateTimeOffset]::UtcNow.ToString('o'); codeSigned=$false; files=$files }
 $inputDocument=Get-Content -LiteralPath $inputs -Raw -Encoding UTF8 | ConvertFrom-Json
 $manifest.packageBatchId=$PackageBatchId
 $manifest.uiVersion=(Get-Item -LiteralPath (Join-Path $output 'V8Trace.exe')).VersionInfo.FileVersion
@@ -200,8 +197,8 @@ $manifest.sourceLicense=$identity.edition.sourceLicense
 $manifest.releaseState=if($NativeChromePath){'browser-bundled-unverified'}else{'host-only-browser-pending'}
 $manifest.expectedLayeredCallProtocol='v8trace/call/2'
 $manifest.jsvmpDiscovery=if($Edition -eq 'professional'){'offline-indexed-read-candidates'}else{'professional-only'}
-$manifest.mcp=[ordered]@{runtime='cpp';tools=16;transports=@('stdio','streamable-http');protocolVersions=@('2026-07-28','2025-11-25');defaultBind='127.0.0.1';defaultPort=17881;globalConfigurationModified=$false;referenceCommit='fd8f5c781c69b10fad463d094b727c79c0d24364'}
-$manifest.mcp.tools=if($Edition -eq 'professional'){16}else{11}
+$manifest.mcp=[ordered]@{runtime='cpp';tools=46;transports=@('stdio','streamable-http');protocolVersions=@('2026-07-28','2025-11-25','2025-06-18','2025-03-26');defaultBind='127.0.0.1';defaultPort=17881;globalConfigurationModified=$false;referenceCommit='fd8f5c781c69b10fad463d094b727c79c0d24364'}
+$manifest.mcp.tools=if($Edition -eq 'professional'){46}else{39}
 [System.IO.File]::WriteAllText((Join-Path $output 'package-manifest.json'),($manifest | ConvertTo-Json -Depth 8),$encoding)
 Invoke-V8TraceBuildTool -Tool artifact_binding -Arguments @('check-source','--snapshot',$inputs)
 $sealArgs=@('seal','--package',$output,'--snapshot',$inputs,'--runtime-acceptance',$runtimeAccepted,'--batch',$PackageBatchId,'--compiler',$compiler,'--output',$bindingPath)

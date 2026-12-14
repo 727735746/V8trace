@@ -191,10 +191,35 @@ class Process {
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
+
+// Local loopback forwarding bridge for authenticated HTTP/SOCKS5 proxies
+// (user:pass@host:port) so Chromium receives an unauthenticated loopback URL
+// and plaintext credentials are never persisted to launch.json or options logs.
+std::string redact_proxy_credentials(std::string_view spec);
+class LocalAuthProxy {
+ public:
+  LocalAuthProxy();
+  ~LocalAuthProxy();
+  LocalAuthProxy(const LocalAuthProxy&) = delete;
+  LocalAuthProxy& operator=(const LocalAuthProxy&) = delete;
+  bool start_if_needed(std::string_view proxy_spec);
+  std::string local_proxy_url() const;
+  void stop();
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+struct PointerTrajectoryPoint { int x = 0; int y = 0; uint64_t delay_ms = 0; };
+// Generates a cubic Bezier + Fitts's law S-curve pointer trajectory with
+// micro-overshoot and physiological jitter for anti-bot behavioral realism.
+std::vector<PointerTrajectoryPoint> generate_human_pointer_trajectory(int start_x, int start_y, int end_x, int end_y, uint64_t seed = 0);
 // Windows-only OS-level window/pointer control used by pointerInjection.
 // It never touches CDP or page script: it activates the real browser window,
 // captures the pixels the user sees, and delivers mouse input through SendInput.
-Json pointer_control(uint64_t process_id, std::string_view action, int x, int y, const fs::path& output);
+Json pointer_control(uint64_t process_id, std::string_view action, int x, int y, const fs::path& output,
+                     bool human_trajectory = true, uint64_t hold_ms = 0);
+// Zero-CDP declarative Win32 input step (typeText / keyPress / scroll / navigate / moveClick / pressHold / screenshot / reload).
+Json input_action(uint64_t process_id, const Json& step, const fs::path& screenshot_output = {});
 fs::path executable_path();
 std::vector<std::string> platform_arguments(int argc, char** argv);
 std::string platform_name();
@@ -206,7 +231,7 @@ Json platform_memory_status();
 // its own size. Kept free of platform calls so the downgrade policy can be
 // tested with injected readings instead of the live machine.
 Json fit_native_trace_buffer_kb(uint64_t requested_kb, uint64_t avail_phys, uint64_t avail_page_file, bool measured);
-Json platform_disk_free(const fs::path& directory);void prepare_permissions(const fs::path& executable);
+Json platform_disk_free(const fs::path& directory);void prepare_permissions(const fs::path& executable);void grant_lpac_readonly(const fs::path& file);
 
 class ChunkSpool;
 class Store {
@@ -232,8 +257,6 @@ class Store {
   // Re-point the options snapshot used by gap_diagnostic after a later
   // decision (for example a pre-launch memory re-measurement) changed them.
   void refresh_diagnostic_options(const Json& options) { diagnostic_options_ = options; }
-  uint64_t primary_event_count() const { return primary_events_; }
-  uint64_t detail_event_count() const { return detail_events_; }
   void flush();
   fs::path root;
   std::string capture_id;

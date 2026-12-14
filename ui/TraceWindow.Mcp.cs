@@ -19,30 +19,48 @@ namespace V8Trace {
         bool mcpReady;
 
         Button McpButton(string name, string label, Action action) {
-            var button = new Button { Name = name, Text = label, AutoSize = true };
+            var button = new Button { Name = name, Text = label, AutoSize = true, Height = 30, Padding = new Padding(8, 2, 8, 2), Margin = new Padding(0, 0, 6, 0) };
             button.Click += (sender, args) => { try { action(); } catch (Exception error) { mcpStatus.Text = "操作失败：" + error.Message; } }; return button;
         }
         TabPage BuildMcpTab() {
             var tab = new TabPage("MCP 搜索 / 分析") { Name = "McpTab", BackColor = Color.White };
-            var panel = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(8), ColumnCount = 1, RowCount = 5 };
-            panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 40)); panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 140)); panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 32)); panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 32)); panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            var panel = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14, 10, 14, 10), ColumnCount = 1, RowCount = 5 };
+            panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 42)); panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 166)); panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 42)); panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 30)); panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             panel.Controls.Add(new Label { Dock = DockStyle.Fill, ForeColor = ink, Text = "C++ 原生大日志搜索 + JSCall / Opcode / Native / HTTP 证据查询。\n相对路径按软件目录解析；只读已有日志，不执行日志内容。" }, 0, 0);
-            var fields = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 5, Margin = new Padding(0) };
-            fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 84)); fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 72));
+            var fields = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 5, Margin = new Padding(0, 4, 0, 4) };
+            fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 92)); fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 86));
             var labels = new[] { "日志根目录", "索引目录", "导出目录", "令牌文件", "本地端口" }; Control[] inputs = { mcpSource, mcpIndex, mcpExports, mcpToken, mcpPort };
-            for (int n = 0; n < inputs.Length; ++n) { fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 28)); fields.Controls.Add(new Label { Text = labels[n], TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, n); inputs[n].Dock = DockStyle.Fill; inputs[n].AccessibleName = labels[n]; fields.Controls.Add(inputs[n], 1, n); }
-            fields.Controls.Add(McpButton("McpBrowseSource", "选择…", () => { using (var dialog = new FolderBrowserDialog { Description = "选择允许 MCP 读取的已有日志根目录" }) if (dialog.ShowDialog(this) == DialogResult.OK) mcpSource.Text = DisplayLocalPath(dialog.SelectedPath); }), 2, 0);
-            fields.Controls.Add(McpButton("McpCurrentCapture", "当前包", () => { if (captureDirectory == null) throw new InvalidOperationException("请先载入或保存一个采集包。"); mcpSource.Text = DisplayLocalPath(captureDirectory); }), 2, 1);
-            fields.Controls.Add(McpButton("McpTokenButton", "生成令牌", () => { McpService.Token(ResolveLocalPath(mcpToken.Text)); mcpStatus.Text = "已生成或复用当前用户令牌；现有令牌保持原值。"; }), 2, 3);
+            for (int n = 0; n < inputs.Length; ++n) { fields.RowStyles.Add(new RowStyle(SizeType.Absolute, 32)); fields.Controls.Add(new Label { Text = labels[n], TextAlign = ContentAlignment.MiddleLeft, Dock = DockStyle.Fill }, 0, n); inputs[n].Dock = DockStyle.Fill; inputs[n].Margin = new Padding(0, 3, 6, 3); inputs[n].AccessibleName = labels[n]; fields.Controls.Add(inputs[n], 1, n); }
+            var bSrc = McpButton("McpBrowseSource", "选择…", () => { using (var dialog = new FolderBrowserDialog { Description = "选择允许 MCP 读取的已有日志根目录" }) if (dialog.ShowDialog(this) == DialogResult.OK) mcpSource.Text = DisplayLocalPath(dialog.SelectedPath); }); bSrc.Dock = DockStyle.Fill; bSrc.Margin = new Padding(0, 2, 0, 2); fields.Controls.Add(bSrc, 2, 0);
+            var bCur = McpButton("McpCurrentCapture", "当前包", () => { if (captureDirectory == null) throw new InvalidOperationException("请先载入或保存一个采集包。"); mcpSource.Text = DisplayLocalPath(captureDirectory); }); bCur.Dock = DockStyle.Fill; bCur.Margin = new Padding(0, 2, 0, 2); fields.Controls.Add(bCur, 2, 1);
+            var bTok = McpButton("McpTokenButton", "生成令牌", () => { McpService.Token(ResolveLocalPath(mcpToken.Text)); mcpStatus.Text = "已生成或复用当前用户令牌；现有令牌保持原值。"; }); bTok.Dock = DockStyle.Fill; bTok.Margin = new Padding(0, 2, 0, 2); fields.Controls.Add(bTok, 2, 3);
             mcpPort.ThousandsSeparator = false; panel.Controls.Add(fields, 0, 1);
-            var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0) };
+            var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0), Padding = new Padding(0, 6, 0, 2) };
+            mcpStart.Height = 30; mcpStart.Padding = new Padding(10, 2, 10, 2); mcpStart.Margin = new Padding(0, 0, 6, 0);
+            mcpStop.Height = 30; mcpStop.Padding = new Padding(10, 2, 10, 2); mcpStop.Margin = new Padding(0, 0, 6, 0);
             mcpStart.Click += (sender, args) => { try { StartMcp(); } catch (Exception error) { mcpStatus.Text = "启动失败：" + error.Message; } }; mcpStop.Click += (sender, args) => StopMcp();
             actions.Controls.Add(mcpStart); actions.Controls.Add(mcpStop);
             actions.Controls.Add(McpButton("McpCopyHttp", "复制 HTTP 配置", () => CopyMcpConfiguration("http")));
             actions.Controls.Add(McpButton("McpCopyStdio", "复制 stdio 配置", () => CopyMcpConfiguration("stdio")));
-            actions.Controls.Add(McpButton("McpManualButton", "操作说明", () => { var file = Path.Combine(ApplicationRoot, "MCP搜索分析说明.md"); if (!File.Exists(file)) throw new FileNotFoundException("操作说明文件缺失。"); System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file) { UseShellExecute = true }); }));
-            panel.Controls.Add(actions, 0, 2); panel.Controls.Add(mcpStatus, 0, 3); panel.Controls.Add(mcpConfiguration, 0, 4); tab.Controls.Add(panel);
-            mcpConfiguration.Text = "先选择日志根目录，再启动本地 MCP。\n\n客户端工具：\nopen_file → get_file_status → search_lines / read_lines / export_lines → close_file\n\nv8trace_open_capture → v8trace_query → v8trace_read_evidence\n\n复制配置只生成配置文本，不自动修改全局 MCP 设置。\nstdio 客户端自启独立进程，不需要先启动此 HTTP 服务。"; return tab;
+            actions.Controls.Add(McpButton("McpManualButton", "操作说明", () => {
+                var file = Path.Combine(ApplicationRoot, "MCP搜索分析说明.md");
+                if (!File.Exists(file)) file = Path.Combine(ApplicationRoot, "runtime-cpp", "MCP搜索分析说明.md");
+                if (!File.Exists(file)) throw new FileNotFoundException("操作说明文件缺失：" + file);
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(file) { UseShellExecute = true });
+            }));
+            panel.Controls.Add(actions, 0, 2); mcpStatus.TextAlign = ContentAlignment.MiddleLeft; panel.Controls.Add(mcpStatus, 0, 3);
+            var codeFrame = new FramedCodePanel { Dock = DockStyle.Fill, Padding = new Padding(8, 6, 8, 6) };
+            codeFrame.Controls.Add(mcpConfiguration);
+            panel.Controls.Add(codeFrame, 0, 4); tab.Controls.Add(panel);
+            mcpConfiguration.Text = "先选择日志根目录，再启动本地 MCP（Community 39 工具 / Professional 46 工具）。\n\n" +
+                "1) 大文件行检索（6）：open_file -> get_file_status -> search_lines / read_lines / export_lines -> close_file\n" +
+                "2) 目录与直达发现（6）：v8trace_list_captures / v8trace_list_scripts / v8trace_get_script / v8trace_list_requests / v8trace_list_presets / v8trace_convert_pftrace\n" +
+                "3) 异步采集与录制控制（5）：v8trace_start_capture / v8trace_job_status / v8trace_cancel_job / v8trace_pause_recording / v8trace_resume_recording\n" +
+                "4) 结构化证据（5）：v8trace_open_capture -> v8trace_capture_status -> v8trace_query（支持 FTS5 text） -> v8trace_read_evidence -> v8trace_close_capture\n" +
+                "5) 逆向武器库、闭环采集与验真（社区 17 / 专业 19，全部支持 capture 直达无需先建 SQLite 索引）：v8trace_run_capture / v8trace_stealth_selfcheck（16 项） / v8trace_verify_replay / v8trace_verify_purecalc / v8trace_decode_payload / v8trace_export_env_bundle / v8trace_triage / v8trace_search_scripts / v8trace_extract_crypto / v8trace_preflight / v8trace_deobfuscate / v8trace_diff_env / v8trace_diff_captures / v8trace_export_replay / v8trace_slice_root / v8trace_fingerprint_radar / v8trace_export_html_report [+ 专业版 v8trace_vmp_analyze / v8trace_taint_slice]\n" +
+                "6) HTTP 因果根链（专业 5）：v8trace_causal_roots / root / nodes / checkpoints / v8trace_request_functions\n\n" +
+                "复制配置只生成文本，不修改全局设置；HTTP 预览掩码令牌，剪贴板含完整配置。\n" +
+                "stdio 客户端自启独立进程，不需要先启动本页 HTTP 服务。"; return tab;
         }
         object McpClientConfiguration(string transport, bool maskSecret) {
             var config = new Dictionary<string, object>();

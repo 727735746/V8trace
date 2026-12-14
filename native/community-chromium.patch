@@ -74,6 +74,205 @@
 +}
 +#endif
 --- /dev/null
++++ b/base/trace_event/v8trace-deterministic.h
+@@ -0,0 +1,196 @@
++#ifndef BASE_TRACE_EVENT_V8TRACE_DETERMINISTIC_H_
++#define BASE_TRACE_EVENT_V8TRACE_DETERMINISTIC_H_
++
++#include <atomic>
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/containers/span.h"
++
++namespace v8trace_deterministic {
++
++struct Config {
++  bool enabled = false;
++  uint64_t seed = 0;
++  uint64_t base_epoch_ms = 0;
++  uint64_t step_ms = 1;
++  bool freeze_perf = true;
++};
++
++inline bool ParseUint64(std::string_view sv, uint64_t* out) {
++  if (sv.empty()) return false;
++  uint64_t val = 0;
++  for (char c : sv) {
++    if (c < '0' || c > '9') return false;
++    uint64_t digit = static_cast<uint64_t>(c - '0');
++    if (val > (UINT64_MAX - digit) / 10ULL) return false;
++    val = val * 10ULL + digit;
++  }
++  *out = val;
++  return true;
++}
++
++inline Config LoadConfig() {
++  Config cfg;
++  if (!base::CommandLine::InitializedForCurrentProcess()) return cfg;
++  const auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd || !cmd->HasSwitch("v8-trace-deterministic-seed")) return cfg;
++  const std::string raw = cmd->GetSwitchValueASCII("v8-trace-deterministic-seed");
++  std::string_view spec(raw);
++  std::vector<std::string_view> parts;
++  size_t pos = 0;
++  while (pos <= spec.size()) {
++    size_t sep = spec.find(':', pos);
++    if (sep == std::string_view::npos) {
++      parts.push_back(spec.substr(pos));
++      break;
++    }
++    parts.push_back(spec.substr(pos, sep - pos));
++    pos = sep + 1;
++  }
++  if (parts.size() != 3 && parts.size() != 4) return cfg;
++  uint64_t seed = 0, base_ms = 0, step_ms = 0, freeze_perf = 1;
++  if (!ParseUint64(parts[0], &seed) || !ParseUint64(parts[1], &base_ms) ||
++      !ParseUint64(parts[2], &step_ms)) {
++    return cfg;
++  }
++  if (parts.size() == 4) {
++    if (!ParseUint64(parts[3], &freeze_perf) || freeze_perf > 1) return cfg;
++  }
++  if (base_ms == 0 || step_ms > 60000ULL) return cfg;
++  cfg.enabled = true;
++  cfg.seed = seed;
++  cfg.base_epoch_ms = base_ms;
++  cfg.step_ms = step_ms;
++  cfg.freeze_perf = (freeze_perf != 0);
++  return cfg;
++}
++
++inline const Config& GetConfig() {
++  static const Config config = LoadConfig();
++  return config;
++}
++
++inline uint64_t SplitMix64(uint64_t x) {
++  x += 0x9e3779b97f4a7c15ULL;
++  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++  return x ^ (x >> 31);
++}
++
++inline bool IsEnabled() {
++  return GetConfig().enabled;
++}
++
++inline bool NextPerformanceNow(double* out_ms) {
++  const auto& cfg = GetConfig();
++  if (!cfg.enabled) return false;
++  if (cfg.freeze_perf) {
++    *out_ms = 0.0;
++    return true;
++  }
++  thread_local uint64_t counter = 0;
++  const uint64_t tick = counter++;
++  const double step = cfg.step_ms > 0 ? static_cast<double>(cfg.step_ms) : 0.1;
++  *out_ms = static_cast<double>(tick) * step;
++  return true;
++}
++
++inline double& CurrentTimelineCacheMs() {
++  thread_local double current_ms = 0.0;
++  return current_ms;
++}
++
++inline bool NextAnimationFrameTime(double* out_ms, double* out_legacy_ms) {
++  const auto& cfg = GetConfig();
++  if (!cfg.enabled) return false;
++  double now_ms = 0.0;
++  if (!NextPerformanceNow(&now_ms)) return false;
++  CurrentTimelineCacheMs() = now_ms;
++  if (out_ms) *out_ms = now_ms;
++  if (out_legacy_ms) *out_legacy_ms = static_cast<double>(cfg.base_epoch_ms) + now_ms;
++  return true;
++}
++
++inline bool CurrentTimelineTime(double* out_ms) {
++  const auto& cfg = GetConfig();
++  if (!cfg.enabled) return false;
++  *out_ms = cfg.freeze_perf ? 0.0 : CurrentTimelineCacheMs();
++  return true;
++}
++
++inline bool TimeOrigin(double* out_ms) {
++  const auto& cfg = GetConfig();
++  if (!cfg.enabled) return false;
++  *out_ms = static_cast<double>(cfg.base_epoch_ms);
++  return true;
++}
++
++inline bool EventTimestampFor(const void* event_ptr, double* out_ms) {
++  const auto& cfg = GetConfig();
++  if (!cfg.enabled) return false;
++  if (cfg.freeze_perf) {
++    *out_ms = 0.0;
++    return true;
++  }
++  if (!event_ptr) return NextPerformanceNow(out_ms);
++  const uintptr_t event_id = reinterpret_cast<uintptr_t>(event_ptr);
++  struct Slot { uintptr_t key = 0; double ts = 0.0; };
++  static thread_local Slot cache[64];
++  static thread_local size_t cursor = 0;
++  for (const auto& entry : cache) {
++    if (entry.key == event_id) {
++      *out_ms = entry.ts;
++      return true;
++    }
++  }
++  double now_ms = 0.0;
++  if (!NextPerformanceNow(&now_ms)) return false;
++  cache[cursor & 63u] = Slot{event_id, now_ms};
++  ++cursor;
++  *out_ms = now_ms;
++  return true;
++}
++
++inline bool FillRandomBytes(base::span<uint8_t> out) {
++  const auto& cfg = GetConfig();
++  if (!cfg.enabled) return false;
++  static std::atomic<uint64_t> stream_counter{1};
++  const uint64_t words = (out.size() + 7) / 8;
++  const uint64_t base_seq =
++      stream_counter.fetch_add(words ? words : 1, std::memory_order_relaxed);
++  size_t offset = 0;
++  for (uint64_t w = 0; offset < out.size(); ++w) {
++    uint64_t v = SplitMix64(cfg.seed ^ ((base_seq + w) * 0x9e3779b97f4a7c15ULL));
++    for (int b = 0; b < 8 && offset < out.size(); ++b) {
++      out[offset++] = static_cast<uint8_t>((v >> (b * 8)) & 0xFFu);
++    }
++  }
++  return true;
++}
++
++inline bool RandomUuid(std::string* out_uuid) {
++  const auto& cfg = GetConfig();
++  if (!cfg.enabled) return false;
++  uint8_t bytes[16] = {};
++  FillRandomBytes(base::span<uint8_t>(bytes));
++  bytes[6] = static_cast<uint8_t>((bytes[6] & 0x0Fu) | 0x40u);
++  bytes[8] = static_cast<uint8_t>((bytes[8] & 0x3Fu) | 0x80u);
++  constexpr char kHex[] = "0123456789abcdef";
++  std::string out;
++  out.reserve(36);
++  for (size_t i = 0; i < 16; ++i) {
++    if (i == 4 || i == 6 || i == 8 || i == 10) out.push_back('-');
++    out.push_back(kHex[bytes[i] >> 4]);
++    out.push_back(kHex[bytes[i] & 0x0Fu]);
++  }
++  *out_uuid = std::move(out);
++  return true;
++}
++
++}  // namespace v8trace_deterministic
++
++#endif  // BASE_TRACE_EVENT_V8TRACE_DETERMINISTIC_H_
+--- /dev/null
 +++ b/base/trace_event/v8trace-state-ledger.h
 @@ -0,0 +1,82 @@
 +#ifndef V8_RUNTIME_V8TRACE_CALL_LEDGER_H_
@@ -313,8 +512,8 @@
  std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
 +#if BUILDFLAG(IS_WIN)
 +  auto* language_command_line = base::CommandLine::ForCurrentProcess();
-+  if (language_command_line->GetSwitchValueASCII(switches::kProcessType).empty()) {
-+    language_command_line->RemoveSwitch("lang");
++  if (language_command_line->GetSwitchValueASCII(switches::kProcessType).empty() &&
++      !language_command_line->HasSwitch("lang")) {
 +    language_command_line->AppendSwitchASCII("lang", "en-US");
 +  }
 +#endif
@@ -568,15 +767,53 @@
    TRACE_EVENT_END("toplevel", perfetto::Track::FromPointer(this));
    TRACE_EVENT0("startup", "ChromeBrowserMainParts::PostMainMessageLoopRun");
  #if BUILDFLAG(IS_ANDROID)
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -811,6 +811,10 @@
+ using web_app::ChromeContentBrowserClientIsolatedWebAppsPart;
+ #endif
+ 
++namespace v8trace_recording {
++void MaybeProxyTriggerURLLoaderFactory(network::URLLoaderFactoryBuilder& factory_builder);
++}  // namespace v8trace_recording
++
+ namespace {
+ 
+ const char kAIManagerUserDataKey[] = "ai_manager";
+@@ -6730,6 +6734,8 @@
+ #endif  // BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX) ||
+         // BUILDFLAG(IS_CHROMEOS)
+ 
++  v8trace_recording::MaybeProxyTriggerURLLoaderFactory(factory_builder);
++
+   signin::ProxyingURLLoaderFactory::MaybeProxyRequest(
+       frame, type == URLLoaderFactoryType::kNavigation, request_initiator,
+       isolation_info, factory_builder);
 --- a/chrome/browser/profiles/profile_impl.cc
 +++ b/chrome/browser/profiles/profile_impl.cc
-@@ -1235,6 +1235,11 @@
+@@ -1235,6 +1235,27 @@
      return;
    }
  
 +#if BUILDFLAG(IS_WIN)
-+  prefs_->SetString(language::prefs::kSelectedLanguages, "en-US,en");
-+  prefs_->SetString(language::prefs::kAcceptLanguages, "en-US,en");
++  {
++    std::string v8trace_langs = "en-US,en";
++    if (base::CommandLine::InitializedForCurrentProcess()) {
++      const auto* cmd = base::CommandLine::ForCurrentProcess();
++      if (cmd->HasSwitch("v8-trace-accept-language")) {
++        std::string al = cmd->GetSwitchValueASCII("v8-trace-accept-language");
++        if (!al.empty() && al.size() <= 128) v8trace_langs = std::move(al);
++      } else if (cmd->HasSwitch("lang")) {
++        std::string lg = cmd->GetSwitchValueASCII("lang");
++        if (!lg.empty() && lg.size() <= 32) {
++          size_t dash = lg.find('-');
++          v8trace_langs = dash != std::string::npos ? (lg + "," + lg.substr(0, dash)) : lg;
++        }
++      }
++    }
++    prefs_->SetString(language::prefs::kSelectedLanguages, v8trace_langs);
++    prefs_->SetString(language::prefs::kAcceptLanguages, v8trace_langs);
++  }
 +#endif
 +
  #if BUILDFLAG(IS_CHROMEOS)
@@ -613,23 +850,389 @@
      PrefService* local_state = g_browser_process->local_state();
 --- /dev/null
 +++ b/chrome/browser/v8trace-recording-browser.h
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,457 @@
 +#ifndef CHROME_BROWSER_V8TRACE_RECORDING_BROWSER_H_
 +#define CHROME_BROWSER_V8TRACE_RECORDING_BROWSER_H_
++#include <cstdint>
 +#include <memory>
++#include <set>
++#include <string>
++#include <string_view>
 +#include <vector>
++#include "base/command_line.h"
++#include "base/functional/bind.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_util.h"
 +#include "chrome/browser/v8trace-recording-control.h"
 +#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
 +#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
 +#include "chrome/browser/ui/tabs/tab_strip_model.h"
 +#include "content/public/browser/browser_context.h"
++#include "content/public/browser/browser_thread.h"
++#include "content/public/browser/cookie_access_details.h"
++#include "content/public/browser/global_request_id.h"
 +#include "content/public/browser/navigation_controller.h"
 +#include "content/public/browser/navigation_handle.h"
 +#include "content/public/browser/storage_partition.h"
 +#include "content/public/browser/web_contents.h"
 +#include "content/public/browser/web_contents_observer.h"
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++#include "mojo/public/cpp/bindings/pending_remote.h"
++#include "mojo/public/cpp/bindings/remote.h"
++#include "mojo/public/cpp/bindings/self_owned_receiver.h"
++#include "net/http/http_request_headers.h"
++#include "net/http/http_response_headers.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/self_deleting_url_loader_factory.h"
++#include "services/network/public/cpp/url_loader_factory_builder.h"
++#include "services/network/public/mojom/early_hints.mojom.h"
++#include "services/network/public/mojom/fetch_api.mojom-shared.h"
++#include "services/network/public/mojom/url_loader.mojom.h"
++#include "services/network/public/mojom/url_loader_factory.mojom.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
++#include "third_party/blink/public/mojom/loader/resource_load_info.mojom.h"
 +
 +namespace v8trace_recording {
++
++inline bool IsScriptDestination(network::mojom::RequestDestination dest) {
++  return dest == network::mojom::RequestDestination::kScript ||
++         dest == network::mojom::RequestDestination::kWorker ||
++         dest == network::mojom::RequestDestination::kSharedWorker ||
++         dest == network::mojom::RequestDestination::kServiceWorker;
++}
++
++inline void ParseCookieHeaderNames(std::string_view value,
++                                   std::vector<std::string>* out) {
++  size_t pos = 0;
++  while (pos < value.size()) {
++    size_t semi = value.find(';', pos);
++    std::string_view part =
++        semi == std::string_view::npos ? value.substr(pos) : value.substr(pos, semi - pos);
++    size_t eq = part.find('=');
++    if (eq != std::string_view::npos) {
++      std::string_view name = base::TrimWhitespaceASCII(part.substr(0, eq), base::TRIM_ALL);
++      if (!name.empty()) out->emplace_back(name);
++    }
++    if (semi == std::string_view::npos) break;
++    pos = semi + 1;
++  }
++}
++
++inline void ParseSetCookieName(std::string_view value,
++                               std::vector<std::string>* out) {
++  size_t eq = value.find('=');
++  if (eq == std::string_view::npos) return;
++  std::string_view name = base::TrimWhitespaceASCII(value.substr(0, eq), base::TRIM_ALL);
++  if (!name.empty()) out->emplace_back(name);
++}
++
++inline void DispatchTriggerObservation(TriggerObservation obs) {
++  if (!Controller::Get().HasActiveTriggers()) return;
++  if (content::BrowserThread::CurrentlyOn(content::BrowserThread::UI)) {
++    Controller::Get().ObserveTriggerEvent(obs);
++  } else {
++    content::GetUIThreadTaskRunner({})->PostTask(
++        FROM_HERE,
++        base::BindOnce([](TriggerObservation o) {
++          Controller::Get().ObserveTriggerEvent(o);
++        }, std::move(obs)));
++  }
++}
++
++class TriggerClientProxy final : public network::mojom::URLLoaderClient {
++ public:
++  TriggerClientProxy(std::string url, std::string request_key, bool is_script,
++                     std::vector<std::string> req_headers_lower,
++                     std::vector<std::string> req_cookies,
++                     mojo::PendingRemote<network::mojom::URLLoaderClient> target)
++      : url_(std::move(url)),
++        request_key_(std::move(request_key)),
++        is_script_(is_script),
++        req_headers_lower_(std::move(req_headers_lower)),
++        req_cookies_(std::move(req_cookies)),
++        target_client_(std::move(target)) {}
++  ~TriggerClientProxy() override = default;
++
++  void OnReceiveEarlyHints(network::mojom::EarlyHintsPtr early_hints) override {
++    target_client_->OnReceiveEarlyHints(std::move(early_hints));
++  }
++  void OnReceiveResponse(
++      network::mojom::URLResponseHeadPtr head,
++      mojo::ScopedDataPipeConsumerHandle body,
++      std::optional<mojo_base::BigBuffer> cached_metadata) override {
++    ObserveHeaders("response", head.get());
++    target_client_->OnReceiveResponse(std::move(head), std::move(body),
++                                      std::move(cached_metadata));
++  }
++  void OnReceiveRedirect(const net::RedirectInfo& redirect_info,
++                         network::mojom::URLResponseHeadPtr head) override {
++    ObserveHeaders("redirect", head.get());
++    url_ = redirect_info.new_url.spec();
++    target_client_->OnReceiveRedirect(redirect_info, std::move(head));
++  }
++  void OnUploadProgress(int64_t current_position, int64_t total_size,
++                        OnUploadProgressCallback callback) override {
++    target_client_->OnUploadProgress(current_position, total_size,
++                                     std::move(callback));
++  }
++  void OnTransferSizeUpdated(int32_t transfer_size_diff) override {
++    target_client_->OnTransferSizeUpdated(transfer_size_diff);
++  }
++  void OnComplete(const network::URLLoaderCompletionStatus& status) override {
++    target_client_->OnComplete(status);
++  }
++
++ private:
++  void ObserveHeaders(const char* source,
++                      const network::mojom::URLResponseHead* head) {
++    if (!Controller::Get().HasActiveTriggers()) return;
++    TriggerObservation obs;
++    obs.source = source;
++    obs.request_key = request_key_;
++    obs.url = url_;
++    obs.is_script = is_script_;
++    obs.header_names_lower = req_headers_lower_;
++    obs.cookie_names = req_cookies_;
++    if (head && head->headers) {
++      obs.status_code = head->headers->response_code();
++      size_t iter = 0;
++      std::string name, value;
++      while (head->headers->EnumerateHeaderLines(&iter, &name, &value)) {
++        std::string lower_name = base::ToLowerASCII(name);
++        if (lower_name == "set-cookie") {
++          ParseSetCookieName(value, &obs.cookie_names);
++        }
++        obs.header_names_lower.push_back(std::move(lower_name));
++      }
++    }
++    DispatchTriggerObservation(std::move(obs));
++  }
++
++  std::string url_;
++  std::string request_key_;
++  bool is_script_ = false;
++  std::vector<std::string> req_headers_lower_;
++  std::vector<std::string> req_cookies_;
++  mojo::Remote<network::mojom::URLLoaderClient> target_client_;
++};
++
++class TriggerURLLoaderFactory final : public network::SelfDeletingURLLoaderFactory {
++ public:
++  TriggerURLLoaderFactory(
++      mojo::PendingReceiver<network::mojom::URLLoaderFactory> loader_receiver,
++      mojo::PendingRemote<network::mojom::URLLoaderFactory> target_factory_remote,
++      base::SelfDeletingPassKey pass_key)
++      : network::SelfDeletingURLLoaderFactory(std::move(loader_receiver), pass_key) {
++    target_factory_.Bind(std::move(target_factory_remote));
++    target_factory_.set_disconnect_handler(
++        base::BindOnce(&TriggerURLLoaderFactory::OnTargetFactoryError,
++                       base::Unretained(this)));
++  }
++  TriggerURLLoaderFactory(const TriggerURLLoaderFactory&) = delete;
++  TriggerURLLoaderFactory& operator=(const TriggerURLLoaderFactory&) = delete;
++
++  void CreateLoaderAndStart(
++      mojo::PendingReceiver<network::mojom::URLLoader> loader_receiver,
++      int32_t request_id,
++      uint32_t options,
++      const network::ResourceRequest& request,
++      mojo::PendingRemote<network::mojom::URLLoaderClient> client,
++      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) override {
++    if (!Controller::Get().HasActiveTriggers()) {
++      target_factory_->CreateLoaderAndStart(std::move(loader_receiver), request_id,
++                                            options, request, std::move(client),
++                                            traffic_annotation);
++      return;
++    }
++    std::string url = request.url.spec();
++    std::string req_key =
++        "req:" + base::NumberToString(reinterpret_cast<uintptr_t>(this)) + ":" +
++        base::NumberToString(request_id);
++    bool is_script = IsScriptDestination(request.destination);
++    std::vector<std::string> headers_lower;
++    std::vector<std::string> cookies;
++    auto collect = [&](const net::HttpRequestHeaders& map) {
++      for (net::HttpRequestHeaders::Iterator it(map); it.GetNext();) {
++        std::string lower_name = base::ToLowerASCII(it.name());
++        if (lower_name == "cookie") {
++          ParseCookieHeaderNames(it.value(), &cookies);
++        }
++        headers_lower.push_back(std::move(lower_name));
++      }
++    };
++    collect(request.headers);
++    collect(request.cors_exempt_headers);
++
++    TriggerObservation req_obs;
++    req_obs.source = "request";
++    req_obs.request_key = req_key;
++    req_obs.url = url;
++    req_obs.is_script = is_script;
++    req_obs.header_names_lower = headers_lower;
++    req_obs.cookie_names = cookies;
++    DispatchTriggerObservation(std::move(req_obs));
++
++    mojo::PendingRemote<network::mojom::URLLoaderClient> proxy_remote;
++    mojo::MakeSelfOwnedReceiver(
++        std::make_unique<TriggerClientProxy>(
++            std::move(url), std::move(req_key), is_script,
++            std::move(headers_lower), std::move(cookies), std::move(client)),
++        proxy_remote.InitWithNewPipeAndPassReceiver());
++    target_factory_->CreateLoaderAndStart(std::move(loader_receiver), request_id,
++                                          options, request, std::move(proxy_remote),
++                                          traffic_annotation);
++  }
++
++ private:
++  ~TriggerURLLoaderFactory() override = default;
++  void OnTargetFactoryError() { DisconnectReceiversAndDestroy(); }
++  mojo::Remote<network::mojom::URLLoaderFactory> target_factory_;
++};
++
++void MaybeProxyTriggerURLLoaderFactory(
++    network::URLLoaderFactoryBuilder& factory_builder) {
++  if (!base::CommandLine::InitializedForCurrentProcess()) return;
++  const auto* cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd || !cmd->HasSwitch("v8-trace-native-triggers")) return;
++  auto [receiver, remote] = factory_builder.Append();
++  base::MakeSelfDeleting<TriggerURLLoaderFactory>(std::move(receiver),
++                                                  std::move(remote));
++}
++
++class TriggerWebContentsObserver;
++inline std::set<TriggerWebContentsObserver*>& ActiveTriggerObservers() {
++  static base::NoDestructor<std::set<TriggerWebContentsObserver*>> observers;
++  return *observers;
++}
++inline std::set<uintptr_t>& ObservedTriggerWebContents() {
++  static base::NoDestructor<std::set<uintptr_t>> contents;
++  return *contents;
++}
++
++class TriggerWebContentsObserver final : public content::WebContentsObserver {
++ public:
++  explicit TriggerWebContentsObserver(content::WebContents* contents)
++      : content::WebContentsObserver(contents),
++        tracked_key_(reinterpret_cast<uintptr_t>(contents)) {
++    ActiveTriggerObservers().insert(this);
++    ObservedTriggerWebContents().insert(tracked_key_);
++  }
++  ~TriggerWebContentsObserver() override {
++    ActiveTriggerObservers().erase(this);
++    ObservedTriggerWebContents().erase(tracked_key_);
++  }
++
++  void DidFinishNavigation(content::NavigationHandle* navigation) override {
++    if (!Controller::Get().HasActiveTriggers() || !navigation) return;
++    TriggerObservation obs;
++    obs.source = "navigation";
++    obs.request_key = "nav:" + base::NumberToString(navigation->GetNavigationId());
++    obs.url = navigation->GetURL().spec();
++    for (net::HttpRequestHeaders::Iterator it(navigation->GetRequestHeaders());
++         it.GetNext();) {
++      std::string lower_name = base::ToLowerASCII(it.name());
++      if (lower_name == "cookie") ParseCookieHeaderNames(it.value(), &obs.cookie_names);
++      obs.header_names_lower.push_back(std::move(lower_name));
++    }
++    if (const auto* headers = navigation->GetResponseHeaders()) {
++      obs.status_code = headers->response_code();
++      size_t iter = 0;
++      std::string name, value;
++      while (headers->EnumerateHeaderLines(&iter, &name, &value)) {
++        std::string lower_name = base::ToLowerASCII(name);
++        if (lower_name == "set-cookie") ParseSetCookieName(value, &obs.cookie_names);
++        obs.header_names_lower.push_back(std::move(lower_name));
++      }
++    }
++    Controller::Get().ObserveTriggerEvent(obs);
++  }
++
++  void ResourceLoadComplete(
++      content::RenderFrameHost*,
++      const content::GlobalRequestID&,
++      const blink::mojom::ResourceLoadInfo& info) override {
++    if (!Controller::Get().HasActiveTriggers()) return;
++    TriggerObservation obs;
++    obs.source = "resource";
++    obs.url = info.final_url.is_valid() ? info.final_url.spec() : info.original_url.spec();
++    obs.is_script = IsScriptDestination(info.request_destination);
++    obs.status_code = info.http_status_code;
++    Controller::Get().ObserveTriggerEvent(obs);
++  }
++
++  void DidLoadResourceFromMemoryCache(
++      content::RenderFrameHost*,
++      const GURL& url,
++      const std::string&,
++      network::mojom::RequestDestination request_destination) override {
++    if (!Controller::Get().HasActiveTriggers()) return;
++    TriggerObservation obs;
++    obs.source = "memory-cache";
++    obs.url = url.spec();
++    obs.is_script = IsScriptDestination(request_destination);
++    obs.status_code = 200;
++    Controller::Get().ObserveTriggerEvent(obs);
++  }
++
++  void OnCookiesAccessed(content::RenderFrameHost*,
++                         const content::CookieAccessDetails& details) override {
++    HandleCookieAccess(details);
++  }
++  void OnCookiesAccessed(content::NavigationHandle*,
++                         const content::CookieAccessDetails& details) override {
++    HandleCookieAccess(details);
++  }
++
++  void WebContentsDestroyed() override {
++    Observe(nullptr);
++    delete this;
++  }
++
++ private:
++  void HandleCookieAccess(const content::CookieAccessDetails& details) {
++    if (!Controller::Get().HasActiveTriggers()) return;
++    TriggerObservation obs;
++    obs.source = "cookie";
++    obs.url = details.url.spec();
++    for (const auto& entry : details.cookie_access_result_list) {
++      obs.cookie_names.push_back(entry.cookie.Name());
++    }
++    if (!obs.cookie_names.empty()) {
++      Controller::Get().ObserveTriggerEvent(obs);
++    }
++  }
++
++  uintptr_t tracked_key_;
++};
++
++inline void SyncTriggerObservers() {
++  auto* collection = GlobalBrowserCollection::GetInstance();
++  if (!collection) return;
++  collection->ForEach([](BrowserWindowInterface* browser) {
++    if (auto* tabs = browser->GetTabStripModel()) {
++      for (int index = 0; index < tabs->count(); ++index) {
++        if (auto* contents = tabs->GetWebContentsAt(index)) {
++          const uintptr_t key = reinterpret_cast<uintptr_t>(contents);
++          if (ObservedTriggerWebContents().find(key) ==
++              ObservedTriggerWebContents().end()) {
++            new TriggerWebContentsObserver(contents);
++          }
++        }
++      }
++    }
++    return true;
++  });
++}
++
++inline void DetachTriggerObservers() {
++  std::vector<TriggerWebContentsObserver*> list(
++      ActiveTriggerObservers().begin(), ActiveTriggerObservers().end());
++  for (auto* observer : list) {
++    delete observer;
++  }
++}
++
 +inline content::WebContents* Contents() {
 +  content::WebContents* found = nullptr;
 +  auto* collection = GlobalBrowserCollection::GetInstance();
@@ -707,13 +1310,18 @@
 +#endif
 --- /dev/null
 +++ b/chrome/browser/v8trace-recording-control.h
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,698 @@
 +#ifndef CHROME_BROWSER_V8TRACE_RECORDING_CONTROL_H_
 +#define CHROME_BROWSER_V8TRACE_RECORDING_CONTROL_H_
 +
++#include <algorithm>
++#include <atomic>
++#include <deque>
 +#include <limits>
 +#include <optional>
 +#include <string>
++#include <string_view>
++#include <vector>
 +#include "base/command_line.h"
 +#include "base/files/file.h"
 +#include "base/files/file_util.h"
@@ -726,6 +1334,7 @@
 +#include "base/process/process_handle.h"
 +#include "base/run_loop.h"
 +#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
 +#include "base/task/sequenced_task_runner.h"
 +#include "base/task/thread_pool.h"
 +#include "base/threading/platform_thread.h"
@@ -744,9 +1353,176 @@
 +#endif
 +
 +namespace v8trace_recording {
++
++struct TriggerRule {
++  bool active = false;
++  std::string url_pattern;
++  std::string header_name_raw;
++  std::string header_name_lower;
++  std::string script_pattern;
++  std::string cookie_name;
++  std::vector<int> status_codes;
++  uint64_t timeout_ms = 0;
++};
++
++struct TriggerObservation {
++  std::string source;  // "request", "response", "redirect", "cookie", "script"
++  std::string request_key;  // e.g. "req:123" or "nav:456" for exact per-request correlation
++  std::string url;
++  bool is_script = false;
++  int status_code = 0;
++  std::vector<std::string> header_names_lower;
++  std::vector<std::string> cookie_names;
++};
++
++inline bool TriggerGlobMatch(std::string_view text, std::string_view pattern) {
++  size_t ti = 0, pi = 0, star_pi = std::string_view::npos, star_ti = 0;
++  while (ti < text.size()) {
++    if (pi < pattern.size() && pattern[pi] == '*') {
++      star_pi = pi++;
++      star_ti = ti;
++    } else if (pi < pattern.size() &&
++               (pattern[pi] == '?' || pattern[pi] == text[ti])) {
++      ++ti;
++      ++pi;
++    } else if (star_pi != std::string_view::npos) {
++      pi = star_pi + 1;
++      ti = ++star_ti;
++    } else {
++      return false;
++    }
++  }
++  while (pi < pattern.size() && pattern[pi] == '*') ++pi;
++  return pi == pattern.size();
++}
++
++inline bool TriggerMatchPattern(std::string_view text, std::string_view pattern) {
++  if (pattern.empty()) return true;
++  if (pattern == "*") return true;
++  if (text.empty()) return false;
++  if (pattern.find('*') != std::string_view::npos ||
++      pattern.find('?') != std::string_view::npos) {
++    return TriggerGlobMatch(text, pattern);
++  }
++  return text.find(pattern) != std::string_view::npos;
++}
++
++inline bool ParseTriggerRule(const base::DictValue* dict, bool is_start,
++                             TriggerRule* out) {
++  if (!dict) return false;
++  TriggerRule rule;
++  bool has_predicate = false;
++  if (const auto* s = dict->FindString("urlPattern"); s && !s->empty()) {
++    rule.url_pattern = *s;
++    has_predicate = true;
++  }
++  if (const auto* s = dict->FindString("headerName"); s && !s->empty()) {
++    rule.header_name_raw = *s;
++    rule.header_name_lower = base::ToLowerASCII(*s);
++    has_predicate = true;
++  }
++  if (const auto* s = dict->FindString("scriptPattern"); s && !s->empty()) {
++    rule.script_pattern = *s;
++    has_predicate = true;
++  }
++  if (const auto* s = dict->FindString("cookieName"); s && !s->empty()) {
++    rule.cookie_name = *s;
++    has_predicate = true;
++  }
++  if (const auto* list = dict->FindList("statusCodes")) {
++    for (const auto& item : *list) {
++      if (item.is_int()) {
++        int code = item.GetInt();
++        if (code >= 100 && code <= 599) rule.status_codes.push_back(code);
++      } else if (item.is_double()) {
++        int code = static_cast<int>(item.GetDouble());
++        if (code >= 100 && code <= 599) rule.status_codes.push_back(code);
++      }
++    }
++    if (!rule.status_codes.empty()) has_predicate = true;
++  }
++  if (!has_predicate) return false;
++  if (is_start) {
++    double v = dict->FindDouble("preRollTimeoutMs").value_or(60000.0);
++    rule.timeout_ms = v >= 1000.0 && v <= 600000.0 ? static_cast<uint64_t>(v) : 60000ULL;
++  } else {
++    double v = dict->FindDouble("postTriggerMs").value_or(2000.0);
++    rule.timeout_ms = v >= 100.0 && v <= 120000.0 ? static_cast<uint64_t>(v) : 2000ULL;
++  }
++  rule.active = true;
++  *out = std::move(rule);
++  return true;
++}
++
++inline bool EvaluateTriggerRule(const TriggerRule& rule,
++                                const TriggerObservation& obs,
++                                const char* gate,
++                                base::DictValue* receipt_out) {
++  if (!rule.active) return false;
++  if (!rule.url_pattern.empty() && !TriggerMatchPattern(obs.url, rule.url_pattern)) {
++    return false;
++  }
++  if (!rule.script_pattern.empty() &&
++      (!obs.is_script || !TriggerMatchPattern(obs.url, rule.script_pattern))) {
++    return false;
++  }
++  if (!rule.status_codes.empty()) {
++    if (obs.status_code <= 0 ||
++        std::find(rule.status_codes.begin(), rule.status_codes.end(),
++                  obs.status_code) == rule.status_codes.end()) {
++      return false;
++    }
++  }
++  if (!rule.header_name_lower.empty()) {
++    bool found_header = false;
++    for (const auto& h : obs.header_names_lower) {
++      if (h == rule.header_name_lower) {
++        found_header = true;
++        break;
++      }
++    }
++    if (!found_header) return false;
++  }
++  if (!rule.cookie_name.empty()) {
++    bool found_cookie = false;
++    for (const auto& c : obs.cookie_names) {
++      if (c == rule.cookie_name) {
++        found_cookie = true;
++        break;
++      }
++    }
++    if (!found_cookie) return false;
++  }
++  if (receipt_out) {
++    base::DictValue r;
++    r.Set("protocol", "v8trace/trigger/2");
++    r.Set("gate", gate);
++    r.Set("observer", "browser-native");
++    r.Set("source", obs.source);
++    r.Set("matchedAtMs", base::NumberToString(base::Time::Now().InMillisecondsSinceUnixEpoch()));
++    r.Set("url", obs.url);
++    r.Set("isScript", obs.is_script);
++    if (obs.status_code > 0) r.Set("statusCode", obs.status_code);
++    if (!rule.url_pattern.empty()) r.Set("urlPattern", rule.url_pattern);
++    if (!rule.header_name_raw.empty()) r.Set("headerName", rule.header_name_raw);
++    if (!rule.script_pattern.empty()) r.Set("scriptPattern", rule.script_pattern);
++    if (!rule.cookie_name.empty()) r.Set("cookieName", rule.cookie_name);
++    if (std::string_view(gate) == "stop") {
++      r.Set("postTriggerMs", static_cast<double>(rule.timeout_ms));
++    } else {
++      r.Set("preRollTimeoutMs", static_cast<double>(rule.timeout_ms));
++    }
++    *receipt_out = std::move(r);
++  }
++  return true;
++}
++
 +network::mojom::NetworkContext* GetNetworkContext();
 +bool Navigate(const GURL& url);
 +bool DrainHttp(base::OnceCallback<void(bool)> done);
++void SyncTriggerObservers();
++void DetachTriggerObservers();
++
 +class Controller {
 + public:
 +  static Controller& Get() { static base::NoDestructor<Controller> instance; return *instance; }
@@ -763,6 +1539,9 @@
 +  void Shutdown() {
 +    if (!started_ || state_ == "finished" || state_ == "error") return;
 +    shutting_down_ = true; timer_.Stop();
++    start_preroll_timer_.Stop(); stop_post_timer_.Stop();
++    triggers_active_.store(false, std::memory_order_release);
++    DetachTriggerObservers();
 +    base::RunLoop loop(base::RunLoop::Type::kNestableTasksAllowed);
 +    finished_ = loop.QuitClosure();
 +    base::OneShotTimer deadline;
@@ -770,8 +1549,136 @@
 +    if (!busy_) Finish();
 +    loop.Run();
 +  }
++  bool HasActiveTriggers() const {
++    return triggers_active_.load(std::memory_order_acquire);
++  }
++  void ObserveTriggerEvent(const TriggerObservation& raw_obs) {
++    if (!started_ || shutting_down_ || state_ == "finished" || state_ == "error") return;
++    TriggerObservation merged = raw_obs;
++    const base::TimeTicks now = base::TimeTicks::Now();
++    auto merge_into = [](TriggerObservation& dst, const TriggerObservation& src) {
++      if (src.is_script) dst.is_script = true;
++      if (src.status_code > 0) dst.status_code = src.status_code;
++      if (!src.url.empty() && dst.url.empty()) dst.url = src.url;
++      if (!src.source.empty() && dst.source != src.source) {
++        if (dst.source.find(src.source) == std::string::npos) {
++          if (!dst.source.empty()) dst.source.push_back('+');
++          dst.source += src.source;
++        }
++      }
++      for (const auto& h : src.header_names_lower) {
++        if (std::find(dst.header_names_lower.begin(), dst.header_names_lower.end(), h) ==
++            dst.header_names_lower.end()) {
++          dst.header_names_lower.push_back(h);
++        }
++      }
++      for (const auto& c : src.cookie_names) {
++        if (std::find(dst.cookie_names.begin(), dst.cookie_names.end(), c) ==
++            dst.cookie_names.end()) {
++          dst.cookie_names.push_back(c);
++        }
++      }
++    };
++    if (!raw_obs.request_key.empty() || !raw_obs.url.empty()) {
++      auto target = recent_trigger_obs_.end();
++      if (!raw_obs.request_key.empty()) {
++        for (auto it = recent_trigger_obs_.rbegin(); it != recent_trigger_obs_.rend(); ++it) {
++          if (it->obs.request_key == raw_obs.request_key &&
++              (now - it->updated_at) <= base::Seconds(15)) {
++            target = std::prev(it.base());
++            break;
++          }
++        }
++        // If a cookie event arrived slightly earlier for this URL without a request_key, attach it.
++        if (target == recent_trigger_obs_.end() && !raw_obs.url.empty()) {
++          for (auto it = recent_trigger_obs_.rbegin(); it != recent_trigger_obs_.rend(); ++it) {
++            if (it->obs.request_key.empty() && it->obs.url == raw_obs.url &&
++                (now - it->updated_at) <= base::Seconds(5)) {
++              target = std::prev(it.base());
++              target->obs.request_key = raw_obs.request_key;
++              break;
++            }
++          }
++        }
++      } else {
++        // Cookie/memory-cache/resource event without request_key: attach to newest matching URL within 5s.
++        for (auto it = recent_trigger_obs_.rbegin(); it != recent_trigger_obs_.rend(); ++it) {
++          if (it->obs.url == raw_obs.url && (now - it->updated_at) <= base::Seconds(5)) {
++            target = std::prev(it.base());
++            break;
++          }
++        }
++      }
++      if (target == recent_trigger_obs_.end()) {
++        while (recent_trigger_obs_.size() >= 512u) {
++          recent_trigger_obs_.pop_front();
++        }
++        RecentTriggerEntry entry;
++        entry.obs = raw_obs;
++        entry.updated_at = now;
++        recent_trigger_obs_.push_back(std::move(entry));
++        merged = recent_trigger_obs_.back().obs;
++      } else {
++        merge_into(target->obs, raw_obs);
++        target->updated_at = now;
++        RecentTriggerEntry promoted = std::move(*target);
++        recent_trigger_obs_.erase(target);
++        recent_trigger_obs_.push_back(std::move(promoted));
++        merged = recent_trigger_obs_.back().obs;
++      }
++    }
++    const TriggerObservation& obs = merged;
++    if (start_trigger_.active && !start_trigger_matched_ && !start_trigger_timed_out_ && paused_) {
++      base::DictValue receipt;
++      if (EvaluateTriggerRule(start_trigger_, obs, "start", &receipt)) {
++        start_trigger_matched_ = true;
++        start_preroll_timer_.Stop();
++        start_trigger_receipt_ = std::move(receipt);
++        UpdateTriggersActiveFlag();
++        if (busy_) {
++          pending_auto_begin_ = true;
++        } else {
++          Begin();
++        }
++        return;
++      }
++    }
++    if (stop_trigger_.active && !stop_trigger_matched_ && !paused_) {
++      base::DictValue receipt;
++      if (EvaluateTriggerRule(stop_trigger_, obs, "stop", &receipt)) {
++        stop_trigger_matched_ = true;
++        stop_trigger_receipt_ = std::move(receipt);
++        UpdateTriggersActiveFlag();
++        stop_post_timer_.Start(FROM_HERE, base::Milliseconds(stop_trigger_.timeout_ms),
++                               base::BindOnce(&Controller::OnStopTriggerReady, base::Unretained(this)));
++        RequestStatusRefresh();
++      }
++    }
++  }
 + private:
 +  static constexpr char kProtocol[] = "v8trace/recording/1";
++  void UpdateTriggersActiveFlag() {
++    const bool need_start = start_trigger_.active && !start_trigger_matched_ && !start_trigger_timed_out_;
++    const bool need_stop = stop_trigger_.active && !stop_trigger_matched_;
++    triggers_active_.store(need_start || need_stop, std::memory_order_release);
++  }
++  void OnStartTriggerTimeout() {
++    if (start_trigger_matched_ || start_trigger_timed_out_ || !paused_ || state_ == "finished" || state_ == "error") return;
++    start_trigger_timed_out_ = true;
++    UpdateTriggersActiveFlag();
++    RequestStatusRefresh();
++  }
++  void OnStopTriggerReady() {
++    if (stop_trigger_ready_ || state_ == "finished" || state_ == "error") return;
++    stop_trigger_ready_ = true;
++    RequestStatusRefresh();
++  }
++  void RequestStatusRefresh() {
++    if (state_ == "finished" || state_ == "error") return;
++    if (busy_) { pending_status_refresh_ = true; return; }
++    busy_ = true;
++    WriteStatus(base::BindOnce(&Controller::Written, base::Unretained(this)));
++  }
 +  static std::optional<base::DictValue> Read(const base::FilePath& file) {
 +    std::string bytes;
 +    if (file.ReferencesParent()) { base::DictValue error; error.Set("readError", true); return error; }
@@ -828,22 +1735,42 @@
 +    http_drain_ = config->FindBool("httpDrain").value_or(false);
 +    startup_trace_handoff_ = config->FindBool("startupTraceHandoff").value_or(false);
 +    if (http_drain_ && !netlog_enabled_) { Fail("HTTP drain requires its native network witness"); return; }
++    ParseTriggerRule(config->FindDict("startTrigger"), true, &start_trigger_);
++    ParseTriggerRule(config->FindDict("stopTrigger"), false, &stop_trigger_);
++    UpdateTriggersActiveFlag();
 +    if (!base::JSONWriter::Write(*tracing, &trace_config_)) { Fail("Recording trace configuration encoding failed"); return; }
 +    busy_ = false; waiting_for_browser_ = true; browser_deadline_ = base::TimeTicks::Now() + base::Seconds(30);
 +    timer_.Start(FROM_HERE, base::Milliseconds(100), base::BindRepeating(&Controller::Poll, base::Unretained(this))); Poll();
 +  }
 +  void Poll() {
-+    if (busy_ || state_ == "finished" || state_ == "error") return;
++    if (state_ == "finished" || state_ == "error") return;
++    if (HasActiveTriggers()) SyncTriggerObservers();
++    if (busy_) return;
 +    if (shutting_down_) { Finish(); return; }
 +    if (waiting_for_browser_) {
 +      auto* network = GetNetworkContext();
 +      if (!network) { if (base::TimeTicks::Now() > browser_deadline_) Fail("Initial browser tab unavailable"); return; }
 +      waiting_for_browser_ = false;
++      if (HasActiveTriggers()) SyncTriggerObservers();
 +      if (netlog_enabled_) {
 +        network->CreateNetLogExporter(netlog_.BindNewPipeAndPassReceiver());
 +        netlog_.set_disconnect_handler(base::BindOnce(&Controller::Fail, base::Unretained(this), "Recording NetLog exporter disconnected"));
 +      }
++      if (start_trigger_.active && paused_) {
++        start_preroll_timer_.Start(FROM_HERE, base::Milliseconds(start_trigger_.timeout_ms),
++                                   base::BindOnce(&Controller::OnStartTriggerTimeout, base::Unretained(this)));
++      }
 +      if (paused_) Stable(); else Begin();
++      return;
++    }
++    if (pending_auto_begin_ && paused_ && state_ == "paused") {
++      pending_auto_begin_ = false;
++      Begin();
++      return;
++    }
++    if (pending_status_refresh_) {
++      pending_status_refresh_ = false;
++      RequestStatusRefresh();
 +      return;
 +    }
 +    if (sequence_ == std::numeric_limits<uint64_t>::max()) { Fail("Recording sequence exhausted"); return; }
@@ -855,7 +1782,18 @@
 +    busy_ = false;
 +    if (state_ == "error" || state_ == "finished") return;
 +    if (shutting_down_) { Finish(); return; }
-+    if (!request) return;
++    if (!request) {
++      if (pending_auto_begin_ && paused_ && state_ == "paused") {
++        pending_auto_begin_ = false;
++        Begin();
++        return;
++      }
++      if (pending_status_refresh_) {
++        pending_status_refresh_ = false;
++        RequestStatusRefresh();
++      }
++      return;
++    }
 +    if (request->FindBool("readError").value_or(false)) { Fail("Recording command read failed: " + base::NumberToString(request->FindInt("fileError").value_or(0))); return; }
 +    auto* protocol = request->FindString("protocol"); auto* capture = request->FindString("captureId"); auto* token = request->FindString("token"); auto* sequence = request->FindString("sequence"); auto* command = request->FindString("command");
 +    if (!protocol || *protocol != kProtocol || !capture || *capture != capture_id_ || !token || *token != token_ || !sequence || *sequence != base::NumberToString(sequence_ + 1) || !command) { Fail("Recording command identity or sequence invalid"); return; }
@@ -972,6 +1910,9 @@
 +  }
 +  void Finish() {
 +    if (state_ == "finished" || state_ == "error") { Quit(); return; }
++    start_preroll_timer_.Stop(); stop_post_timer_.Stop();
++    triggers_active_.store(false, std::memory_order_release);
++    DetachTriggerObservers();
 +    if (!paused_) End(true);
 +    else { state_ = "finished"; Stable(); }
 +  }
@@ -989,6 +1930,16 @@
 +      navigated_ = true;
 +      if (!Navigate(url_)) { Fail("Initial browser tab disappeared"); return; }
 +    }
++    if (pending_auto_begin_ && paused_ && state_ == "paused") {
++      pending_auto_begin_ = false;
++      Begin();
++      return;
++    }
++    if (pending_status_refresh_) {
++      pending_status_refresh_ = false;
++      RequestStatusRefresh();
++      return;
++    }
 +  }
 +  void WriteStatus(base::OnceCallback<void(bool)> done) {
 +    base::DictValue status;
@@ -999,6 +1950,19 @@
 +      base::DictValue drain; drain.Set("protocol", "v8trace/http-drain/1"); drain.Set("navigationCommitted", http_navigation_committed_);
 +      status.Set("httpDrain", std::move(drain));
 +    }
++    if (start_trigger_.active || stop_trigger_.active) {
++      base::DictValue trig;
++      trig.Set("protocol", "v8trace/trigger/2");
++      trig.Set("hasStartTrigger", start_trigger_.active);
++      trig.Set("hasStopTrigger", stop_trigger_.active);
++      trig.Set("startTriggerMatched", start_trigger_matched_);
++      trig.Set("startTriggerTimedOut", start_trigger_timed_out_);
++      trig.Set("stopTriggerMatched", stop_trigger_matched_);
++      trig.Set("stopTriggerReady", stop_trigger_ready_);
++      if (!start_trigger_receipt_.empty()) trig.Set("startTrigger", start_trigger_receipt_.Clone());
++      if (!stop_trigger_receipt_.empty()) trig.Set("stopTrigger", stop_trigger_receipt_.Clone());
++      status.Set("triggerState", std::move(trig));
++    }
 +    if (!last_window_.empty()) status.Set("lastWindow", last_window_.Clone());
 +    if (!error_.empty()) status.Set("error", error_);
 +    std::string bytes;
@@ -1007,7 +1971,11 @@
 +  }
 +  void Fail(std::string error) {
 +    if (state_ == "error") { Quit(); return; }
-+    error_ = std::move(error); state_ = "error"; timer_.Stop(); LOG(ERROR) << "V8Trace: " << error_;
++    error_ = std::move(error); state_ = "error"; timer_.Stop();
++    start_preroll_timer_.Stop(); stop_post_timer_.Stop();
++    triggers_active_.store(false, std::memory_order_release);
++    DetachTriggerObservers();
++    LOG(ERROR) << "V8Trace: " << error_;
 +    if (io_) WriteStatus(base::BindOnce(&Controller::Written, base::Unretained(this))); else Quit();
 +  }
 +  void Quit() { if (finished_) std::move(finished_).Run(); }
@@ -1016,6 +1984,18 @@
 +  bool trace_enabled_ = false, netlog_enabled_ = false, trace_started_ = false, netlog_started_ = false, finishing_ = false;
 +  bool http_drain_ = false, http_navigation_committed_ = false;
 +  bool startup_trace_handoff_ = false, adopted_startup_trace_ = false;
++  bool start_trigger_matched_ = false, start_trigger_timed_out_ = false;
++  bool stop_trigger_matched_ = false, stop_trigger_ready_ = false;
++  bool pending_auto_begin_ = false, pending_status_refresh_ = false;
++  std::atomic<bool> triggers_active_{false};
++  struct RecentTriggerEntry {
++    TriggerObservation obs;
++    base::TimeTicks updated_at;
++  };
++  std::deque<RecentTriggerEntry> recent_trigger_obs_;
++  TriggerRule start_trigger_, stop_trigger_;
++  base::DictValue start_trigger_receipt_, stop_trigger_receipt_;
++  base::OneShotTimer start_preroll_timer_, stop_post_timer_;
 +  int remaining_ = 0; uint64_t sequence_ = 0, window_ = 0; int64_t window_started_ = 0;
 +  uint64_t max_trace_file_bytes_ = 0;
 +  std::string capture_id_, token_, trace_config_, state_ = "starting", error_, trace_file_, netlog_file_;
@@ -1029,6 +2009,76 @@
 +inline void Shutdown() { Controller::Get().Shutdown(); }
 +}
 +#endif
+--- a/components/embedder_support/user_agent_utils.cc
++++ b/components/embedder_support/user_agent_utils.cc
+@@ -166,6 +166,14 @@
+ #if !BUILDFLAG(CHROMIUM_BRANDING)
+   brand = version_info::GetProductName();
+ #endif
++  if (base::CommandLine::InitializedForCurrentProcess()) {
++    std::string v8trace_brand =
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++            "v8-trace-ua-brand");
++    if (!v8trace_brand.empty() && v8trace_brand.size() <= 64) {
++      brand = std::move(v8trace_brand);
++    }
++  }
+ 
+   std::string brand_version =
+       output_version_type == blink::UserAgentBrandVersionType::kFullVersion
+@@ -215,7 +223,9 @@
+ // depending on the Reduce User-Agent reduction phase features.
+ std::string GetUserAgentInternal() {
+   std::string product = GetProductAndVersion();
+-  if (base::CommandLine::ForCurrentProcess()->HasSwitch(kHeadless)) {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(kHeadless) &&
++      !base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "v8-trace-normalize-headless-ua")) {
+     product.insert(0, "Headless");
+   }
+ 
+@@ -650,10 +660,40 @@
+   // Notes: Sending low entropy hints with empty values may cause requests being
+   // blocked by web application firewall software, etc.
+   std::optional<std::string> custom_ua = GetUserAgentFromCommandLine();
+-  if (custom_ua.has_value()) {
++  const bool v8trace_sync_uach =
++      base::CommandLine::InitializedForCurrentProcess() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("v8-trace-ua-brand");
++  if (custom_ua.has_value() && !v8trace_sync_uach) {
+     return base::FeatureList::IsEnabled(blink::features::kUACHOverrideBlank)
+                ? blink::UserAgentMetadata()
+                : metadata;
++  }
++  if (custom_ua.has_value() && v8trace_sync_uach) {
++    size_t pos = custom_ua->find("Chrome/");
++    if (pos != std::string::npos) {
++      size_t start = pos + 7;
++      size_t end = start;
++      while (end < custom_ua->size() &&
++             (((*custom_ua)[end] >= '0' && (*custom_ua)[end] <= '9') ||
++              (*custom_ua)[end] == '.')) {
++        ++end;
++      }
++      std::string ver = custom_ua->substr(start, end - start);
++      size_t dot = ver.find('.');
++      std::string maj = dot == std::string::npos ? ver : ver.substr(0, dot);
++      int maj_num = 0;
++      if (!maj.empty() && base::StringToInt(maj, &maj_num) && maj_num > 0) {
++        metadata.brand_version_list = GetUserAgentBrandList(
++            maj, ver, blink::UserAgentBrandVersionType::kMajorVersion,
++            std::nullopt);
++        if (!only_low_entropy_ch) {
++          metadata.brand_full_version_list = GetUserAgentBrandList(
++              maj, ver, blink::UserAgentBrandVersionType::kFullVersion,
++              std::nullopt);
++          metadata.full_version = ver;
++        }
++      }
++    }
+   }
+ 
+   if (only_low_entropy_ch) {
 --- a/components/language/core/browser/language_prefs.cc
 +++ b/components/language/core/browser/language_prefs.cc
 @@ -30,11 +30,11 @@
@@ -1065,10 +2115,19 @@
    content_main_params_.emplace(std::move(params));
 --- a/content/browser/renderer_host/render_process_host_impl.cc
 +++ b/content/browser/renderer_host/render_process_host_impl.cc
-@@ -3826,6 +3826,11 @@
+@@ -3826,6 +3826,20 @@
    // Propagate the following switches to the renderer command line (along
    // with any associated values) if present in the browser command line.
    static const char* const kSwitchNames[] = {
++      "v8-trace-timezone",
++      "v8-trace-accept-language",
++      "v8-trace-network-overrides",
++      "v8-trace-normalize-headless-ua",
++      "v8-trace-ua-brand",
++      "v8-trace-max-tracked-objects",
++      "v8-trace-deterministic-seed",
++      "v8-trace-script-overrides",
++      "v8-trace-strip-debugger",
 +      "v8-trace-vmp-config",
 +      "v8-trace-env-hooks",
 +      "v8-trace-object-depth",
@@ -1077,6 +2136,55 @@
        switches::kDisableInProcessStackTraces,
        sandbox::policy::switches::kDisableLandlockSandbox,
        sandbox::policy::switches::kDisableSeccompFilterSandbox,
+--- a/content/browser/renderer_host/renderer_sandboxed_process_launcher_delegate.cc
++++ b/content/browser/renderer_host/renderer_sandboxed_process_launcher_delegate.cc
+@@ -15,6 +15,8 @@
+ #include <windows.h>
+ 
+ #include "base/check.h"
++#include "base/command_line.h"
++#include "base/files/file_path.h"
+ #include "base/feature_list.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/time/time.h"
+@@ -133,6 +135,24 @@
+     }
+   }
+ 
++  if (base::CommandLine::InitializedForCurrentProcess()) {
++    const auto* cmd = base::CommandLine::ForCurrentProcess();
++    for (const char* sw : {"v8-trace-script-overrides", "v8-trace-network-overrides"}) {
++      if (cmd && cmd->HasSwitch(sw)) {
++        base::FilePath override_path =
++            cmd->GetSwitchValuePath(sw).NormalizePathSeparators();
++        if (!override_path.empty() && override_path.IsAbsolute() &&
++            !override_path.ReferencesParent()) {
++          if (sandbox::SBOX_ALL_OK !=
++              config->AllowFileAccess(sandbox::FileSemantics::kAllowReadonly,
++                                      override_path.value())) {
++            return false;
++          }
++        }
++      }
++    }
++  }
++
+   config->SetFilterEnvironment(/*filter=*/true);
+ 
+   ContentBrowserClient::ChildSpawnFlags flags(
+--- a/content/browser/service_host/utility_process_host.cc
++++ b/content/browser/service_host/utility_process_host.cc
+@@ -395,6 +395,10 @@
+ 
+   // Browser command-line switches to propagate to the utility process.
+   static const char* const kSwitchNames[] = {
++      "v8-trace-accept-language",
++      "v8-trace-network-overrides",
++      "v8-trace-normalize-headless-ua",
++      "v8-trace-ua-brand",
+       network::switches::kAdditionalTrustTokenKeyCommitments,
+       network::switches::kForceEffectiveConnectionType,
+       network::switches::kHostResolverRules,
 --- a/content/browser/tracing/tracing_controller_impl.cc
 +++ b/content/browser/tracing/tracing_controller_impl.cc
 @@ -32,6 +32,7 @@
@@ -1754,7 +2862,37 @@
  
    if (request.enable_upload_progress) {
      upload_progress_tracker_ = std::make_unique<UploadProgressTracker>(
-@@ -769,6 +772,7 @@
+@@ -762,6 +765,29 @@
+         base::BindOnce(&URLLoader::ResumeStart, base::Unretained(this)));
+     resource_scheduler_request_handle_->WillStartRequest(&defer);
+   }
++  v8trace_http::ApplyRequestOverrides(url_request_.get());
++  {
++    int v8trace_mock_delay = 0;
++    if (v8trace_http::TrySendPreflightMock(url_request_.get(), &response_, options_, &response_body_stream_, &consumer_handle_, &total_written_bytes_, &v8trace_mock_delay)) {
++      TaskRunner(url_request_->priority())->PostDelayedTask(
++          FROM_HERE,
++          base::BindOnce([](base::WeakPtr<URLLoader> self) {
++            if (!self) return;
++            self->SendResponseToClient();
++            self->NotifyCompleted(net::OK);
++          }, weak_ptr_factory_.GetWeakPtr()),
++          base::Milliseconds(v8trace_mock_delay));
++      return;
++    }
++    int v8trace_req_delay = v8trace_http::GetRequestDelayMs(url_request_.get());
++    if (!defer && v8trace_req_delay > 0) {
++      TaskRunner(url_request_->priority())->PostDelayedTask(
++          FROM_HERE,
++          base::BindOnce(&URLLoader::ResumeStart, weak_ptr_factory_.GetWeakPtr()),
++          base::Milliseconds(v8trace_req_delay));
++      return;
++    }
++  }
+   if (defer)
+     url_request_->LogBlockedBy("ResourceScheduler");
+   else
+@@ -769,6 +795,7 @@
  }
  
  URLLoader::~URLLoader() {
@@ -1762,7 +2900,7 @@
    TRACE_EVENT("loading", "URLLoader::~URLLoader",
                net::NetLogWithSourceToFlow(url_request_->net_log()));
    if (keepalive_ && keepalive_statistics_recorder_) {
-@@ -977,6 +981,7 @@
+@@ -977,6 +1004,7 @@
                                     bool* defer_redirect) {
    DCHECK(url_request == url_request_.get());
  
@@ -1770,15 +2908,28 @@
    DCHECK(!deferred_redirect_url_);
    deferred_redirect_url_ = std::make_unique<GURL>(redirect_info.new_url);
  
-@@ -1209,6 +1214,7 @@
+@@ -1209,6 +1237,8 @@
    }
  
    response_ = BuildResponseHead();
++  v8trace_http::ApplyResponseHeaderOverrides(url_request_.get(), response_.get());
 +  v8trace_http::Response(url_request_.get(), !response_->client_side_content_decoding_types.empty());
    DispatchOnRawResponse();
  
    if (expected_response_headers_for_synthetic_response &&
-@@ -1698,6 +1704,8 @@
+@@ -1259,6 +1289,11 @@
+     upload_progress_tracker_ = nullptr;
+   }
+ 
++  if (v8trace_http::TrySendReplacementBody(url_request_.get(), response_.get(), options_, &response_body_stream_, &consumer_handle_, &total_written_bytes_)) {
++    SendResponseToClient();
++    NotifyCompleted(net::OK);
++    return;
++  }
+   if (!(options_ & mojom::kURLLoadOptionReadAndDiscardBody)) {
+     if (!response_body_stream_.is_valid()) {
+       MojoCreateDataPipeOptions options;
+@@ -1698,6 +1733,8 @@
  void URLLoader::DidRead(int num_bytes,
                          bool completed_synchronously,
                          bool into_slop_bucket) {
@@ -1787,7 +2938,7 @@
    CHECK_EQ(url_read_state_, URLReadState::kURLReadInProgress);
    url_read_state_ = URLReadState::kWaitMojoPipeWritable;
  
-@@ -1861,6 +1869,7 @@
+@@ -1861,6 +1898,7 @@
      net::cookie_util::ParseRequestCookieLine(cookie_header, &request_cookies_);
    }
  
@@ -1795,7 +2946,7 @@
    base::UmaHistogramBoolean("Net.URLLoader.HasHeaderClient", !!header_client_);
    if (header_client_) {
      on_before_send_headers_start_time_ = base::TimeTicks::Now();
-@@ -1996,6 +2005,7 @@
+@@ -1996,6 +2034,7 @@
  }
  
  void URLLoader::NotifyCompleted(int error_code) {
@@ -1803,7 +2954,7 @@
    // Ensure sending the final upload progress message here, since
    // OnResponseCompleted can be called without OnResponseStarted on cancellation
    // or error cases.
-@@ -2134,6 +2144,7 @@
+@@ -2134,6 +2173,7 @@
  
  void URLLoader::CompletePendingWrite(bool success) {
    if (success && pending_write_) {
@@ -1811,7 +2962,7 @@
      // The write can only be completed immediately in case of a success, since
      // doing so invalidates memory of any attached NetToMojoIOBuffer's; but in
      // case of an abort, particularly one caused by a suspend, the failure may
-@@ -2195,6 +2206,7 @@
+@@ -2195,6 +2235,7 @@
  
  void URLLoader::SetRawRequestHeadersAndNotify(
      net::HttpRawRequestHeaders headers) {
@@ -1819,7 +2970,7 @@
    // If we have emitted_devtools_raw_request_, don't notify DevTools
    // to prevent duplicate ExtraInfo events.
    if (!emitted_devtools_raw_request_ && devtools_observer_ &&
-@@ -2416,6 +2428,7 @@
+@@ -2416,6 +2457,7 @@
            return extended_net_log_events->Clone();
          });
    }
@@ -1829,26 +2980,87 @@
  
 --- /dev/null
 +++ b/services/network/v8trace-http.h
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,791 @@
 +#ifndef SERVICES_NETWORK_V8TRACE_HTTP_H_
 +#define SERVICES_NETWORK_V8TRACE_HTTP_H_
 +
-+#include "base/trace_event/v8trace-browser-record.h"
++#include <algorithm>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/base64.h"
++#include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/json/json_reader.h"
++#include "base/memory/scoped_refptr.h"
 +#include "base/strings/string_util.h"
-+#include "net/http/http_request_headers.h"
++#include "base/time/time.h"
++#include "base/trace_event/v8trace-browser-record.h"
++#include "mojo/public/cpp/system/data_pipe.h"
++#include "net/base/elements_upload_data_stream.h"
++#include "net/base/upload_bytes_element_reader.h"
 +#include "net/http/http_raw_request_headers.h"
++#include "net/http/http_request_headers.h"
 +#include "net/http/http_response_headers.h"
 +#include "net/url_request/url_request.h"
 +#include "net/url_request/v8trace-redirect-body.h"
++#include "services/network/public/cpp/parsed_headers.h"
 +#include "services/network/public/cpp/resource_request_body.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
 +
 +namespace network::v8trace_http {
++
++struct NetworkOverrideRule {
++  std::string url_pattern;
++  std::string method;
++  bool strip_csp = false;
++  bool mock_response = false;
++  bool auto_cors = true;
++  int delay_ms = 0;
++  std::vector<std::string> remove_response_headers;
++  std::vector<std::pair<std::string, std::string>> set_response_headers;
++  std::vector<std::string> remove_request_headers;
++  std::vector<std::pair<std::string, std::string>> set_request_headers;
++  int override_status_code = 0;
++  std::string override_content_type;
++  bool has_replacement_body = false;
++  std::string replacement_body;
++  bool has_replacement_request_body = false;
++  std::string replacement_request_body;
++};
++
 +struct State { std::string id, upload; uint64_t bytes = 0, wire_headers = 0; bool finished = false; };
 +inline auto& States() {
 +  static thread_local std::unordered_map<const void*, State> states;
 +  return states;
 +}
 +inline bool Enabled() { return v8trace_browser::Enabled("disabled-by-default-v8.http"); }
++inline const char* StatusReason(int status) {
++  switch (status) {
++    case 200: return "OK";
++    case 201: return "Created";
++    case 202: return "Accepted";
++    case 204: return "No Content";
++    case 301: return "Moved Permanently";
++    case 302: return "Found";
++    case 304: return "Not Modified";
++    case 307: return "Temporary Redirect";
++    case 308: return "Permanent Redirect";
++    case 400: return "Bad Request";
++    case 401: return "Unauthorized";
++    case 403: return "Forbidden";
++    case 404: return "Not Found";
++    case 405: return "Method Not Allowed";
++    case 429: return "Too Many Requests";
++    case 500: return "Internal Server Error";
++    case 502: return "Bad Gateway";
++    case 503: return "Service Unavailable";
++    default: return "OK";
++  }
++}
 +inline void AppendHeaderField(base::DictValue& fields, std::string_view name, std::string_view value) {
 +  if (const auto* existing = fields.FindString(name)) {
 +    std::string combined = *existing;
@@ -1881,6 +3093,327 @@
 +  record.Set("netLogSource", std::move(net_log_source));
 +  v8trace_browser::Http(std::move(record));
 +  return state;
++}
++
++struct NetworkOverrideConfig {
++  bool loaded = false;
++  std::vector<NetworkOverrideRule> rules;
++};
++
++inline bool NetGlobMatch(std::string_view text, std::string_view pattern) {
++  size_t ti = 0, pi = 0, star_pi = std::string_view::npos, star_ti = 0;
++  while (ti < text.size()) {
++    if (pi < pattern.size() && pattern[pi] == '*') {
++      star_pi = pi++;
++      star_ti = ti;
++    } else if (pi < pattern.size() &&
++               (pattern[pi] == '?' || pattern[pi] == text[ti])) {
++      ++ti;
++      ++pi;
++    } else if (star_pi != std::string_view::npos) {
++      pi = star_pi + 1;
++      ti = ++star_ti;
++    } else {
++      return false;
++    }
++  }
++  while (pi < pattern.size() && pattern[pi] == '*') ++pi;
++  return pi == pattern.size();
++}
++
++inline bool NetMatchPattern(std::string_view text, std::string_view pattern) {
++  if (pattern.empty()) return false;
++  if (pattern == "*") return true;
++  if (text.empty()) return false;
++  if (pattern.find('*') != std::string_view::npos ||
++      pattern.find('?') != std::string_view::npos) {
++    return NetGlobMatch(text, pattern);
++  }
++  return text.find(pattern) != std::string_view::npos;
++}
++
++inline const NetworkOverrideConfig& GetNetworkOverrides() {
++  static const NetworkOverrideConfig* config = []() {
++    auto* cfg = new NetworkOverrideConfig();
++    cfg->loaded = true;
++    if (!base::CommandLine::InitializedForCurrentProcess()) return cfg;
++    const auto* cmd = base::CommandLine::ForCurrentProcess();
++    if (!cmd || !cmd->HasSwitch("v8-trace-network-overrides")) return cfg;
++    base::FilePath path = cmd->GetSwitchValuePath("v8-trace-network-overrides");
++    if (path.empty()) return cfg;
++    std::string raw;
++    if (!base::ReadFileToStringWithMaxSize(path, &raw, 33554432)) return cfg;
++    auto parsed = base::JSONReader::ReadDict(raw, base::JSON_PARSE_RFC);
++    if (!parsed) return cfg;
++    const std::string* proto = parsed->FindString("protocol");
++    if (!proto || (*proto != "v8trace/network-override/1" &&
++                   *proto != "v8trace/network-override/2" &&
++                   *proto != "v8trace/network-override/3")) return cfg;
++    const base::ListValue* list = parsed->FindList("rules");
++    if (!list) return cfg;
++    for (const auto& item : *list) {
++      if (cfg->rules.size() >= 256) break;
++      const base::DictValue* dict = item.GetIfDict();
++      if (!dict) continue;
++      if (const std::string* ws_dir = dict->FindString("wsDirection");
++          ws_dir && !ws_dir->empty()) {
++        continue;  // WebSocket frame rules are handled in Blink DOMWebSocket.
++      }
++      const std::string* up = dict->FindString("urlPattern");
++      if (!up || up->empty()) continue;
++      NetworkOverrideRule rule;
++      rule.url_pattern = *up;
++      if (const std::string* m = dict->FindString("method"); m && !m->empty()) {
++        rule.method = base::ToUpperASCII(*m);
++      }
++      rule.strip_csp = dict->FindBool("stripCsp").value_or(false);
++      rule.mock_response = dict->FindBool("mockResponse").value_or(false);
++      rule.auto_cors = dict->FindBool("autoCors").value_or(true);
++      if (auto dm = dict->FindInt("delayMs"); dm && *dm > 0) {
++        rule.delay_ms = std::min(*dm, 60000);
++      }
++      if (const base::ListValue* rr = dict->FindList("removeResponseHeaders")) {
++        for (const auto& v : *rr) {
++          if (const std::string* s = v.GetIfString(); s && !s->empty()) {
++            rule.remove_response_headers.push_back(*s);
++          }
++        }
++      }
++      if (const base::DictValue* sr = dict->FindDict("setResponseHeaders")) {
++        for (const auto [k, v] : *sr) {
++          if (const std::string* s = v.GetIfString()) {
++            rule.set_response_headers.emplace_back(k, *s);
++          }
++        }
++      }
++      if (const base::ListValue* rq = dict->FindList("removeRequestHeaders")) {
++        for (const auto& v : *rq) {
++          if (const std::string* s = v.GetIfString(); s && !s->empty()) {
++            rule.remove_request_headers.push_back(*s);
++          }
++        }
++      }
++      if (const base::DictValue* sq = dict->FindDict("setRequestHeaders")) {
++        for (const auto [k, v] : *sq) {
++          if (const std::string* s = v.GetIfString()) {
++            rule.set_request_headers.emplace_back(k, *s);
++          }
++        }
++      }
++      if (auto sc = dict->FindInt("overrideStatusCode"); sc && *sc >= 100 && *sc <= 599) {
++        rule.override_status_code = *sc;
++      }
++      if (const std::string* ct = dict->FindString("overrideContentType"); ct && !ct->empty()) {
++        rule.override_content_type = *ct;
++      }
++      if (const std::string* b64 = dict->FindString("replacementBodyBase64"); b64 && !b64->empty()) {
++        std::string decoded;
++        if (base::Base64Decode(*b64, &decoded) && decoded.size() <= 16777216) {
++          rule.has_replacement_body = true;
++          rule.replacement_body = std::move(decoded);
++        }
++      } else if (const std::string* body = dict->FindString("replacementBody")) {
++        if (body->size() <= 16777216) {
++          rule.has_replacement_body = true;
++          rule.replacement_body = *body;
++        }
++      }
++      if (const std::string* rb64 = dict->FindString("replacementRequestBodyBase64"); rb64 && !rb64->empty()) {
++        std::string decoded;
++        if (base::Base64Decode(*rb64, &decoded) && decoded.size() <= 16777216) {
++          rule.has_replacement_request_body = true;
++          rule.replacement_request_body = std::move(decoded);
++        }
++      } else if (const std::string* rbody = dict->FindString("replacementRequestBody")) {
++        if (rbody->size() <= 16777216) {
++          rule.has_replacement_request_body = true;
++          rule.replacement_request_body = *rbody;
++        }
++      }
++      cfg->rules.push_back(std::move(rule));
++    }
++    return cfg;
++  }();
++  return *config;
++}
++
++inline std::vector<const NetworkOverrideRule*> MatchAllNetworkOverrides(const net::URLRequest* request) {
++  std::vector<const NetworkOverrideRule*> matched;
++  if (!request || !request->url().SchemeIsHTTPOrHTTPS()) return matched;
++  const auto& cfg = GetNetworkOverrides();
++  if (cfg.rules.empty()) return matched;
++  const std::string& url = request->url().spec();
++  const std::string method = base::ToUpperASCII(request->method());
++  for (const auto& rule : cfg.rules) {
++    if (!rule.method.empty() && rule.method != method) continue;
++    if (NetMatchPattern(url, rule.url_pattern)) matched.push_back(&rule);
++  }
++  return matched;
++}
++
++inline const NetworkOverrideRule* MatchNetworkOverride(const net::URLRequest* request) {
++  if (!request || !request->url().SchemeIsHTTPOrHTTPS()) return nullptr;
++  const auto& cfg = GetNetworkOverrides();
++  if (cfg.rules.empty()) return nullptr;
++  const std::string& url = request->url().spec();
++  const std::string method = base::ToUpperASCII(request->method());
++  for (const auto& rule : cfg.rules) {
++    if (!rule.method.empty() && rule.method != method) continue;
++    if (NetMatchPattern(url, rule.url_pattern)) return &rule;
++  }
++  return nullptr;
++}
++
++inline const NetworkOverrideRule* MatchCorsPreflightMockRule(const net::URLRequest* request) {
++  if (!request || !request->url().SchemeIsHTTPOrHTTPS()) return nullptr;
++  if (base::ToUpperASCII(request->method()) != "OPTIONS") return nullptr;
++  std::optional<std::string> req_method =
++      request->extra_request_headers().GetHeader("Access-Control-Request-Method");
++  if (!req_method || req_method->empty()) return nullptr;
++  const auto& cfg = GetNetworkOverrides();
++  if (cfg.rules.empty()) return nullptr;
++  const std::string& url = request->url().spec();
++  const std::string target_method = base::ToUpperASCII(*req_method);
++  for (const auto& rule : cfg.rules) {
++    if (!rule.mock_response || !rule.auto_cors) continue;
++    if (!rule.method.empty() && rule.method != target_method && rule.method != "OPTIONS") continue;
++    if (NetMatchPattern(url, rule.url_pattern)) return &rule;
++  }
++  return nullptr;
++}
++
++inline void EmitNetworkOverrideAudit(net::URLRequest* request,
++                                     const NetworkOverrideRule& rule,
++                                     const char* stage,
++                                     bool body_replaced,
++                                     size_t body_bytes,
++                                     const std::string& upload_stream_id = {}) {
++  if (!v8trace_browser::Enabled("disabled-by-default-v8.http")) return;
++  base::DictValue record;
++  record.Set("kind", "network-override-applied");
++  record.Set("networkOverrideProtocol", "v8trace/network-override/3");
++  record.Set("transport", "native");
++  record.Set("stage", stage);
++  if (request) {
++    auto found = States().find(request);
++    if (found != States().end() && !found->second.id.empty()) {
++      record.Set("requestId", found->second.id);
++    }
++  }
++  if (!upload_stream_id.empty()) record.Set("uploadStreamId", upload_stream_id);
++  record.Set("url", request ? request->url().spec() : std::string());
++  record.Set("urlPattern", rule.url_pattern);
++  record.Set("stripCsp", rule.strip_csp);
++  record.Set("mockResponse", rule.mock_response);
++  if (rule.delay_ms > 0) record.Set("delayMs", rule.delay_ms);
++  record.Set("bodyReplaced", body_replaced);
++  record.Set("bodyBytes", base::NumberToString(body_bytes));
++  if (rule.override_status_code > 0) record.Set("overrideStatusCode", rule.override_status_code);
++  v8trace_browser::Http(std::move(record));
++}
++
++inline void ApplyRequestOverrides(net::URLRequest* request) {
++  auto rules = MatchAllNetworkOverrides(request);
++  if (rules.empty()) return;
++  bool body_applied = false;
++  for (const auto* rule : rules) {
++    if (!rule->remove_request_headers.empty() || !rule->set_request_headers.empty()) {
++      for (const auto& h : rule->remove_request_headers) {
++        request->RemoveRequestHeaderByName(h);
++      }
++      for (const auto& [k, v] : rule->set_request_headers) {
++        request->SetExtraRequestHeaderByName(k, v, /*overwrite=*/true);
++      }
++      EmitNetworkOverrideAudit(request, *rule, "request-headers", false, 0);
++    }
++    if (!body_applied && rule->has_replacement_request_body) {
++      body_applied = true;
++      auto reader = net::UploadOwnedBytesElementReader::CreateWithString(
++          rule->replacement_request_body);
++      auto stream = net::ElementsUploadDataStream::CreateWithReader(std::move(reader));
++      const void* raw_stream = stream.get();
++      request->set_upload(std::move(stream));
++      request->SetExtraRequestHeaderByName(
++          "Content-Length",
++          base::NumberToString(rule->replacement_request_body.size()),
++          /*overwrite=*/true);
++      const std::string new_upload_id = v8trace_browser::Address(raw_stream);
++      if (Enabled()) {
++        auto& state = Begin(request);
++        state.upload = new_upload_id;
++        if (!state.id.empty()) {
++          base::DictValue rebind;
++          rebind.Set("kind", "request-upload-rebind");
++          rebind.Set("requestId", state.id);
++          rebind.Set("uploadStreamId", new_upload_id);
++          rebind.Set("url", request->url().spec());
++          rebind.Set("bodyBytes", base::NumberToString(rule->replacement_request_body.size()));
++          v8trace_browser::Http(std::move(rebind));
++        }
++      }
++      EmitNetworkOverrideAudit(request, *rule, "request-body", true,
++                               rule->replacement_request_body.size(), new_upload_id);
++    }
++  }
++}
++
++inline int GetRequestDelayMs(net::URLRequest* request) {
++  for (const auto* rule : MatchAllNetworkOverrides(request)) {
++    if (rule->delay_ms > 0) return rule->delay_ms;
++  }
++  return 0;
++}
++
++inline void ApplyResponseHeaderOverrides(net::URLRequest* request,
++                                         mojom::URLResponseHead* head) {
++  auto rules = MatchAllNetworkOverrides(request);
++  if (rules.empty() || !head || !head->headers) return;
++  bool any_body_replacement = false;
++  for (const auto* rule : rules) {
++    if (rule->has_replacement_body) { any_body_replacement = true; break; }
++  }
++  for (const auto* rule : rules) {
++    bool changed = false;
++    if (rule->strip_csp) {
++      head->headers->RemoveHeader("Content-Security-Policy");
++      head->headers->RemoveHeader("Content-Security-Policy-Report-Only");
++      head->headers->RemoveHeader("X-Content-Security-Policy");
++      head->headers->RemoveHeader("X-Frame-Options");
++      changed = true;
++    }
++    for (const auto& h : rule->remove_response_headers) {
++      head->headers->RemoveHeader(h);
++      changed = true;
++    }
++    for (const auto& [k, v] : rule->set_response_headers) {
++      head->headers->SetHeader(k, v);
++      changed = true;
++    }
++    if (rule->override_status_code > 0) {
++      head->headers->ReplaceStatusLine(
++          "HTTP/1.1 " + base::NumberToString(rule->override_status_code) + " " +
++          StatusReason(rule->override_status_code));
++      changed = true;
++    }
++    if (!rule->override_content_type.empty()) {
++      head->headers->SetHeader("Content-Type", rule->override_content_type);
++      std::string mime = rule->override_content_type;
++      size_t semi = mime.find(';');
++      if (semi != std::string::npos) mime.resize(semi);
++      head->mime_type = base::ToLowerASCII(base::TrimWhitespaceASCII(mime, base::TRIM_ALL));
++      changed = true;
++    }
++    if (rule->has_replacement_body) {
++      head->headers->RemoveHeader("Content-Encoding");
++      head->headers->SetHeader("Content-Length",
++                               base::NumberToString(rule->replacement_body.size()));
++      head->client_side_content_decoding_types.clear();
++      changed = true;
++    }
++    if (changed && !any_body_replacement) {
++      EmitNetworkOverrideAudit(request, *rule, "response-headers", false, 0);
++    }
++  }
 +}
 +inline void RequestSource(const State& state, const ResourceRequestBody* body) {
 +  if (!body || state.id.empty()) return;
@@ -2014,6 +3547,228 @@
 +    Finish(request, net::ERR_ABORTED, "url-loader-destroyed");
 +  if (request) net::v8trace_redirect::ForgetParent(request);
 +  States().erase(request);
++}
++
++inline bool TrySendReplacementBody(
++    net::URLRequest* request,
++    mojom::URLResponseHead* head,
++    uint32_t loader_options,
++    mojo::ScopedDataPipeProducerHandle* body_stream,
++    mojo::ScopedDataPipeConsumerHandle* consumer_handle,
++    base::ByteSize* total_written_bytes) {
++  const NetworkOverrideRule* rule = nullptr;
++  for (const auto* r : MatchAllNetworkOverrides(request)) {
++    if (r->has_replacement_body) { rule = r; break; }
++  }
++  if (!rule) return false;
++  const std::string& body = rule->replacement_body;
++  // Allocate and populate the Mojo DataPipe BEFORE cancelling/finishing the
++  // upstream request so pipe creation failure never leaves a cancelled request.
++  mojo::ScopedDataPipeProducerHandle new_producer;
++  mojo::ScopedDataPipeConsumerHandle new_consumer;
++  if (!(loader_options & mojom::kURLLoadOptionReadAndDiscardBody)) {
++    MojoCreateDataPipeOptions opts;
++    opts.struct_size = sizeof(MojoCreateDataPipeOptions);
++    opts.flags = MOJO_CREATE_DATA_PIPE_FLAG_NONE;
++    opts.element_num_bytes = 1;
++    opts.capacity_num_bytes = std::max<uint32_t>(
++        4096u, static_cast<uint32_t>(body.size() + 64u));
++    if (mojo::CreateDataPipe(&opts, new_producer, new_consumer) !=
++        MOJO_RESULT_OK) {
++      return false;
++    }
++    if (!body.empty()) {
++      if (new_producer->WriteAllData(base::as_byte_span(body)) !=
++          MOJO_RESULT_OK) {
++        return false;
++      }
++    }
++    new_producer.reset();
++  }
++  if (head) {
++    head->client_side_content_decoding_types.clear();
++  }
++  Data(request, base::as_byte_span(body));
++  EmitNetworkOverrideAudit(request, *rule, "response-body", true, body.size());
++  Finish(request, net::OK, "network-override-body-replaced");
++  if (request) request->Cancel();
++  if (!(loader_options & mojom::kURLLoadOptionReadAndDiscardBody)) {
++    body_stream->reset();
++    *consumer_handle = std::move(new_consumer);
++    if (!body.empty() && total_written_bytes) {
++      *total_written_bytes += base::ByteSize(body.size());
++    }
++  }
++  return true;
++}
++
++inline bool TrySendPreflightMock(
++    net::URLRequest* request,
++    mojom::URLResponseHeadPtr* out_head,
++    uint32_t loader_options,
++    mojo::ScopedDataPipeProducerHandle* body_stream,
++    mojo::ScopedDataPipeConsumerHandle* consumer_handle,
++    base::ByteSize* total_written_bytes,
++    int* out_delay_ms) {
++  const NetworkOverrideRule* rule = nullptr;
++  bool cors_preflight = false;
++  for (const auto* r : MatchAllNetworkOverrides(request)) {
++    if (r->mock_response && r->method == "OPTIONS") { rule = r; break; }
++  }
++  if (!rule) {
++    rule = MatchCorsPreflightMockRule(request);
++    cors_preflight = (rule != nullptr);
++  }
++  if (!rule) {
++    for (const auto* r : MatchAllNetworkOverrides(request)) {
++      if (r->mock_response) { rule = r; break; }
++    }
++  }
++  if (!rule || !out_head) return false;
++  if (out_delay_ms) *out_delay_ms = cors_preflight ? 0 : rule->delay_ms;
++  const int status = cors_preflight ? 204 : (rule->override_status_code > 0 ? rule->override_status_code : 200);
++  const std::string ctype = cors_preflight
++                                ? std::string("text/plain")
++                                : (rule->override_content_type.empty()
++                                       ? std::string("application/json; charset=utf-8")
++                                       : rule->override_content_type);
++  const std::string empty_body;
++  const std::string& body = cors_preflight ? empty_body : rule->replacement_body;
++
++  // Build and populate the Mojo DataPipe BEFORE emitting trace records so a
++  // pipe failure falls back cleanly without emitting a phantom mock completion.
++  mojo::ScopedDataPipeProducerHandle new_producer;
++  mojo::ScopedDataPipeConsumerHandle new_consumer;
++  if (!(loader_options & mojom::kURLLoadOptionReadAndDiscardBody)) {
++    MojoCreateDataPipeOptions opts;
++    opts.struct_size = sizeof(MojoCreateDataPipeOptions);
++    opts.flags = MOJO_CREATE_DATA_PIPE_FLAG_NONE;
++    opts.element_num_bytes = 1;
++    opts.capacity_num_bytes = std::max<uint32_t>(
++        4096u, static_cast<uint32_t>(body.size() + 64u));
++    if (mojo::CreateDataPipe(&opts, new_producer, new_consumer) !=
++        MOJO_RESULT_OK) {
++      return false;
++    }
++    if (!body.empty()) {
++      if (new_producer->WriteAllData(base::as_byte_span(body)) !=
++          MOJO_RESULT_OK) {
++        return false;
++      }
++    }
++    new_producer.reset();
++  }
++
++  auto head = mojom::URLResponseHead::New();
++  const char* reason_text = StatusReason(status);
++  std::string raw = "HTTP/1.1 " + base::NumberToString(status) + " " + reason_text +
++                    "\r\nContent-Type: " + ctype +
++                    "\r\nContent-Length: " + base::NumberToString(body.size()) +
++                    "\r\n\r\n";
++  head->headers = net::HttpResponseHeaders::TryToCreate(raw);
++  if (!head->headers) {
++    head->headers = base::MakeRefCounted<net::HttpResponseHeaders>(
++        std::string("HTTP/1.1 200 OK\0Content-Type: application/json\0\0", 48));
++  }
++  if (!cors_preflight) {
++    if (rule->strip_csp) {
++      head->headers->RemoveHeader("Content-Security-Policy");
++      head->headers->RemoveHeader("Content-Security-Policy-Report-Only");
++      head->headers->RemoveHeader("X-Content-Security-Policy");
++      head->headers->RemoveHeader("X-Frame-Options");
++    }
++    for (const auto& h : rule->remove_response_headers) {
++      head->headers->RemoveHeader(h);
++    }
++    for (const auto& [k, v] : rule->set_response_headers) {
++      head->headers->SetHeader(k, v);
++    }
++  }
++  if (rule->auto_cors && request) {
++    std::optional<std::string> origin =
++        request->extra_request_headers().GetHeader("Origin");
++    if (cors_preflight || (origin && !origin->empty())) {
++      if (!head->headers->HasHeader("Access-Control-Allow-Origin")) {
++        head->headers->SetHeader("Access-Control-Allow-Origin",
++                                 (origin && !origin->empty()) ? *origin : "*");
++      }
++      if (origin && !origin->empty() &&
++          !head->headers->HasHeader("Access-Control-Allow-Credentials")) {
++        head->headers->SetHeader("Access-Control-Allow-Credentials", "true");
++      }
++      if (cors_preflight) {
++        head->headers->SetHeader("Access-Control-Allow-Methods",
++                                 "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS");
++        std::optional<std::string> req_hdrs =
++            request->extra_request_headers().GetHeader("Access-Control-Request-Headers");
++        head->headers->SetHeader("Access-Control-Allow-Headers",
++                                 (req_hdrs && !req_hdrs->empty()) ? *req_hdrs : "*");
++        head->headers->SetHeader("Access-Control-Max-Age", "600");
++      }
++    }
++  }
++  head->headers->SetHeader("Content-Length", base::NumberToString(body.size()));
++  std::string mime = ctype;
++  size_t semi = mime.find(';');
++  if (semi != std::string::npos) mime.resize(semi);
++  head->mime_type =
++      base::ToLowerASCII(base::TrimWhitespaceASCII(mime, base::TRIM_ALL));
++  head->content_length = static_cast<int64_t>(body.size());
++  head->network_accessed = false;
++  head->was_fetched_via_spdy = false;
++  const base::Time wall_now = base::Time::Now();
++  const base::TimeTicks tick_now = base::TimeTicks::Now();
++  head->request_time = wall_now;
++  head->response_time = wall_now;
++  head->original_response_time = wall_now;
++  head->request_start = tick_now;
++  head->response_start = tick_now;
++  head->parsed_headers = PopulateParsedHeaders(head->headers.get(), request->url());
++
++  if (Enabled()) {
++    auto& state = Begin(request);
++    if (!state.id.empty()) {
++      base::DictValue resp;
++      resp.Set("kind", "response");
++      resp.Set("requestId", state.id);
++      resp.Set("url", request->url().spec());
++      resp.Set("status", status);
++      resp.Set("statusText", reason_text);
++      resp.Set("rawHeaders", head->headers->raw_headers());
++      base::DictValue fields;
++      base::ListValue pairs;
++      size_t iterator = 0;
++      std::string hname, hval;
++      while (head->headers->EnumerateHeaderLines(&iterator, &hname, &hval)) {
++        AppendHeaderField(fields, hname, hval);
++        base::DictValue pair;
++        pair.Set("name", hname);
++        pair.Set("value", hval);
++        pairs.Append(std::move(pair));
++      }
++      resp.Set("headers", std::move(fields));
++      resp.Set("headerPairs", std::move(pairs));
++      resp.Set("bodyRepresentation", "decoded-browser-bytes");
++      v8trace_browser::Http(std::move(resp));
++    }
++  }
++  if (!body.empty()) {
++    Data(request, base::as_byte_span(body));
++  }
++  EmitNetworkOverrideAudit(request, *rule,
++                           cors_preflight ? "preflight-mock-cors-options" : "preflight-mock",
++                           !cors_preflight, body.size());
++  Finish(request, net::OK, "network-override-preflight-mock");
++
++  *out_head = std::move(head);
++  if (!(loader_options & mojom::kURLLoadOptionReadAndDiscardBody)) {
++    body_stream->reset();
++    *consumer_handle = std::move(new_consumer);
++    if (!body.empty() && total_written_bytes) {
++      *total_written_bytes += base::ByteSize(body.size());
++    }
++  }
++  return true;
 +}
 +}
 +#endif
@@ -2225,10 +3980,19 @@
  
  #include <tuple>
  
-@@ -300,6 +301,8 @@
+@@ -192,6 +193,7 @@
+   CHECK_EQ(GetIsolate(), script_state_->GetIsolate());
+   MainThreadDebugger::Instance(GetIsolate())
+       ->ContextWillBeDestroyed(script_state_);
++  v8trace_env::EmitLifecycle("context-destroyed", GetIsolate(), context, GetFrame()->DomWindow() ? GetFrame()->DomWindow()->Url().GetString().Utf8() : std::string(), GetFrame()->IsMainFrame() ? "window" : "iframe", World().IsMainWorld(), GetFrame()->IsMainFrame(), World().GetWorldId());
+   if (next_status == Lifecycle::kV8MemoryIsForciblyPurged ||
+       next_status == Lifecycle::kGlobalObjectIsDetached) {
+     // Clean up state on the global proxy, which will be reused.
+@@ -300,6 +302,9 @@
    }
  
    InstallConditionalFeatures();
++  v8trace_env::EmitLifecycle("context-created", GetIsolate(), context, GetFrame()->DomWindow()->Url().GetString().Utf8(), GetFrame()->IsMainFrame() ? "window" : "iframe", World().IsMainWorld(), GetFrame()->IsMainFrame(), World().GetWorldId());
 +  if (World().IsMainWorld())
 +    v8trace_env::Install(GetIsolate(), context, GetFrame()->DomWindow()->Url().GetString().Utf8());
  
@@ -2236,7 +4000,7 @@
      probe::DidCreateMainWorldContext(GetFrame());
 --- /dev/null
 +++ b/third_party/blink/renderer/bindings/core/v8/v8trace-env-source.h
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,400 @@
 +#ifndef V8TRACE_ENV_SOURCE_H_
 +#define V8TRACE_ENV_SOURCE_H_
 +namespace blink::v8trace_env { inline constexpr char kSource[] = R"V8TRACE((function installDiagnosticHooks(bindingName, maxEvents, recordingGate) {
@@ -2609,6 +4373,16 @@
 +        ["Element", ["getAttribute", "setAttribute", "querySelector", "querySelectorAll", "getBoundingClientRect"]],
 +        ["HTMLCanvasElement", ["getContext", "toDataURL", "toBlob"]],
 +        ["CanvasRenderingContext2D", ["fillText", "measureText", "getImageData", "putImageData", "fillRect", "drawImage"]],
++        ["WebGLRenderingContext", ["getParameter", "getExtension", "getSupportedExtensions", "readPixels", "getShaderPrecisionFormat"]],
++        ["WebGL2RenderingContext", ["getParameter", "getExtension", "getSupportedExtensions", "readPixels", "getShaderPrecisionFormat"]],
++        ["AudioContext", ["createOscillator", "createDynamicsCompressor", "createAnalyser"]],
++        ["OfflineAudioContext", ["createOscillator", "createDynamicsCompressor", "createAnalyser", "startRendering"]],
++        ["RTCPeerConnection", ["createOffer", "createAnswer", "setLocalDescription", "createDataChannel"]],
++        ["BroadcastChannel", ["postMessage", "close"]],
++        ["ServiceWorkerContainer", ["register", "getRegistration", "getRegistrations"]],
++        ["Worker", ["postMessage", "terminate"]],
++        ["SharedWorker", ["port"]],
++        ["Performance", ["now", "getEntries", "getEntriesByType"]],
 +        ["Storage", ["getItem", "setItem", "removeItem", "clear", "key"]],
 +        ["XMLHttpRequest", ["open", "send", "setRequestHeader", "getResponseHeader", "getAllResponseHeaders"]],
 +        ["Crypto", ["getRandomValues", "randomUUID"]],
@@ -2621,7 +4395,7 @@
 +        if (typeof constructor === "function") install(constructor.prototype, name, members);
 +    }
 +    if (typeof global.Document === "function") install(global.Document.prototype, "Document", ["cookie"]);
-+    install(global, "WindowOrWorkerGlobalScope", ["fetch", "setTimeout", "setInterval", "queueMicrotask", "atob", "btoa"]);
++    install(global, "WindowOrWorkerGlobalScope", ["fetch", "setTimeout", "setInterval", "queueMicrotask", "atob", "btoa", "eval"]);
 +    install(Math, "Math", ["random"]);
 +    announceReady();
 +})("__v8trace_native_env_sink",9007199254740991,true);
@@ -2629,7 +4403,7 @@
 +#endif
 --- /dev/null
 +++ b/third_party/blink/renderer/bindings/core/v8/v8trace-env.h
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,102 @@
 +#ifndef THIRD_PARTY_BLINK_RENDERER_BINDINGS_CORE_V8_V8TRACE_ENV_H_
 +#define THIRD_PARTY_BLINK_RENDERER_BINDINGS_CORE_V8_V8TRACE_ENV_H_
 +
@@ -2671,6 +4445,25 @@
 +  output.Set("contextId", v8_inspector::V8ContextInfo::executionContextId(context));
 +  output.Set("isolateAddress", v8trace_browser::Address(isolate));
 +  info.GetReturnValue().Set(v8trace_browser::Emit(kCategory, "env", std::move(output)));
++}
++inline constexpr const char* kLifecycleCategory = "disabled-by-default-v8.lifecycle";
++inline void EmitLifecycle(const char* kind, v8::Isolate* isolate,
++                          v8::Local<v8::Context> context, const std::string& url,
++                          const char* realm_kind, bool is_main_world,
++                          bool is_main_frame, int world_id) {
++  if (!v8trace_browser::Enabled(kLifecycleCategory)) return;
++  base::DictValue record;
++  record.Set("kind", kind);
++  record.Set("lifecycleProtocol", "v8trace/lifecycle/1");
++  record.Set("url", url);
++  record.Set("realmKind", realm_kind);
++  record.Set("isMainWorld", is_main_world);
++  record.Set("isMainFrame", is_main_frame);
++  record.Set("worldId", world_id);
++  record.Set("transport", "native");
++  record.Set("contextId", v8_inspector::V8ContextInfo::executionContextId(context));
++  record.Set("isolateAddress", v8trace_browser::Address(isolate));
++  v8trace_browser::Emit(kLifecycleCategory, "lifecycle", std::move(record));
 +}
 +inline void Install(v8::Isolate* isolate, v8::Local<v8::Context> context, const std::string& url) {
 +  if (!v8trace_browser::Enabled(kCategory) && !base::CommandLine::ForCurrentProcess()->HasSwitch("v8-trace-env-hooks")) return;
@@ -2723,14 +4516,44 @@
  
  #include <memory>
  #include <tuple>
-@@ -298,6 +299,7 @@
+@@ -92,6 +93,7 @@
+   }
+ 
+   v8::Local<v8::Context> context = script_state_->GetContext();
++  v8trace_env::EmitLifecycle("context-destroyed", isolate_, context, global_scope_->Url().GetString().Utf8(), global_scope_->IsWorkletGlobalScope() ? "worklet" : "worker", true, false, world_->GetWorldId());
+   // After disposing the world, all Blink->V8 references are gone. Blink
+   // stand-alone GCs may collect the WorkerOrWorkletGlobalScope because there
+   // are no more roots (V8->Blink references that are actually found by
+@@ -298,6 +300,8 @@
    // and V8 can extend the context with origin trial features.
    isolate_->InstallConditionalFeatures(script_state_->GetContext());
    ExtensionsRegistry::GetInstance().InstallExtensions(script_state_);
++  v8trace_env::EmitLifecycle("context-created", isolate_, script_state_->GetContext(), global_scope_->Url().GetString().Utf8(), global_scope_->IsWorkletGlobalScope() ? "worklet" : "worker", true, false, world_->GetWorldId());
 +  v8trace_env::Install(isolate_, script_state_->GetContext(), global_scope_->Url().GetString().Utf8());
  }
  
  void WorkerOrWorkletScriptController::DisableEvalInternal(
+--- a/third_party/blink/renderer/core/animation/document_timeline.cc
++++ b/third_party/blink/renderer/core/animation/document_timeline.cc
+@@ -29,6 +29,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/animation/document_timeline.h"
++#include "base/trace_event/v8trace-deterministic.h"
+ 
+ #include "cc/animation/animation_id_provider.h"
+ #include "third_party/blink/public/platform/platform.h"
+@@ -171,6 +172,10 @@
+   if (!IsActive()) {
+     return std::nullopt;
+   }
++  double v8trace_tl_ms = 0.0;
++  if (v8trace_deterministic::CurrentTimelineTime(&v8trace_tl_ms)) {
++    return base::Milliseconds(v8trace_tl_ms);
++  }
+ 
+   std::optional<base::TimeDelta> result =
+       playback_rate_ == 0
 --- a/third_party/blink/renderer/core/dom/document.cc
 +++ b/third_party/blink/renderer/core/dom/document.cc
 @@ -28,6 +28,7 @@
@@ -2784,6 +4607,52 @@
  }
  
  bool Document::CookiesEnabled() const {
+--- a/third_party/blink/renderer/core/dom/events/event.cc
++++ b/third_party/blink/renderer/core/dom/events/event.cc
+@@ -21,6 +21,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/dom/events/event.h"
++#include "base/trace_event/v8trace-deterministic.h"
+ 
+ #include "third_party/blink/renderer/core/dom/css_pseudo_element.h"
+ #include "third_party/blink/renderer/core/dom/events/event_dispatcher.h"
+@@ -381,6 +382,10 @@
+   if (!script_state) {
+     return 0;
+   }
++  double v8trace_ts = 0.0;
++  if (v8trace_deterministic::EventTimestampFor(this, &v8trace_ts)) {
++    return v8trace_ts;
++  }
+ 
+   if (auto* window = LocalDOMWindow::From(script_state)) {
+     Performance* performance = DOMWindowPerformance::performance(*window);
+--- a/third_party/blink/renderer/core/dom/scripted_animation_controller.cc
++++ b/third_party/blink/renderer/core/dom/scripted_animation_controller.cc
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/dom/scripted_animation_controller.h"
++#include "base/trace_event/v8trace-deterministic.h"
+ 
+ #include "third_party/blink/public/mojom/frame/lifecycle.mojom-blink.h"
+ #include "third_party/blink/renderer/core/css/media_query_list_listener.h"
+@@ -178,8 +179,12 @@
+   if (!GetExecutionContext())
+     return;
+ 
+-  callback_collection_.ExecuteFrameCallbacks(current_frame_time_ms_,
+-                                             current_frame_legacy_time_ms_);
++  double v8trace_frame_ms = current_frame_time_ms_;
++  double v8trace_legacy_ms = current_frame_legacy_time_ms_;
++  v8trace_deterministic::NextAnimationFrameTime(&v8trace_frame_ms,
++                                                &v8trace_legacy_ms);
++  callback_collection_.ExecuteFrameCallbacks(v8trace_frame_ms,
++                                             v8trace_legacy_ms);
+ }
+ 
+ void ScriptedAnimationController::CallMediaQueryListListeners() {
 --- /dev/null
 +++ b/third_party/blink/renderer/core/execution_context/v8trace-state.h
 @@ -0,0 +1,49 @@
@@ -2878,6 +4747,66 @@
  
    virtual_time_pauser_ =
        frame_->GetFrameScheduler()->CreateWebScopedVirtualTimePauser(
+--- a/third_party/blink/renderer/core/timezone/timezone_controller.cc
++++ b/third_party/blink/renderer/core/timezone/timezone_controller.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "third_party/blink/renderer/core/timezone/timezone_controller.h"
+ 
++#include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+@@ -93,6 +94,21 @@
+ 
+ TimeZoneController::TimeZoneController() {
+   DCHECK(IsMainThread());
++  if (base::CommandLine::InitializedForCurrentProcess()) {
++    std::string v8trace_tz =
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++            "v8-trace-timezone");
++    if (!v8trace_tz.empty() && v8trace_tz.size() <= 128) {
++      std::unique_ptr<icu::TimeZone> tz(icu::TimeZone::createTimeZone(
++          icu::UnicodeString(v8trace_tz.c_str(), -1, US_INV)));
++      if (tz && *tz != icu::TimeZone::getUnknown()) {
++        icu::TimeZone::adoptDefault(tz.release());
++        override_timezone_id_ = String::FromUtf8(v8trace_tz);
++        host_timezone_id_ = override_timezone_id_;
++        return;
++      }
++    }
++  }
+   if (!base::FeatureList::IsEnabled(kLazyBlinkTimezoneInit)) {
+     host_timezone_id_ = GetCurrentTimezoneId();
+   }
+--- a/third_party/blink/renderer/core/timing/performance.cc
++++ b/third_party/blink/renderer/core/timing/performance.cc
+@@ -30,6 +30,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/timing/performance.h"
++#include "base/trace_event/v8trace-deterministic.h"
+ 
+ #include <algorithm>
+ #include <optional>
+@@ -347,6 +348,8 @@
+ }
+ 
+ DOMHighResTimeStamp Performance::timeOrigin() const {
++  double v8trace_origin = 0.0;
++  if (v8trace_deterministic::TimeOrigin(&v8trace_origin)) return v8trace_origin;
+   DCHECK(!time_origin_.is_null());
+   base::TimeDelta time_origin_from_zero_monotonic =
+       time_origin_ - base::TimeTicks();
+@@ -1320,6 +1323,8 @@
+ }
+ 
+ DOMHighResTimeStamp Performance::now() const {
++  double v8trace_now = 0.0;
++  if (v8trace_deterministic::NextPerformanceNow(&v8trace_now)) return v8trace_now;
+   return MonotonicTimeToDOMHighResTimeStamp(base::TimeTicks::Now());
+ }
+ 
 --- a/third_party/blink/renderer/modules/cookie_store/cookie_store.cc
 +++ b/third_party/blink/renderer/modules/cookie_store/cookie_store.cc
 @@ -3,6 +3,7 @@
@@ -2888,18 +4817,19 @@
  
  #include <algorithm>
  #include <cstddef>
-@@ -502,6 +503,10 @@
+@@ -502,6 +503,11 @@
                           const CookieStoreGetOptions* options,
                           GetAllForUrlCallback backend_result_converter,
                           ExceptionState& exception_state) {
 +  v8trace_state::ApiScope trace_scope(ExecutionContext::From(script_state), "cookie", "CookieStore.DoRead", exception_state);
-+  const bool trace_enabled = ::v8trace_state::Enabled("cookie");
-+  const auto trace_operation = trace_enabled ? ::v8trace_state::Operations().back().id : std::string();
++  const auto& trace_ops = ::v8trace_state::Operations();
++  const bool trace_enabled = ::v8trace_state::Enabled("cookie") && !trace_ops.empty();
++  const auto trace_operation = trace_enabled ? trace_ops.back().id : std::string();
 +
    ExecutionContext* context = ExecutionContext::From(script_state);
    if (!context->GetSecurityOrigin()->CanAccessCookies()) {
      exception_state.ThrowSecurityError(
-@@ -529,6 +534,30 @@
+@@ -529,6 +535,30 @@
    probe::ShouldApplyDevtoolsCookieSettingOverrides(
        GetExecutionContext(), &should_apply_devtools_overrides);
  
@@ -2930,18 +4860,19 @@
    backend_->GetAllForUrl(
        cookie_url, default_site_for_cookies_, default_top_frame_origin_,
        context->GetStorageAccessApiStatus(), std::move(backend_options),
-@@ -586,6 +615,10 @@
+@@ -586,6 +616,11 @@
      ScriptState* script_state,
      const CookieInit* options,
      ExceptionState& exception_state) {
 +  v8trace_state::ApiScope trace_scope(ExecutionContext::From(script_state), "cookie", "CookieStore.DoWrite", exception_state);
-+  const bool trace_enabled = ::v8trace_state::Enabled("cookie");
-+  const auto trace_operation = trace_enabled ? ::v8trace_state::Operations().back().id : std::string();
++  const auto& trace_ops = ::v8trace_state::Operations();
++  const bool trace_enabled = ::v8trace_state::Enabled("cookie") && !trace_ops.empty();
++  const auto trace_operation = trace_enabled ? trace_ops.back().id : std::string();
 +
    ExecutionContext* context = ExecutionContext::From(script_state);
    if (!context->GetSecurityOrigin()->CanAccessCookies()) {
      exception_state.ThrowSecurityError(
-@@ -620,12 +653,31 @@
+@@ -620,12 +655,31 @@
  
    auto* resolver = MakeGarbageCollected<ScriptPromiseResolver<IDLUndefined>>(
        script_state, exception_state.GetContext());
@@ -2973,6 +4904,35 @@
 -               WrapPersistent(resolver)));
 +      std::move(trace_callback));
    return resolver->Promise();
+ }
+ 
+--- a/third_party/blink/renderer/modules/crypto/crypto.cc
++++ b/third_party/blink/renderer/modules/crypto/crypto.cc
+@@ -27,6 +27,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/modules/crypto/crypto.h"
++#include "base/trace_event/v8trace-deterministic.h"
+ 
+ #include "crypto/random.h"
+ #include "third_party/blink/renderer/core/dom/quota_exceeded_error.h"
+@@ -75,11 +76,17 @@
+                        array->byteLength()));
+     return NotShared<DOMArrayBufferView>(nullptr);
+   }
+-  crypto::RandBytes(array->ByteSpan());
++  if (!v8trace_deterministic::FillRandomBytes(array->ByteSpan())) {
++    crypto::RandBytes(array->ByteSpan());
++  }
+   return array;
+ }
+ 
+ String Crypto::randomUUID() {
++  std::string v8trace_uuid;
++  if (v8trace_deterministic::RandomUuid(&v8trace_uuid)) {
++    return String::FromUtf8(v8trace_uuid);
++  }
+   return CreateCanonicalUuidString();
  }
  
 --- a/third_party/blink/renderer/modules/indexeddb/idb_cursor.cc
@@ -4145,6 +6105,461 @@
    if (!should_enqueue_events_)
      return true;
    if (!DomWindow())
+--- a/third_party/blink/renderer/modules/websockets/dom_websocket.cc
++++ b/third_party/blink/renderer/modules/websockets/dom_websocket.cc
+@@ -29,6 +29,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/modules/websockets/dom_websocket.h"
++#include "third_party/blink/renderer/modules/websockets/v8trace-ws-override.h"
+ 
+ #include <optional>
+ #include <string>
+@@ -338,6 +339,12 @@
+   }
+ 
+   DCHECK(channel_);
++  if (v8trace_ws_override::HasAnySendRule()) {
++    if (v8trace_ws_override::ApplyTextRule(url().GetString().Utf8(), "send", &encoded_message, this)) {
++      NotifyWebSocketActivity();
++      return;
++    }
++  }
+   buffered_amount_ += encoded_message.length();
+   channel_->Send(encoded_message, /*watcher=*/nullptr);
+   NotifyWebSocketActivity();
+@@ -357,6 +364,22 @@
+     return;
+   }
+   DCHECK(channel_);
++  if (v8trace_ws_override::HasAnySendRule()) {
++    std::string v8trace_ws_bin;
++    int act = v8trace_ws_override::ApplyBinaryRule(
++        url().GetString().Utf8(), "send", binary_data->ByteSpan(), &v8trace_ws_bin, this);
++    if (act == 2) {
++      NotifyWebSocketActivity();
++      return;
++    }
++    if (act == 1) {
++      DOMArrayBuffer* patched = DOMArrayBuffer::Create(base::as_byte_span(v8trace_ws_bin));
++      buffered_amount_ += patched->ByteLength();
++      channel_->Send(*patched, 0, patched->ByteLength(), /*watcher=*/nullptr);
++      NotifyWebSocketActivity();
++      return;
++    }
++  }
+   buffered_amount_ += binary_data->ByteLength();
+   channel_->Send(*binary_data, 0, binary_data->ByteLength(),
+                  /*watcher=*/nullptr);
+@@ -377,6 +400,24 @@
+     return;
+   }
+   DCHECK(channel_);
++  if (v8trace_ws_override::HasAnySendRule()) {
++    std::string v8trace_ws_bin;
++    auto orig_span = array_buffer_view->buffer()->ByteSpan().subspan(
++        array_buffer_view->byteOffset(), array_buffer_view->byteLength());
++    int act = v8trace_ws_override::ApplyBinaryRule(
++        url().GetString().Utf8(), "send", orig_span, &v8trace_ws_bin, this);
++    if (act == 2) {
++      NotifyWebSocketActivity();
++      return;
++    }
++    if (act == 1) {
++      DOMArrayBuffer* patched = DOMArrayBuffer::Create(base::as_byte_span(v8trace_ws_bin));
++      buffered_amount_ += patched->ByteLength();
++      channel_->Send(*patched, 0, patched->ByteLength(), /*watcher=*/nullptr);
++      NotifyWebSocketActivity();
++      return;
++    }
++  }
+   buffered_amount_ += array_buffer_view->byteLength();
+   channel_->Send(*array_buffer_view->buffer(), array_buffer_view->byteOffset(),
+                  array_buffer_view->byteLength(), /*watcher=*/nullptr);
+@@ -396,8 +437,24 @@
+     return;
+   }
+   uint64_t size = binary_data->size();
++  DCHECK(channel_);
++  if (v8trace_ws_override::HasAnySendRule()) {
++    std::string v8trace_ws_blob;
++    int act = v8trace_ws_override::ApplyBlobSendRule(
++        url().GetString().Utf8(), size, &v8trace_ws_blob, this);
++    if (act == 2) {
++      NotifyWebSocketActivity();
++      return;
++    }
++    if (act == 1) {
++      DOMArrayBuffer* patched = DOMArrayBuffer::Create(base::as_byte_span(v8trace_ws_blob));
++      buffered_amount_ += patched->ByteLength();
++      channel_->Send(*patched, 0, patched->ByteLength(), /*watcher=*/nullptr);
++      NotifyWebSocketActivity();
++      return;
++    }
++  }
+   buffered_amount_ += size;
+-  DCHECK(channel_);
+ 
+   // When the runtime type of |binary_data| is File,
+   // binary_data->GetBlobDataHandle()->size() returns -1. However, in order to
+@@ -530,7 +587,16 @@
+     return;
+ 
+   DCHECK(origin_);
+-  event_queue_->Dispatch(MessageEvent::Create(msg, origin_));
++  String v8trace_msg = msg;
++  if (v8trace_ws_override::HasAnyReceiveRule()) {
++    std::string utf8_msg = msg.Utf8();
++    if (v8trace_ws_override::ApplyTextRule(url().GetString().Utf8(), "receive", &utf8_msg, this)) {
++      NotifyWebSocketActivity();
++      return;
++    }
++    v8trace_msg = String::FromUtf8(utf8_msg);
++  }
++  event_queue_->Dispatch(MessageEvent::Create(v8trace_msg, origin_));
+   NotifyWebSocketActivity();
+ }
+ 
+@@ -549,20 +615,43 @@
+   if (common_.GetState() != kOpen)
+     return;
+ 
++  std::string v8trace_ws_recv_bin;
++  Vector<base::span<const uint8_t>> v8trace_ws_chunks;
++  const Vector<base::span<const uint8_t>>* active_data = &data;
++  size_t active_size = size;
++  if (v8trace_ws_override::HasAnyReceiveRule()) {
++    std::string joined;
++    joined.reserve(size);
++    for (const auto& span : data) {
++      joined.append(reinterpret_cast<const char*>(span.data()), span.size());
++    }
++    int act = v8trace_ws_override::ApplyBinaryRule(
++        url().GetString().Utf8(), "receive", base::as_byte_span(joined),
++        &v8trace_ws_recv_bin, this);
++    if (act == 2) {
++      NotifyWebSocketActivity();
++      return;
++    }
++    if (act == 1) {
++      v8trace_ws_chunks.push_back(base::as_byte_span(v8trace_ws_recv_bin));
++      active_data = &v8trace_ws_chunks;
++      active_size = v8trace_ws_recv_bin.size();
++    }
++  }
+   switch (binary_type_) {
+     case V8BinaryType::Enum::kBlob: {
+       auto blob_data = std::make_unique<BlobData>();
+-      for (const auto& span : data) {
++      for (const auto& span : *active_data) {
+         blob_data->AppendBytes(span);
+       }
+       auto* blob = MakeGarbageCollected<Blob>(
+-          BlobDataHandle::Create(std::move(blob_data), size));
++          BlobDataHandle::Create(std::move(blob_data), active_size));
+       event_queue_->Dispatch(MessageEvent::Create(blob, origin_));
+       break;
+     }
+ 
+     case V8BinaryType::Enum::kArraybuffer:
+-      DOMArrayBuffer* array_buffer = DOMArrayBuffer::Create(data);
++      DOMArrayBuffer* array_buffer = DOMArrayBuffer::Create(*active_data);
+       event_queue_->Dispatch(MessageEvent::Create(array_buffer, origin_));
+       break;
+   }
+--- /dev/null
++++ b/third_party/blink/renderer/modules/websockets/v8trace-ws-override.h
+@@ -0,0 +1,290 @@
++#ifndef THIRD_PARTY_BLINK_RENDERER_MODULES_WEBSOCKETS_V8TRACE_WS_OVERRIDE_H_
++#define THIRD_PARTY_BLINK_RENDERER_MODULES_WEBSOCKETS_V8TRACE_WS_OVERRIDE_H_
++
++#include <cstdint>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/base64.h"
++#include "base/command_line.h"
++#include "base/containers/span.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/json/json_reader.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/trace_event/v8trace-browser-record.h"
++
++namespace blink::v8trace_ws_override {
++
++struct WsOverrideRule {
++  std::string url_pattern;
++  std::string direction;  // "send", "receive", or "both"
++  std::string match_payload;
++  std::string match_payload_bytes;  // decoded from optional matchPayloadHex
++  bool drop_frame = false;
++  bool has_replacement = false;
++  bool replacement_is_binary = false;
++  std::string replacement_payload;
++};
++
++struct WsOverrideConfig {
++  bool any_send = false;
++  bool any_receive = false;
++  std::vector<WsOverrideRule> rules;
++};
++
++inline bool GlobMatch(std::string_view text, std::string_view pattern) {
++  size_t ti = 0, pi = 0, star_pi = std::string_view::npos, star_ti = 0;
++  while (ti < text.size()) {
++    if (pi < pattern.size() && pattern[pi] == '*') {
++      star_pi = pi++;
++      star_ti = ti;
++    } else if (pi < pattern.size() &&
++               (pattern[pi] == '?' || pattern[pi] == text[ti])) {
++      ++ti;
++      ++pi;
++    } else if (star_pi != std::string_view::npos) {
++      pi = star_pi + 1;
++      ti = ++star_ti;
++    } else {
++      return false;
++    }
++  }
++  while (pi < pattern.size() && pattern[pi] == '*') ++pi;
++  return pi == pattern.size();
++}
++
++inline bool MatchPattern(std::string_view text, std::string_view pattern) {
++  if (pattern.empty()) return false;
++  if (pattern == "*") return true;
++  if (text.empty()) return false;
++  if (pattern.find('*') != std::string_view::npos ||
++      pattern.find('?') != std::string_view::npos) {
++    return GlobMatch(text, pattern);
++  }
++  return text.find(pattern) != std::string_view::npos;
++}
++
++inline bool DecodeHexString(std::string_view hex, std::string* out) {
++  out->clear();
++  if (hex.empty() || (hex.size() & 1u) != 0) return false;
++  out->reserve(hex.size() / 2);
++  auto nibble = [](char c) -> int {
++    if (c >= '0' && c <= '9') return c - '0';
++    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
++    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
++    return -1;
++  };
++  for (size_t i = 0; i < hex.size(); i += 2) {
++    int hi = nibble(hex[i]), lo = nibble(hex[i + 1]);
++    if (hi < 0 || lo < 0) return false;
++    out->push_back(static_cast<char>((hi << 4) | lo));
++  }
++  return true;
++}
++
++inline void ParseRuleList(const base::ListValue* list, WsOverrideConfig* cfg) {
++  if (!list) return;
++  for (const auto& item : *list) {
++    if (cfg->rules.size() >= 256) break;
++    const base::DictValue* dict = item.GetIfDict();
++    if (!dict) continue;
++    const std::string* dir = dict->FindString("wsDirection");
++    if (!dir || dir->empty()) continue;
++    std::string d = base::ToLowerASCII(*dir);
++    if (d != "send" && d != "receive" && d != "both") continue;
++    const std::string* up = dict->FindString("urlPattern");
++    if (!up || up->empty()) continue;
++    WsOverrideRule rule;
++    rule.url_pattern = *up;
++    rule.direction = d;
++    if (const std::string* mp = dict->FindString("matchPayload"); mp && !mp->empty()) {
++      rule.match_payload = *mp;
++    }
++    if (const std::string* mph = dict->FindString("matchPayloadHex"); mph && !mph->empty()) {
++      std::string decoded_hex;
++      if (DecodeHexString(*mph, &decoded_hex)) {
++        rule.match_payload_bytes = std::move(decoded_hex);
++      }
++    }
++    rule.drop_frame = dict->FindBool("dropFrame").value_or(false);
++    if (const std::string* b64 = dict->FindString("replacementPayloadBase64");
++        b64 && !b64->empty()) {
++      std::string decoded;
++      if (base::Base64Decode(*b64, &decoded) && decoded.size() <= 16777216) {
++        rule.has_replacement = true;
++        rule.replacement_is_binary = true;
++        rule.replacement_payload = std::move(decoded);
++      }
++    } else if (const std::string* rep = dict->FindString("replacementPayload")) {
++      if (rep->size() <= 16777216) {
++        rule.has_replacement = true;
++        rule.replacement_is_binary = false;
++        rule.replacement_payload = *rep;
++      }
++    }
++    if (!rule.drop_frame && !rule.has_replacement) continue;
++    if (d == "send" || d == "both") cfg->any_send = true;
++    if (d == "receive" || d == "both") cfg->any_receive = true;
++    cfg->rules.push_back(std::move(rule));
++  }
++}
++
++inline const WsOverrideConfig& GetWsOverrides() {
++  static const WsOverrideConfig* config = []() {
++    auto* cfg = new WsOverrideConfig();
++    if (!base::CommandLine::InitializedForCurrentProcess()) return cfg;
++    const auto* cmd = base::CommandLine::ForCurrentProcess();
++    if (!cmd || !cmd->HasSwitch("v8-trace-network-overrides")) return cfg;
++    base::FilePath path = cmd->GetSwitchValuePath("v8-trace-network-overrides");
++    if (path.empty()) return cfg;
++    std::string raw;
++    if (!base::ReadFileToStringWithMaxSize(path, &raw, 33554432)) return cfg;
++    auto parsed = base::JSONReader::ReadDict(raw, base::JSON_PARSE_RFC);
++    if (!parsed) return cfg;
++    const std::string* proto = parsed->FindString("protocol");
++    if (!proto || (*proto != "v8trace/network-override/1" &&
++                   *proto != "v8trace/network-override/2" &&
++                   *proto != "v8trace/network-override/3")) {
++      return cfg;
++    }
++    ParseRuleList(parsed->FindList("rules"), cfg);
++    ParseRuleList(parsed->FindList("wsRules"), cfg);
++    return cfg;
++  }();
++  return *config;
++}
++
++inline bool HasAnySendRule() { return GetWsOverrides().any_send; }
++inline bool HasAnyReceiveRule() { return GetWsOverrides().any_receive; }
++
++inline void EmitAudit(std::string_view url,
++                      const WsOverrideRule& rule,
++                      const char* direction,
++                      const char* frame_type,
++                      bool dropped,
++                      size_t orig_bytes,
++                      size_t new_bytes,
++                      const void* socket_ptr = nullptr) {
++  if (!v8trace_browser::Enabled("disabled-by-default-v8.http")) return;
++  base::DictValue record;
++  record.Set("kind", "ws-override-applied");
++  record.Set("networkOverrideProtocol", "v8trace/network-override/3");
++  record.Set("wsOverrideProtocol", "v8trace/ws-override/1");
++  record.Set("transport", "native");
++  if (socket_ptr) record.Set("connectionId", v8trace_browser::Address(socket_ptr));
++  record.Set("url", std::string(url));
++  record.Set("urlPattern", rule.url_pattern);
++  record.Set("direction", direction);
++  record.Set("frameType", frame_type);
++  record.Set("dropped", dropped);
++  record.Set("originalBytes", base::NumberToString(orig_bytes));
++  record.Set("replacementBytes", base::NumberToString(new_bytes));
++  v8trace_browser::Http(std::move(record));
++}
++
++// Returns true if the frame should be DROPPED; otherwise updates |payload| if rewritten.
++inline bool ApplyTextRule(std::string_view url,
++                          const char* direction,
++                          std::string* payload,
++                          const void* socket_ptr = nullptr) {
++  const auto& cfg = GetWsOverrides();
++  if ((direction[0] == 's' && !cfg.any_send) ||
++      (direction[0] == 'r' && !cfg.any_receive)) {
++    return false;
++  }
++  for (const auto& rule : cfg.rules) {
++    if (rule.direction != "both" && rule.direction != direction) continue;
++    if (!MatchPattern(url, rule.url_pattern)) continue;
++    if (!rule.drop_frame && rule.has_replacement && rule.replacement_is_binary) {
++      continue;  // Do not apply binary-only replacement to UTF-8 text frames.
++    }
++    if (!rule.match_payload_bytes.empty()) continue;
++    if (!rule.match_payload.empty() &&
++        !MatchPattern(*payload, rule.match_payload)) {
++      continue;
++    }
++    const size_t orig_len = payload->size();
++    if (rule.drop_frame) {
++      EmitAudit(url, rule, direction, "text", true, orig_len, 0, socket_ptr);
++      return true;
++    }
++    if (rule.has_replacement) {
++      *payload = rule.replacement_payload;
++      EmitAudit(url, rule, direction, "text", false, orig_len, payload->size(), socket_ptr);
++    }
++    return false;
++  }
++  return false;
++}
++
++// Returns 0 = unchanged, 1 = rewritten into |out_bytes|, 2 = drop frame.
++inline int ApplyBinaryRule(std::string_view url,
++                           const char* direction,
++                           base::span<const uint8_t> bytes,
++                           std::string* out_bytes,
++                           const void* socket_ptr = nullptr) {
++  const auto& cfg = GetWsOverrides();
++  if ((direction[0] == 's' && !cfg.any_send) ||
++      (direction[0] == 'r' && !cfg.any_receive)) {
++    return 0;
++  }
++  std::string_view sv(reinterpret_cast<const char*>(bytes.data()), bytes.size());
++  for (const auto& rule : cfg.rules) {
++    if (rule.direction != "both" && rule.direction != direction) continue;
++    if (!MatchPattern(url, rule.url_pattern)) continue;
++    if (!rule.drop_frame && rule.has_replacement && !rule.replacement_is_binary) {
++      continue;  // Do not silently inject text-only replacement into binary frames.
++    }
++    if (!rule.match_payload_bytes.empty() &&
++        sv.find(rule.match_payload_bytes) == std::string_view::npos) {
++      continue;
++    }
++    if (!rule.match_payload.empty() && !MatchPattern(sv, rule.match_payload)) {
++      continue;
++    }
++    if (rule.drop_frame) {
++      EmitAudit(url, rule, direction, "binary", true, bytes.size(), 0, socket_ptr);
++      return 2;
++    }
++    if (rule.has_replacement) {
++      *out_bytes = rule.replacement_payload;
++      EmitAudit(url, rule, direction, "binary", false, bytes.size(), out_bytes->size(), socket_ptr);
++      return 1;
++    }
++    return 0;
++  }
++  return 0;
++}
++
++// Handles URL-level drop or static binary replacement for Blob sends without sync Blob I/O.
++inline int ApplyBlobSendRule(std::string_view url,
++                             uint64_t blob_size,
++                             std::string* out_bytes,
++                             const void* socket_ptr = nullptr) {
++  const auto& cfg = GetWsOverrides();
++  if (!cfg.any_send) return 0;
++  for (const auto& rule : cfg.rules) {
++    if (rule.direction != "both" && rule.direction != "send") continue;
++    if (!MatchPattern(url, rule.url_pattern)) continue;
++    if (!rule.match_payload.empty() || !rule.match_payload_bytes.empty()) continue;
++    if (rule.drop_frame) {
++      EmitAudit(url, rule, "send", "blob", true, static_cast<size_t>(blob_size), 0, socket_ptr);
++      return 2;
++    }
++    if (rule.has_replacement && rule.replacement_is_binary) {
++      *out_bytes = rule.replacement_payload;
++      EmitAudit(url, rule, "send", "blob", false, static_cast<size_t>(blob_size), out_bytes->size(), socket_ptr);
++      return 1;
++    }
++    return 0;
++  }
++  return 0;
++}
++
++}  // namespace blink::v8trace_ws_override
++
++#endif
 --- a/third_party/blink/renderer/modules/websockets/websocket_channel_impl.cc
 +++ b/third_party/blink/renderer/modules/websockets/websocket_channel_impl.cc
 @@ -29,6 +29,7 @@
@@ -4627,7 +7042,7 @@
 +#endif
 --- /dev/null
 +++ b/third_party/blink/renderer/platform/loader/fetch/v8trace-http.h
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,120 @@
 +#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_LOADER_FETCH_V8TRACE_HTTP_H_
 +#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_LOADER_FETCH_V8TRACE_HTTP_H_
 +
@@ -4734,10 +7149,9 @@
 +  state.bytes += bytes.size();
 +}
 +inline void Finish(uint64_t id, const char* layer, int64_t expected, bool success) {
-+  if (!Enabled()) return;
 +  auto found = States().find(Key(id, layer));
 +  if (found == States().end()) return;
-+  if (found->second.id.empty()) { States().erase(found); return; }
++  if (!Enabled() || found->second.id.empty()) { States().erase(found); return; }
 +  const auto& state = found->second;
 +  base::DictValue record;
 +  record.Set("kind", "complete"); record.Set("requestId", state.id);

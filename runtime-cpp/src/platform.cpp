@@ -1,4 +1,5 @@
 #include "v8trace/core.h"
+#include <zlib.h>
 #include <algorithm>
 #include <chrono>
 #include <array>
@@ -317,13 +318,41 @@ void prepare_permissions(const fs::path& executable) {
       if (!EqualSid(&allowed->SidStart, sid)) continue;
       auto mask = allowed->Mask; MapGenericMask(&mask, &mapping); inheritable |= mask;
     }
-    auto required = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    const ACCESS_MASK required = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
     permitted = (inheritable & required) == required;
   }
   if (!result && !permitted) { EXPLICIT_ACCESSW access{}; access.grfAccessPermissions = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE; access.grfAccessMode = GRANT_ACCESS; access.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT; access.Trustee.TrusteeForm = TRUSTEE_IS_SID; access.Trustee.ptstrName = reinterpret_cast<LPWSTR>(sid); result = SetEntriesInAclW(1, &access, acl, &updated); if (!result) result = SetNamedSecurityInfoW(const_cast<LPWSTR>(directory.c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, updated, nullptr); }
   if (updated) LocalFree(updated); if (security) LocalFree(security); LocalFree(sid); if (result) throw std::runtime_error("Browser LPAC ACL initialization failed: " + std::to_string(result));
 #else
   if (::access(executable.c_str(), X_OK)) throw std::runtime_error("Browser executable lacks execute permission");
+#endif
+}
+void grant_lpac_readonly(const fs::path& file) {
+#ifdef _WIN32
+  PSID sid = nullptr;
+  if (!ConvertStringSidToSidW(L"S-1-15-2-2", &sid)) throw std::runtime_error("LPAC SID lookup failed");
+  PACL acl = nullptr, updated = nullptr; PSECURITY_DESCRIPTOR security = nullptr;
+  auto target = logical_path(fs::absolute(file).lexically_normal());
+  target.make_preferred();
+  auto result = GetNamedSecurityInfoW(target.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &acl, nullptr, &security);
+  if (!result) {
+    EXPLICIT_ACCESSW access{};
+    access.grfAccessPermissions = FILE_GENERIC_READ;
+    access.grfAccessMode = GRANT_ACCESS;
+    access.grfInheritance = NO_INHERITANCE;
+    access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    access.Trustee.ptstrName = reinterpret_cast<LPWSTR>(sid);
+    result = SetEntriesInAclW(1, &access, acl, &updated);
+    if (!result) {
+      result = SetNamedSecurityInfoW(const_cast<LPWSTR>(target.c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, updated, nullptr);
+    }
+  }
+  if (updated) LocalFree(updated);
+  if (security) LocalFree(security);
+  LocalFree(sid);
+  if (result) throw std::runtime_error("LPAC readonly file ACL failed: " + std::to_string(result));
+#else
+  (void)file;
 #endif
 }
 #ifdef _WIN32
@@ -543,6 +572,65 @@ uint64_t pointer_frame_hash(const void* pixels, size_t count) {
 std::string pointer_hash_hex(uint64_t hash) {
   std::ostringstream out; out << std::hex << std::setfill('0') << std::setw(16) << hash; return out.str();
 }
+void write_bgra_image(const fs::path& output, int width, int height, const uint8_t* bgra) {
+  const auto ext = lower(utf8(output.extension()));
+  if (ext == ".png") {
+    const size_t stride = size_t(width) * 4 + 1;
+    std::vector<uint8_t> raw(stride * size_t(height), 0);
+    for (int row = 0; row < height; ++row) {
+      uint8_t* dst = raw.data() + size_t(row) * stride;
+      dst[0] = 0;
+      const uint8_t* src = bgra + size_t(row) * size_t(width) * 4;
+      for (int col = 0; col < width; ++col) {
+        dst[1 + size_t(col) * 4 + 0] = src[size_t(col) * 4 + 2];
+        dst[1 + size_t(col) * 4 + 1] = src[size_t(col) * 4 + 1];
+        dst[1 + size_t(col) * 4 + 2] = src[size_t(col) * 4 + 0];
+        dst[1 + size_t(col) * 4 + 3] = 255;
+      }
+    }
+    uLongf comp_bound = compressBound(uLong(raw.size()));
+    std::vector<uint8_t> compressed(comp_bound);
+    if (compress2(compressed.data(), &comp_bound, raw.data(), uLong(raw.size()), 1) == Z_OK) {
+      compressed.resize(comp_bound);
+      std::string png;
+      png.reserve(64 + compressed.size());
+      const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
+      png.append(reinterpret_cast<const char*>(sig), 8);
+      auto append_u32 = [&](uint32_t v) {
+        char b[4] = {char((v >> 24) & 0xFF), char((v >> 16) & 0xFF), char((v >> 8) & 0xFF), char(v & 0xFF)};
+        png.append(b, 4);
+      };
+      auto append_chunk = [&](const char type[4], const uint8_t* data, size_t len) {
+        append_u32(uint32_t(len));
+        png.append(type, 4);
+        if (len > 0) png.append(reinterpret_cast<const char*>(data), len);
+        uLong crc = crc32(0L, Z_NULL, 0);
+        crc = crc32(crc, reinterpret_cast<const Bytef*>(type), 4);
+        if (len > 0) crc = crc32(crc, data, uInt(len));
+        append_u32(uint32_t(crc));
+      };
+      uint8_t ihdr[13] = {
+          uint8_t((width >> 24) & 0xFF), uint8_t((width >> 16) & 0xFF), uint8_t((width >> 8) & 0xFF), uint8_t(width & 0xFF),
+          uint8_t((height >> 24) & 0xFF), uint8_t((height >> 16) & 0xFF), uint8_t((height >> 8) & 0xFF), uint8_t(height & 0xFF),
+          8, 6, 0, 0, 0};
+      append_chunk("IHDR", ihdr, 13);
+      append_chunk("IDAT", compressed.data(), compressed.size());
+      append_chunk("IEND", nullptr, 0);
+      write_file(output, png);
+      return;
+    }
+  }
+  const size_t length = size_t(width) * size_t(height) * 4;
+  std::string bytes(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + length, '\0');
+  auto* file = reinterpret_cast<BITMAPFILEHEADER*>(bytes.data());
+  file->bfType = 0x4D42; file->bfSize = DWORD(bytes.size()); file->bfOffBits = DWORD(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER));
+  BITMAPINFOHEADER header{};
+  header.biSize = sizeof(BITMAPINFOHEADER); header.biWidth = width; header.biHeight = -height;
+  header.biPlanes = 1; header.biBitCount = 32; header.biCompression = BI_RGB;
+  std::memcpy(bytes.data() + sizeof(BITMAPFILEHEADER), &header, sizeof(BITMAPINFOHEADER));
+  std::memcpy(bytes.data() + sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER), bgra, length);
+  write_file(output, bytes);
+}
 bool pointer_bmp(HDC source, int x, int y, int width, int height, DWORD rop, const fs::path& output, std::string& error, double& nonwhite, double& nonblank, double& content, bool& blank, bool& flat, double& dominant, int& distinct, uint64_t& hash) {
   BITMAPINFO info{};
   info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -561,14 +649,8 @@ bool pointer_bmp(HDC source, int x, int y, int width, int height, DWORD rop, con
   blank = pointer_frame_blank(pixels, pixel_count, nonblank);
   pointer_frame_flatness(pixels, pixel_count, dominant, distinct, flat);
   hash = pointer_frame_hash(pixels, pixel_count);
-  const size_t length = size_t(width) * size_t(height) * 4;
-  std::string bytes(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + length, '\0');
-  auto* file = reinterpret_cast<BITMAPFILEHEADER*>(bytes.data());
-  file->bfType = 0x4D42; file->bfSize = DWORD(bytes.size()); file->bfOffBits = DWORD(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER));
-  std::memcpy(bytes.data() + sizeof(BITMAPFILEHEADER), &info.bmiHeader, sizeof(BITMAPINFOHEADER));
-  std::memcpy(bytes.data() + sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER), pixels, length);
+  write_bgra_image(output, width, height, static_cast<const uint8_t*>(pixels));
   DeleteObject(bitmap);
-  write_file(output, bytes);
   return true;
 }
 bool pointer_print_window(HWND window, int width, int height, const fs::path& output, std::string& error, double& nonwhite, double& nonblank, double& content, bool& blank, bool& flat, double& dominant, int& distinct, uint64_t& hash) {
@@ -589,14 +671,9 @@ bool pointer_print_window(HWND window, int width, int height, const fs::path& ou
   const DWORD code = GetLastError();
   SelectObject(memory, previous); DeleteDC(memory); if (screen) ReleaseDC(nullptr, screen);
   if (!printed) { DeleteObject(bitmap); error = "PrintWindow failed: " + std::to_string(code); return false; }
-  const size_t length = size_t(width) * size_t(height) * 4;
-  std::string bytes(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + length, '\0');
-  auto* file = reinterpret_cast<BITMAPFILEHEADER*>(bytes.data());
-  file->bfType = 0x4D42; file->bfSize = DWORD(bytes.size()); file->bfOffBits = DWORD(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER));
-  BITMAPINFOHEADER header = info.bmiHeader; header.biWidth = width; header.biHeight = -height;
-  std::memcpy(bytes.data() + sizeof(BITMAPFILEHEADER), &header, sizeof(BITMAPINFOHEADER));
+  std::vector<uint8_t> cropped(size_t(width) * size_t(height) * 4, 0);
   const auto* source_bytes = static_cast<const uint8_t*>(pixels);
-  auto* target_bytes = reinterpret_cast<uint8_t*>(bytes.data() + sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER));
+  uint8_t* target_bytes = cropped.data();
   for (int row = 0; row < height; ++row) {
     const int source_row = offset_y + row; if (source_row < 0 || source_row >= frame_height) continue;
     for (int column = 0; column < width; ++column) {
@@ -612,11 +689,9 @@ bool pointer_print_window(HWND window, int width, int height, const fs::path& ou
   pointer_frame_flatness(target_bytes, pixel_count, dominant, distinct, flat);
   hash = pointer_frame_hash(target_bytes, pixel_count);
   DeleteObject(bitmap);
-  write_file(output, bytes);
+  write_bgra_image(output, width, height, target_bytes);
   return true;
 }
-}
-#endif
 static bool pointer_dpi_ready() {
   static const bool ready = []() {
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
@@ -701,6 +776,8 @@ bool pointer_grab_bgra_layered(HWND window, int width, int height, int screen_x,
   }
   return false;
 }
+}
+#endif
 // Locates the Turnstile checkbox by its square outline inside the captured frame.
 // The real widget is a hollow square with a 1-2 px stroke and chamfered corners,
 // which defeats exact-corner sampling: the corner pixels read as background and an
@@ -971,10 +1048,99 @@ PointerSuccess pointer_detect_success(const std::vector<uint8_t>& pixels, int wi
   return best;
 }
 
-Json pointer_control(uint64_t process_id, std::string_view action, int x, int y, const fs::path& output) {
+std::vector<PointerTrajectoryPoint> generate_human_pointer_trajectory(int start_x, int start_y, int end_x, int end_y, uint64_t seed) {
+  auto mix64 = [](uint64_t& s) -> uint64_t {
+    s += 0x9e3779b97f4a7c15ULL;
+    uint64_t z = s;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+  };
+  auto unit_f = [&](uint64_t& s) -> double {
+    return double(mix64(s) >> 11) * (1.0 / 9007199254740992.0);
+  };
+  uint64_t state = seed;
+  if (state == 0) {
+    state = uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())
+          ^ (uint64_t(uint32_t(start_x)) << 32) ^ uint64_t(uint32_t(end_y));
+    if (state == 0) state = 0x517cc1b727220a95ULL;
+  }
+  const double dx = double(end_x - start_x);
+  const double dy = double(end_y - start_y);
+  const double dist = std::hypot(dx, dy);
+  std::vector<PointerTrajectoryPoint> points;
+  if (dist < 1.5) {
+    points.push_back({end_x, end_y, 8});
+    return points;
+  }
+  const double ux = dx / dist, uy = dy / dist;
+  const double nx = -uy, ny = ux;
+  const double side = unit_f(state) < 0.5 ? -1.0 : 1.0;
+  const double bow1_mag = std::clamp(dist * (0.10 + unit_f(state) * 0.14), dist > 40.0 ? 6.0 : 2.0, 120.0);
+  const double bow2_mag = std::clamp(dist * (0.04 + unit_f(state) * 0.11), 1.0, 85.0);
+  const double s_bend = unit_f(state) < 0.35 ? -side : side;
+  const double t1 = 0.24 + unit_f(state) * 0.14;
+  const double t2 = 0.66 + unit_f(state) * 0.16;
+  const double p1x = double(start_x) + dx * t1 + nx * side * bow1_mag;
+  const double p1y = double(start_y) + dy * t1 + ny * side * bow1_mag;
+  const double p2x = double(start_x) + dx * t2 + nx * s_bend * bow2_mag;
+  const double p2y = double(start_y) + dy * t2 + ny * s_bend * bow2_mag;
+
+  const bool do_overshoot = dist >= 80.0;
+  const double ov_len = do_overshoot ? (2.0 + unit_f(state) * 4.0) : 0.0;
+  const double ov_lat = do_overshoot ? ((unit_f(state) - 0.5) * 4.0) : 0.0;
+  const double aim_x = double(end_x) + ux * ov_len + nx * ov_lat;
+  const double aim_y = double(end_y) + uy * ov_len + ny * ov_lat;
+
+  const int steps = std::clamp(int(std::lround(14.0 + dist / 18.0)), 14, 48);
+  points.reserve(size_t(steps) + 6);
+  for (int i = 1; i <= steps; ++i) {
+    const double u = double(i) / double(steps);
+    // C2-continuous Fitts's law smootherstep easing (slow start -> cruise -> decelerate)
+    const double s = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+    const double inv = 1.0 - s;
+    double bx = inv * inv * inv * double(start_x)
+              + 3.0 * inv * inv * s * p1x
+              + 3.0 * inv * s * s * p2x
+              + s * s * s * aim_x;
+    double by = inv * inv * inv * double(start_y)
+              + 3.0 * inv * inv * s * p1y
+              + 3.0 * inv * s * s * p2y
+              + s * s * s * aim_y;
+    // Physiological hand micro-tremor, damped smoothly to zero near endpoints
+    const double tremor_env = std::sin(3.14159265358979323846 * u);
+    if (i < steps - 1 && tremor_env > 0.15) {
+      bx += (unit_f(state) - 0.5) * 2.4 * tremor_env;
+      by += (unit_f(state) - 0.5) * 2.4 * tremor_env;
+    }
+    // Non-uniform HID-like cadence: faster mid-flight (6..12ms), slower at edges (12..24ms)
+    const double edge_factor = 1.0 - tremor_env;
+    const uint64_t delay_ms = uint64_t(std::lround(6.0 + edge_factor * 12.0 + unit_f(state) * 6.0));
+    points.push_back({int(std::lround(bx)), int(std::lround(by)), std::clamp<uint64_t>(delay_ms, 5, 28)});
+  }
+  if (do_overshoot) {
+    const int settle_steps = 3 + int(mix64(state) % 3);
+    const double ox = double(points.back().x), oy = double(points.back().y);
+    for (int k = 1; k <= settle_steps; ++k) {
+      const double u = double(k) / double(settle_steps);
+      const double ease = 1.0 - (1.0 - u) * (1.0 - u);
+      const int sx = (k == settle_steps) ? end_x : int(std::lround(ox + (double(end_x) - ox) * ease));
+      const int sy = (k == settle_steps) ? end_y : int(std::lround(oy + (double(end_y) - oy) * ease));
+      const uint64_t settle_delay = 10 + (mix64(state) % 12);
+      points.push_back({sx, sy, settle_delay});
+    }
+  } else {
+    points.back().x = end_x;
+    points.back().y = end_y;
+  }
+  return points;
+}
+
+Json pointer_control(uint64_t process_id, std::string_view action, int x, int y, const fs::path& output,
+                     bool human_trajectory, uint64_t hold_ms) {
   Json result{{"action", std::string(action)}, {"processId", process_id}, {"ok", false}};
 #ifndef _WIN32
-  (void)x; (void)y; (void)output;
+  (void)x; (void)y; (void)output; (void)human_trajectory; (void)hold_ms;
   result["error"] = "pointer control requires Windows";
   return result;
 #else
@@ -1066,14 +1232,15 @@ Json pointer_control(uint64_t process_id, std::string_view action, int x, int y,
         pointer_dwm_flush();
       }
       ++rounds;
+      const auto out_ext = lower(utf8(output.extension())) == ".png" ? ".png" : ".bmp";
       if (!force_frame) {
-        fs::path candidate = output; candidate += ".printwindow.bmp";
+        fs::path candidate = output; candidate += ".printwindow"; candidate += out_ext;
         std::string candidate_error; double candidate_nonwhite = 0.0, candidate_nonblank = 0.0, candidate_content = 0.0, candidate_dominant = 0.0; bool candidate_blank = false, candidate_flat = false; int candidate_distinct = 0; uint64_t candidate_hash = 0;
         const bool captured = pointer_print_window(target.window, target.width, target.height, candidate, candidate_error, candidate_nonwhite, candidate_nonblank, candidate_content, candidate_blank, candidate_flat, candidate_dominant, candidate_distinct, candidate_hash);
         keep("printwindow-renderfullcontent", candidate, captured, captured && !fresh(candidate_hash), candidate_blank, candidate_flat, candidate_nonwhite, candidate_nonblank, candidate_content, candidate_dominant, candidate_distinct, candidate_hash, candidate_error);
       }
       if (!ok && !force_frame) {
-        fs::path candidate = output; candidate += ".windowdc.bmp";
+        fs::path candidate = output; candidate += ".windowdc"; candidate += out_ext;
         HDC window_dc = GetDC(target.window);
         std::string candidate_error; double candidate_nonwhite = 0.0, candidate_nonblank = 0.0, candidate_content = 0.0, candidate_dominant = 0.0; bool candidate_blank = false, candidate_flat = false; int candidate_distinct = 0; uint64_t candidate_hash = 0;
         const bool captured = window_dc != nullptr && pointer_bmp(window_dc, 0, 0, target.width, target.height, DWORD(SRCCOPY), candidate, candidate_error, candidate_nonwhite, candidate_nonblank, candidate_content, candidate_blank, candidate_flat, candidate_dominant, candidate_distinct, candidate_hash);
@@ -1082,7 +1249,7 @@ Json pointer_control(uint64_t process_id, std::string_view action, int x, int y,
       }
       if (!ok) {
         for (int variant = 0; variant < 2 && !ok; ++variant) {
-          fs::path candidate = output; candidate += (variant == 0 ? ".screen.bmp" : ".screen-nocaptureblt.bmp");
+          fs::path candidate = output; candidate += (variant == 0 ? ".screen" : ".screen-nocaptureblt"); candidate += out_ext;
           HDC screen = GetDC(nullptr);
           std::string candidate_error; double candidate_nonwhite = 0.0, candidate_nonblank = 0.0, candidate_content = 0.0, candidate_dominant = 0.0; bool candidate_blank = false, candidate_flat = false; int candidate_distinct = 0; uint64_t candidate_hash = 0;
           const DWORD rop = variant == 0 ? DWORD(SRCCOPY | CAPTUREBLT) : DWORD(SRCCOPY);
@@ -1168,34 +1335,267 @@ Json pointer_control(uint64_t process_id, std::string_view action, int x, int y,
       result["clickWhileBackground"] = !focused;
       if (!focused) result["foregroundWindow"] = uint64_t(reinterpret_cast<uintptr_t>(GetForegroundWindow()));
     }
-    const int start_x = std::max(0, screen_x - 120), start_y = std::max(0, screen_y - 80);
-    SetCursorPos(start_x, start_y);
-    std::this_thread::sleep_for(std::chrono::milliseconds(90));
     uint64_t move_events = 0;
-    for (int step = 1; step <= 3; ++step) {
-      const int step_x = start_x + (screen_x - start_x) * step / 3;
-      const int step_y = start_y + (screen_y - start_y) * step / 3;
-      if (pointer_move_absolute(step_x, step_y)) ++move_events;
-      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    uint64_t planned_moves = 0;
+    uint64_t prng = uint64_t(std::chrono::steady_clock::now().time_since_epoch().count())
+                  ^ (uint64_t(uint32_t(screen_x)) << 24) ^ uint64_t(uint32_t(screen_y));
+    auto next_u64 = [&]() -> uint64_t {
+      prng += 0x9e3779b97f4a7c15ULL;
+      uint64_t z = prng;
+      z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+      z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+      return z ^ (z >> 31);
+    };
+    if (human_trajectory) {
+      POINT cur{};
+      int start_x = std::max(0, screen_x - 160);
+      int start_y = std::max(0, screen_y - 95);
+      bool used_current_cursor = false;
+      if (GetCursorPos(&cur)) {
+        const double cur_dist = std::hypot(double(screen_x - cur.x), double(screen_y - cur.y));
+        if (cur_dist > 24.0 && cur_dist < 2600.0) {
+          start_x = cur.x;
+          start_y = cur.y;
+          used_current_cursor = true;
+        }
+      }
+      if (!used_current_cursor) {
+        const int off_x = 110 + int(next_u64() % 130);
+        const int off_y = 65 + int(next_u64() % 105);
+        const int sign_x = (next_u64() & 1) ? -1 : 1;
+        const int sign_y = (next_u64() & 1) ? -1 : 1;
+        start_x = std::clamp(screen_x + sign_x * off_x, target.screen_x + 12, std::max(target.screen_x + 12, target.screen_x + target.width - 12));
+        start_y = std::clamp(screen_y + sign_y * off_y, target.screen_y + 12, std::max(target.screen_y + 12, target.screen_y + target.height - 12));
+        pointer_move_absolute(start_x, start_y);
+        std::this_thread::sleep_for(std::chrono::milliseconds(35 + (next_u64() % 45)));
+      }
+      const auto path_points = generate_human_pointer_trajectory(start_x, start_y, screen_x, screen_y, next_u64());
+      planned_moves = uint64_t(path_points.size());
+      for (const auto& pt : path_points) {
+        if (pointer_move_absolute(pt.x, pt.y)) ++move_events;
+        std::this_thread::sleep_for(std::chrono::milliseconds(pt.delay_ms));
+      }
+      result["trajectoryMode"] = "bezier-fitts";
+      result["trajectoryStart"] = {{"x", start_x}, {"y", start_y}, {"fromCurrentCursor", used_current_cursor}};
+      result["plannedMoveEvents"] = planned_moves;
+    } else {
+      const int start_x = std::max(0, screen_x - 120), start_y = std::max(0, screen_y - 80);
+      SetCursorPos(start_x, start_y);
+      std::this_thread::sleep_for(std::chrono::milliseconds(90));
+      planned_moves = 3;
+      for (int step = 1; step <= 3; ++step) {
+        const int step_x = start_x + (screen_x - start_x) * step / 3;
+        const int step_y = start_y + (screen_y - start_y) * step / 3;
+        if (pointer_move_absolute(step_x, step_y)) ++move_events;
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      }
+      result["trajectoryMode"] = "linear-legacy";
+      result["plannedMoveEvents"] = planned_moves;
     }
     result["moveEvents"] = move_events;
     if (action == "move") {
-      const bool moved = move_events == 3;
+      const bool moved = move_events == planned_moves && planned_moves > 0;
       result["ok"] = moved;
-      if (!moved) result["error"] = "SendInput move delivered " + std::to_string(move_events) + " of 3 events";
+      if (!moved) result["error"] = "SendInput move delivered " + std::to_string(move_events) + " of " + std::to_string(planned_moves) + " events";
       return result;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    result["hoverMs"] = 150;
+    const uint64_t hover_ms = human_trajectory ? (95 + (next_u64() % 90)) : 150;
+    std::this_thread::sleep_for(std::chrono::milliseconds(hover_ms));
+    result["hoverMs"] = hover_ms;
+    const uint64_t effective_hold_ms = hold_ms > 0 ? hold_ms : (human_trajectory ? (52 + (next_u64() % 56)) : 40);
     const bool down = pointer_send_mouse(MOUSEEVENTF_LEFTDOWN);
-    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    if (down && effective_hold_ms > 0) {
+      if (human_trajectory && effective_hold_ms >= 500) {
+        // Subtle physiological micro-tremor during long Press & Hold challenges (e.g. PerimeterX)
+        uint64_t remaining = effective_hold_ms;
+        while (remaining > 0) {
+          const uint64_t chunk = std::min<uint64_t>(remaining, 320 + (next_u64() % 220));
+          std::this_thread::sleep_for(std::chrono::milliseconds(chunk));
+          remaining -= chunk;
+          if (remaining > 120) {
+            const int jx = screen_x + int(next_u64() % 3) - 1;
+            const int jy = screen_y + int(next_u64() % 3) - 1;
+            pointer_move_absolute(jx, jy);
+          }
+        }
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(effective_hold_ms));
+      }
+    }
     const bool up = pointer_send_mouse(MOUSEEVENTF_LEFTUP);
+    result["holdMs"] = effective_hold_ms;
     result["ok"] = down && up;
-    result["click"] = {{"clientX", x}, {"clientY", y}, {"screenX", screen_x}, {"screenY", screen_y}, {"down", down}, {"up", up}};
+    result["click"] = {{"clientX", x}, {"clientY", y}, {"screenX", screen_x}, {"screenY", screen_y}, {"down", down}, {"up", up}, {"holdMs", effective_hold_ms}};
     if (!result["ok"].get<bool>()) result["error"] = std::string("SendInput click failed: down=") + (down ? "true" : "false") + " up=" + (up ? "true" : "false");
     return result;
   }
   result["error"] = "unknown pointer action: " + std::string(action);
+  return result;
+#endif
+}
+
+Json input_action(uint64_t process_id, const Json& step, const fs::path& screenshot_output) {
+  const std::string kind = str(step, "type");
+  Json result{{"type", kind}, {"ok", false}, {"processId", process_id}};
+#ifndef _WIN32
+  (void)screenshot_output;
+  result["error"] = "native-input-action-windows-only";
+  return result;
+#else
+  if (kind == "moveClick" || kind == "pressHold") {
+    const auto inspected = pointer_control(process_id, "probe", 0, 0, {}, true, 0);
+    if (field(inspected, "ok", false) != true) return inspected;
+    const int w = inspected.at("window").at("clientWidth").get<int>();
+    const int h = inspected.at("window").at("clientHeight").get<int>();
+    const double raw_x = step.at("x").get<double>();
+    const double raw_y = step.at("y").get<double>();
+    const int cx = (raw_x > 0.0 && raw_x <= 1.0 && !step.value("pixelCoords", false)) ? int(std::lround(raw_x * w)) : int(std::lround(raw_x));
+    const int cy = (raw_y > 0.0 && raw_y <= 1.0 && !step.value("pixelCoords", false)) ? int(std::lround(raw_y * h)) : int(std::lround(raw_y));
+    const bool human = field(step, "humanTrajectory", true) == true;
+    const uint64_t hold = step.contains("holdMs") && safe_uint(step["holdMs"]) ? step["holdMs"].get<uint64_t>() : (kind == "pressHold" ? 1200ULL : 0ULL);
+    return pointer_control(process_id, "click", std::clamp(cx, 0, std::max(0, w - 1)), std::clamp(cy, 0, std::max(0, h - 1)), {}, human, hold);
+  }
+  if (kind == "screenshot") {
+    return pointer_control(process_id, "screenshot", 0, 0, screenshot_output, true, 0);
+  }
+  if (kind == "reload") {
+    return pointer_control(process_id, "reload", 0, 0, {}, true, 0);
+  }
+  const auto target = pointer_find(static_cast<DWORD>(process_id));
+  if (!target.window) {
+    result["error"] = "no-chrome-window-found";
+    return result;
+  }
+  bool focused = pointer_foreground_is(target.window);
+  if (!focused) pointer_focus_guard(target.window, 3000, focused);
+  result["foreground"] = focused;
+  if (!focused) {
+    result["error"] = "action-window-not-foreground";
+    return result;
+  }
+  auto send_vk = [](WORD vk, bool up) -> bool {
+    INPUT in{};
+    in.type = INPUT_KEYBOARD;
+    in.ki.wVk = vk;
+    in.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+    return SendInput(1, &in, sizeof(INPUT)) == 1;
+  };
+  auto send_unicode_text = [](const std::string& utf8_text) -> bool {
+    const std::wstring wtext = wide(utf8_text);
+    uint64_t prng = uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+    for (wchar_t ch : wtext) {
+      INPUT pair[2]{};
+      pair[0].type = INPUT_KEYBOARD;
+      pair[0].ki.wScan = ch;
+      pair[0].ki.dwFlags = KEYEVENTF_UNICODE;
+      pair[1].type = INPUT_KEYBOARD;
+      pair[1].ki.wScan = ch;
+      pair[1].ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+      if (SendInput(2, pair, sizeof(INPUT)) != 2) return false;
+      prng = prng * 6364136223846793005ULL + 1442695040888963407ULL;
+      std::this_thread::sleep_for(std::chrono::milliseconds(18 + ((prng >> 16) % 38)));
+    }
+    return true;
+  };
+  auto resolve_vk = [](const std::string& name) -> WORD {
+    const auto k = lower(trim(name));
+    if (k == "enter" || k == "return") return VK_RETURN;
+    if (k == "tab") return VK_TAB;
+    if (k == "escape" || k == "esc") return VK_ESCAPE;
+    if (k == "backspace") return VK_BACK;
+    if (k == "delete" || k == "del") return VK_DELETE;
+    if (k == "space") return VK_SPACE;
+    if (k == "arrowup" || k == "up") return VK_UP;
+    if (k == "arrowdown" || k == "down") return VK_DOWN;
+    if (k == "arrowleft" || k == "left") return VK_LEFT;
+    if (k == "arrowright" || k == "right") return VK_RIGHT;
+    if (k == "home") return VK_HOME;
+    if (k == "end") return VK_END;
+    if (k == "pageup") return VK_PRIOR;
+    if (k == "pagedown") return VK_NEXT;
+    if (k == "f5") return VK_F5;
+    if (k.size() == 1 && k[0] >= 'a' && k[0] <= 'z') return static_cast<WORD>('A' + (k[0] - 'a'));
+    if (k.size() == 1 && k[0] >= '0' && k[0] <= '9') return static_cast<WORD>(k[0]);
+    return 0;
+  };
+  if (kind == "typeText") {
+    const auto txt = str(step, "text");
+    const bool ok = send_unicode_text(txt);
+    result["ok"] = ok;
+    result["chars"] = txt.size();
+    if (!ok) result["error"] = "send-unicode-text-failed";
+    return result;
+  }
+  if (kind == "keyPress") {
+    std::string raw_key = str(step, "key");
+    bool ctrl = false, shift = false, alt = false;
+    while (true) {
+      auto plus = raw_key.find('+');
+      if (plus == std::string::npos) break;
+      auto mod = lower(trim(raw_key.substr(0, plus)));
+      if (mod == "ctrl" || mod == "control") ctrl = true;
+      else if (mod == "shift") shift = true;
+      else if (mod == "alt") alt = true;
+      raw_key = raw_key.substr(plus + 1);
+    }
+    const WORD vk = resolve_vk(raw_key);
+    if (!vk) { result["error"] = "unsupported-key: " + str(step, "key"); return result; }
+    bool ok = true;
+    if (ctrl) ok = ok && send_vk(VK_CONTROL, false);
+    if (shift) ok = ok && send_vk(VK_SHIFT, false);
+    if (alt) ok = ok && send_vk(VK_MENU, false);
+    ok = ok && send_vk(vk, false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    ok = ok && send_vk(vk, true);
+    if (alt) ok = ok && send_vk(VK_MENU, true);
+    if (shift) ok = ok && send_vk(VK_SHIFT, true);
+    if (ctrl) ok = ok && send_vk(VK_CONTROL, true);
+    result["ok"] = ok;
+    result["key"] = str(step, "key");
+    if (!ok) result["error"] = "send-key-failed";
+    return result;
+  }
+  if (kind == "scroll") {
+    const int dy = step.contains("deltaY") && step["deltaY"].is_number_integer() ? step["deltaY"].get<int>() : 0;
+    const int dx = step.contains("deltaX") && step["deltaX"].is_number_integer() ? step["deltaX"].get<int>() : 0;
+    bool ok = true;
+    if (dy != 0) {
+      INPUT in{};
+      in.type = INPUT_MOUSE;
+      in.mi.dwFlags = MOUSEEVENTF_WHEEL;
+      in.mi.mouseData = static_cast<DWORD>(dy);
+      ok = ok && (SendInput(1, &in, sizeof(INPUT)) == 1);
+    }
+    if (dx != 0) {
+      INPUT in{};
+      in.type = INPUT_MOUSE;
+      in.mi.dwFlags = MOUSEEVENTF_HWHEEL;
+      in.mi.mouseData = static_cast<DWORD>(dx);
+      ok = ok && (SendInput(1, &in, sizeof(INPUT)) == 1);
+    }
+    result["ok"] = ok;
+    result["deltaX"] = dx;
+    result["deltaY"] = dy;
+    if (!ok) result["error"] = "send-scroll-failed";
+    return result;
+  }
+  if (kind == "navigate") {
+    const auto nav_url = str(step, "url");
+    bool ok = send_vk(VK_CONTROL, false) && send_vk('L', false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    ok = ok && send_vk('L', true) && send_vk(VK_CONTROL, true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    ok = ok && send_unicode_text(nav_url);
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    ok = ok && send_vk(VK_RETURN, false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    ok = ok && send_vk(VK_RETURN, true);
+    result["ok"] = ok;
+    result["url"] = nav_url;
+    if (!ok) result["error"] = "send-navigate-failed";
+    return result;
+  }
+  result["error"] = "unsupported-input-action: " + kind;
   return result;
 #endif
 }

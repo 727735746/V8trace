@@ -5,7 +5,7 @@
 namespace v8trace {
 namespace {
 void need(bool condition, const char* error) { if (!condition) throw std::runtime_error(error); }
-Json scope(const Json& event, const Json& record, const std::string& fidelity) { return {{"contextId", field(record, "contextId")}, {"fidelity", fidelity}}; }
+Json scope(const Json& /*event*/, const Json& record, const std::string& fidelity) { return {{"contextId", field(record, "contextId")}, {"fidelity", fidelity}}; }
 std::string producer(const Json& event, const Json& record, bool channel) { auto value = text(field(event, "pid")) + '/' + text(field(event, "tid")); if (str(record, "channel") == "jscall" && record.contains("producerId")) value += "/instance:" + str(record, "producerId"); return channel ? value + '/' + str(record, "channel") : value; }
 void coordinates(const Json& event, Json& record) { need(safe_uint(field(event, "pid")) && safe_uint(field(event, "tid")) && field(event, "ts").is_number(), "Invalid native process/thread/timestamp"); record["processId"] = event.at("pid"); record["threadId"] = event.at("tid"); record["traceTimestampMicroseconds"] = event.at("ts"); record["recordingWindow"] = field(event, "v8traceWindow", 0); record["scopeConclusion"] = "native-scope-only"; }
 struct Sequence { uint64_t first = 0, last = 0, rows = 0, gaps = 0, missing = 0, minGap = 0, maxGap = 0; Json samples = Json::array(); };
@@ -90,8 +90,14 @@ void import_detail(Trace& trace, Store& store, const Json& o) {
       auto key = producer(event, record, true); sequence(store, producers, key, record.at("producerSeq").get<uint64_t>(), "detail", detail_truncated);
       if (field(o, "objectSnapshots", false) == true && record.contains("objectObservation")) { auto config = record.at("objectObservation"); need(str(config, "schema") == "v8trace/objects/1" && field(config, "enabled") == true && field(config, "depth") == o.at("objectDepth") && field(config, "nodes") == o.at("objectNodes") && field(config, "properties") == o.at("objectProperties") && field(config, "invokesGetters") == false && field(config, "invokesProxyTraps") == false, "Object observation config mismatch"); observations.insert(key); }
       if (channel == "wasm") {
-        need(phase == "instruction" && str(record, "engine") == "DrumBrake" && safe_uint(field(record, "pc")) && safe_uint(field(record, "functionIndex")) && safe_uint(field(record, "opcode")) && field(record, "opcodeName").is_string() && field(record, "state").is_array(), "Malformed executed WASM instruction");
-        for (auto& slot : record.at("state")) need(safe_uint(field(slot, "index")) && field(slot, "type").is_string() && is_even_lower_hex(str(slot, "rawHex")), "Malformed WASM typed value");
+        if (phase == "memory-access") {
+          need(str(record, "engine") == "DrumBrake" && safe_uint(field(record, "pc")) && safe_uint(field(record, "functionIndex")) && field(record, "kind").is_string() && safe_uint(field(record, "memoryIndex")) && safe_uint(field(record, "effectiveAddress")) && safe_uint(field(record, "width")), "Malformed executed WASM memory access");
+        } else if (phase == "state-access") {
+          need(str(record, "engine") == "DrumBrake" && safe_uint(field(record, "pc")) && safe_uint(field(record, "functionIndex")) && field(record, "kind").is_string() && safe_uint(field(record, "index")), "Malformed executed WASM state access");
+        } else {
+          need(phase == "instruction" && str(record, "engine") == "DrumBrake" && safe_uint(field(record, "pc")) && safe_uint(field(record, "functionIndex")) && safe_uint(field(record, "opcode")) && field(record, "opcodeName").is_string() && field(record, "state").is_array(), "Malformed executed WASM instruction");
+          for (auto& slot : record.at("state")) need(safe_uint(field(slot, "index")) && field(slot, "type").is_string() && is_even_lower_hex(str(slot, "rawHex")), "Malformed WASM typed value");
+        }
       } else {
         need((phase == "entry" || phase == "return" || phase == "throw" || phase == "argument" || phase == "resume" || phase == "suspend") && is_positive_decimal(str(record, "callId")), "Malformed call lifecycle");
         if (phase == "entry" && record.contains("arguments")) need(record.at("arguments").is_array(), "Malformed actual call arguments");
@@ -106,7 +112,7 @@ void import_detail(Trace& trace, Store& store, const Json& o) {
         if (str(field(record, "exception"), "type") == "unobserved") store.gap("detail-unobserved-unwind-exception", {{"callKey", call}});
         if (field(record, "argumentsComplete") == false) store.gap("detail-native-arguments-incomplete", {{"callKey", call}, {"boundary", field(record, "boundary")}});
       }
-      if (store.event(channel, channel == "wasm" ? "instruction" : "call-" + phase, record, scope(event, record, "native-" + channel + "-execution"))) counts[channel] = counts.at(channel).get<uint64_t>() + 1;
+      if (store.event(channel, channel == "wasm" ? (phase == "memory-access" ? "memory-access" : (phase == "state-access" ? "state-access" : "instruction")) : "call-" + phase, record, scope(event, record, "native-" + channel + "-execution"))) counts[channel] = counts.at(channel).get<uint64_t>() + 1;
     } catch (const std::exception& e) { ++malformed; store.gap("detail-invalid-native-record", {{"error", e.what()}, {"event", row.at("event")}}); }
   });
   bool detail_sequence_contiguous = true;
@@ -160,9 +166,9 @@ void import_detail(Trace& trace, Store& store, const Json& o) {
     for (const auto& [key, count] : call_events) decoded_events += count;
     for (const auto& [key, count] : call_entries) decoded_entries += count;
     if (decoded_events && writer_stats.empty()) {
-      Json producers = Json::array();
-      for (const auto& [key, count] : call_events) if (count) producers.push_back({{"producer", key}, {"decodedEvents", count}, {"decodedEntries", call_entries.contains(key) ? Json(call_entries.at(key)) : Json(0)}});
-      store.notice("jscall-writer-stats-missing", {{"producers", producers}, {"producerStatsChannel", "V8TraceCallStats"}, {"producerStatsObserved", false}, {"statisticsSource", "decoded-events-only"}, {"decodedEventsTotal", decoded_events}, {"decodedEntriesTotal", decoded_entries}, {"emissionTiming", "onstop-window"}, {"classification", "producer-call-stats-receipt-absent"}, {"dataLost", false}, {"causeEstablished", false},
+      Json missing_producers = Json::array();
+      for (const auto& [key, count] : call_events) if (count) missing_producers.push_back({{"producer", key}, {"decodedEvents", count}, {"decodedEntries", call_entries.contains(key) ? Json(call_entries.at(key)) : Json(0)}});
+      store.notice("jscall-writer-stats-missing", {{"producers", missing_producers}, {"producerStatsChannel", "V8TraceCallStats"}, {"producerStatsObserved", false}, {"statisticsSource", "decoded-events-only"}, {"decodedEventsTotal", decoded_events}, {"decodedEntriesTotal", decoded_entries}, {"emissionTiming", "onstop-window"}, {"classification", "producer-call-stats-receipt-absent"}, {"dataLost", false}, {"causeEstablished", false},
         {"candidateCauses", Json::array({"ring-buffer-loss-under-backpressure", "category-gate-at-stop", "producer-not-registered-in-window", "post-export-truncation"})},
         {"emissionTimingDetail", "V8TraceCallStats is emitted only from the tracing stop callback (OnStop/TearDown). DetailSessionStart guards on TRACE_EVENT_CATEGORY_GROUP_ENABLED and the stop-time emitter has no such guard, but whether that gate discards the event depends on Perfetto category state at stop time and is not established by this window. A 12 s local fixture on the same build with jsCallDetail=true and nativeTraceBufferKb=16384 did receive the receipt, so the stop-time emission path is usable. Every call event in this window was decoded (decodedEventsTotal/decodedEntriesTotal); only the producer final counter receipt is absent."}, {"severity", "notice"}, {"dataLost", false}});
     } else {

@@ -51,7 +51,7 @@ Json export_case(const fs::path& directory, const fs::path& destination) {
     else if(value.is_array())for(const auto& child:value)audit_blobs(child);
   };
   auto audit_journal=[&](const fs::path& file){if(!inside(root,fs::canonical(file)))throw std::runtime_error("Evidence journal leaves capture");std::ifstream source(file,std::ios::binary);std::string row;while(std::getline(source,row))if(row.find("blobs/sha256/")!=row.npos)audit_blobs(parse(row));if(!source.eof())throw std::runtime_error("Read evidence journal failed");};
-  for(auto directory:{root/"events",root/"catalog"})if(fs::is_directory(directory)&&!fs::is_symlink(fs::symlink_status(directory)))for(const auto& entry:fs::directory_iterator(directory))if(!fs::is_symlink(entry.symlink_status())&&entry.is_regular_file()&&entry.path().extension()==".jsonl")audit_journal(entry.path());
+  for(auto sub_dir:{root/"events",root/"catalog"})if(fs::is_directory(sub_dir)&&!fs::is_symlink(fs::symlink_status(sub_dir)))for(const auto& entry:fs::directory_iterator(sub_dir))if(!fs::is_symlink(entry.symlink_status())&&entry.is_regular_file()&&entry.path().extension()==".jsonl")audit_journal(entry.path());
   if(!fs::is_symlink(fs::symlink_status(root/"gaps.jsonl"))&&fs::is_regular_file(root/"gaps.jsonl"))audit_journal(root/"gaps.jsonl");
   if(!fs::is_symlink(fs::symlink_status(root/"notices.jsonl"))&&fs::is_regular_file(root/"notices.jsonl"))audit_journal(root/"notices.jsonl");
   index.checkpoint();

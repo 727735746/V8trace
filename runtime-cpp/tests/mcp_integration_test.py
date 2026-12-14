@@ -249,11 +249,28 @@ def stdio_test(command, root, source, index):
         client.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         listing = client.rpc("tools/list")["result"]["tools"]
         names = {tool["name"] for tool in listing}
-        basic = {"open_file", "get_file_status", "close_file", "read_lines", "search_lines", "export_lines", "v8trace_open_capture", "v8trace_capture_status", "v8trace_close_capture", "v8trace_query", "v8trace_read_evidence"}
-        advanced = {"v8trace_causal_roots", "v8trace_causal_root", "v8trace_causal_nodes", "v8trace_causal_checkpoints", "v8trace_request_functions"}
+        basic = {"open_file", "get_file_status", "close_file", "read_lines", "search_lines", "export_lines", "v8trace_open_capture", "v8trace_capture_status", "v8trace_close_capture", "v8trace_query", "v8trace_read_evidence",
+                 "v8trace_deobfuscate", "v8trace_diff_env", "v8trace_diff_captures", "v8trace_export_replay", "v8trace_slice_root", "v8trace_fingerprint_radar", "v8trace_export_html_report",
+                 "v8trace_search_scripts", "v8trace_extract_crypto", "v8trace_triage", "v8trace_preflight",
+                 "v8trace_run_capture", "v8trace_stealth_selfcheck", "v8trace_verify_replay", "v8trace_verify_purecalc", "v8trace_decode_payload", "v8trace_export_env_bundle",
+                 "v8trace_list_captures", "v8trace_list_scripts", "v8trace_get_script", "v8trace_list_requests", "v8trace_list_presets", "v8trace_convert_pftrace",
+                 "v8trace_start_capture", "v8trace_job_status", "v8trace_cancel_job", "v8trace_pause_recording", "v8trace_resume_recording"}
+        advanced = {"v8trace_causal_roots", "v8trace_causal_root", "v8trace_causal_nodes", "v8trace_causal_checkpoints", "v8trace_request_functions", "v8trace_vmp_analyze", "v8trace_taint_slice"}
         professional = "v8trace_causal_roots" in names
         check(names == basic | (advanced if professional else set()), "Exact compiled edition tool schemas")
+        check(len(names) == (46 if professional else 39), f"Expected 46/39 tools, got {len(names)}")
         check(all(tool["inputSchema"]["type"] == "object" for tool in listing), "Object schemas")
+        # Zero-index discovery tools + direct capture= bypass BEFORE v8trace_open_capture
+        caps = data(client.call("v8trace_list_captures", {}))
+        check(caps["protocol"] == "v8trace/captures/1" and any(c["capture"] == "capture" for c in caps["captures"]), "v8trace_list_captures works without open capture")
+        reqs = data(client.call("v8trace_list_requests", {"capture": "capture"}))
+        check(reqs["protocol"] == "v8trace/requests-list/1", "v8trace_list_requests works directly with capture=")
+        scrs = data(client.call("v8trace_list_scripts", {"capture": "capture"}))
+        check(scrs["protocol"] == "v8trace/scripts-list/1", "v8trace_list_scripts works directly with capture=")
+        direct_triage = data(client.call("v8trace_triage", {"capture": "capture"}))
+        check(direct_triage["protocol"] == "v8trace/triage/1", "Arsenal direct capture= works without v8trace_open_capture")
+        jobs = data(client.call("v8trace_job_status", {}))
+        check(jobs["protocol"] == "v8trace/capture-jobs/1" and jobs["count"] == 0, "v8trace_job_status lists empty jobs cleanly")
         data(client.call("open_file", {"path": "lines.log"}))
         check(wait_index(client.call)["line_count"] == 3, "Stdio line count")
         read = data(client.call("read_lines", {"start_line": 1, "line_count": 2}, newer=True))
@@ -274,12 +291,16 @@ def stdio_test(command, root, source, index):
         check(client.receive()["error"]["code"] == -32600, "Batch rejected")
         client.send(b"x" * (1048576 + 1))
         check(client.receive()["error"]["code"] == -32600, "Bounded stdio input")
+        preflight_res = data(client.call("v8trace_preflight", {"options": {"url": "https://example.test/", "output": str(root / "pf-out"), "http": True, "transport": "cdp"}}))
+        check(preflight_res.get("protocol") == "v8trace/preflight/1" or "ok" in preflight_res, "MCP v8trace_preflight runs without open capture")
         capture = data(client.call("v8trace_open_capture", {"capture": "capture"}))
         check(capture["records"] >= 3 and not capture["completeCausality"], "Structured index boundary")
         check(pathlib.Path(capture["indexOwner"]) == index, "Structured cache uses selected ordinary index directory")
         check(any(physical_path(index).glob("analysis-cpp-*/index.sqlite")), "Actual structured cache below selected root")
         rows = data(client.call("v8trace_query", {"category": "jscall", "script": "https://fixture.test/计算.js", "limit": 1}))
         check(len(rows["rows"]) == 1 and rows["hasMore"], "Exact metadata pagination")
+        fts_rows = data(client.call("v8trace_query", {"text": "fixture", "limit": 5}))
+        check(len(fts_rows["rows"]) >= 1, "FTS5 full-text v8trace_query(text=...) must match indexed evidence")
         row = rows["rows"][0]
         exact = data(client.call("v8trace_read_evidence", {"rowId": row["rowId"], "generation": row["generation"], "offset": 0, "limit": 65536}))
         raw = source.joinpath("capture/events/jscall.jsonl").read_bytes().splitlines()[0]
@@ -289,6 +310,49 @@ def stdio_test(command, root, source, index):
         blob = (source / "capture/blob.json").read_text("utf-8")
         blob_read = data(client.call("v8trace_read_evidence", {"reference": json.loads(blob)}))
         check(base64.b64decode(blob_read["base64"]) == b"\x00\xffbinary", "Blob hash and exact bytes")
+        env_patch = data(client.call("v8trace_diff_env", {"output_path": "env-patch.js"}))
+        check(env_patch["protocol"] == "v8trace/env-diff/2" and (root / "stdio-exports/env-patch.js").is_file(), "MCP env diff export")
+        check(client.call("v8trace_diff_env", {"output_path": "../escape-env.js"})["result"]["isError"], "MCP arsenal export confinement")
+        check(client.call("v8trace_diff_env", {"output": str(root / "bypass.js")}).get("error", {}).get("code") == -32602, "MCP rejects raw unconfined output argument")
+        check(client.call("v8trace_diff_env", {"targetCapture": str(root)}).get("error", {}).get("code") == -32602, "MCP rejects raw unconfined targetCapture argument")
+        radar_res = data(client.call("v8trace_fingerprint_radar", {"output_path": "radar.json"}))
+        check(radar_res["protocol"] == "v8trace/fingerprint-radar/1" and len(radar_res["categories"]) == 12 and (root / "stdio-exports/radar.json").is_file(), "MCP fingerprint radar export")
+        html_res = data(client.call("v8trace_export_html_report", {"output_path": "arsenal-report.html"}))
+        check(html_res["protocol"] == "v8trace/html-report/1" and html_res["zeroExternalCdn"] is True and (root / "stdio-exports/arsenal-report.html").is_file(), "MCP HTML arsenal report export")
+        check(client.call("v8trace_export_html_report", {"output_path": "../escape.html"})["result"]["isError"], "MCP HTML export confinement")
+        replay_res = data(client.call("v8trace_export_replay", {"format": "har"}))
+        check(replay_res["protocol"] == "v8trace/http-replay/2" and replay_res["har"]["log"]["version"] == "1.2", "MCP HAR export v2")
+        slice_res = data(client.call("v8trace_slice_root", {}))
+        check(slice_res["protocol"] == "v8trace/root-slice/1", "MCP root slice")
+        search_res = data(client.call("v8trace_search_scripts", {"pattern": "hello"}))
+        check(search_res["protocol"] == "v8trace/script-search/1", "MCP script search")
+        crypto_res = data(client.call("v8trace_extract_crypto", {}))
+        check(crypto_res["protocol"] == "v8trace/crypto-vectors/1", "MCP extract crypto")
+        triage_res = data(client.call("v8trace_triage", {}))
+        check(triage_res["protocol"] == "v8trace/triage/1", "MCP triage")
+        proto_res = data(client.call("v8trace_decode_payload", {"hex": "089601120568656c6c6f", "format": "protobuf"}))
+        check(proto_res["protocol"] == "v8trace/binary-decode/1" and proto_res["detectedFormat"] == "protobuf" and proto_res["decodedSuccessfully"] is True, "MCP binary decode protobuf")
+        bundle_res = data(client.call("v8trace_export_env_bundle", {"output_path": "env-bundle.json"}))
+        check(bundle_res["protocol"] == "v8trace/env-bundle/1" and (root / "stdio-exports/env-bundle.json").is_file() and (root / "stdio-exports/verify-env-bundle.js").is_file(), "MCP env bundle export")
+        verify_res = data(client.call("v8trace_verify_replay", {"other_capture": "capture"}))
+        check(verify_res["protocol"] == "v8trace/verify-replay/1" and verify_res["statusParity"] is True, "MCP verify replay parity")
+        pc_res = data(client.call("v8trace_verify_purecalc", {
+            "language": "python",
+            "engine": "python",
+            "code": "def solve(inp):\n    return str(inp['a'] + inp['b'])\n",
+            "samples": [{"label": "s1", "input": {"a": 19, "b": 23}, "expected": "42"}, {"label": "s2", "input": {"a": 7, "b": 8}, "expected": "15"}],
+        }))
+        check(pc_res["protocol"] == "v8trace/verify-purecalc/1" and pc_res["verified"] is True and pc_res["matchedSamples"] == 2, "MCP verify_purecalc exact match")
+        if professional:
+            vmp_res = data(client.call("v8trace_vmp_analyze", {}))
+            check(vmp_res["protocol"] == "v8trace/vmp/1", "MCP professional VMP analyzer")
+            taint_res = data(client.call("v8trace_taint_slice", {}))
+            check(taint_res["protocol"] == "v8trace/taint/1", "MCP professional backward taint slicer")
+            check(client.call("v8trace_taint_slice", {"vmpProbeFile": str(root / "outside.log")}).get("error", {}).get("code") == -32602, "MCP rejects raw unconfined vmpProbeFile argument")
+            check(client.call("v8trace_taint_slice", {"output": str(root / "bypass-taint.json")}).get("error", {}).get("code") == -32602, "MCP rejects raw unconfined taint output argument")
+        else:
+            check("error" in client.call("v8trace_vmp_analyze", {}), "Community rejects v8trace_vmp_analyze")
+            check("error" in client.call("v8trace_taint_slice", {}), "Community rejects v8trace_taint_slice")
         data(client.call("v8trace_close_capture"))
         if professional:
             causal_tools_test(client.call)
@@ -371,7 +435,7 @@ def http_test(command, root, index):
             check(process.poll() is None and time.monotonic() < deadline, "HTTP startup deadline")
             time.sleep(0.05)
         professional = health["edition"]["id"] == "professional"
-        check(health["runtime"] == "cpp" and health["tools"] == (16 if professional else 11), "Native HTTP edition health")
+        check(health["runtime"] == "cpp" and health["tools"] == (46 if professional else 39), "Native HTTP edition health")
         check(wire(path="/healthz", method="GET", override={"Authorization": "Bearer bad"})[0] == 401, "HTTP authentication")
         check(wire(path="/healthz", method="GET", override={"Host": "evil.test"})[0] == 403, "Host confinement")
         check(wire(path="/healthz", method="GET", override={"Origin": "https://evil.test"})[0] == 403, "Origin confinement")
@@ -383,6 +447,7 @@ def http_test(command, root, index):
         check(wire(modern("tools/list"), override={"Accept": "application/json"})[0] == 406, "Transport content negotiation")
         check(rpc("server/discover")["result"]["resultType"] == "complete", "HTTP modern discovery")
         check(rpc("initialize", {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}, newer=False)["result"]["protocolVersion"] == "2025-11-25", "HTTP legacy negotiation")
+        check(rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}, newer=False)["result"]["protocolVersion"] == "2025-06-18", "HTTP legacy 2025-06-18 negotiation")
         notification = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
         check(wire(notification) == (202, None), "Legacy notification empty 202")
         message = modern("tools/list")

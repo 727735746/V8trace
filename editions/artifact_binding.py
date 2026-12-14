@@ -180,7 +180,7 @@ def source_snapshot(root, edition):
         file = root / 'professional/NOTICE'
         require(file.is_file(), 'Professional package notice is absent')
         grouped.setdefault('packaging', []).append(dict(path='professional/NOTICE', bytes=file.stat().st_size, sha256=file_digest(file)))
-    for file in list(root.glob('*.md')) + list((root / 'runtime-cpp').glob('*.md')):
+    for file in list(root.glob('*.md')) + list((root / 'runtime-cpp').glob('*.md')) + (list((root / 'docs').glob('*.md')) if (root / 'docs').is_dir() else []):
         grouped.setdefault('packaging', []).append(dict(path=file.relative_to(root).as_posix(), bytes=file.stat().st_size, sha256=file_digest(file)))
     grouped = {key: sorted(rows, key=lambda row: row['path']) for key, rows in sorted(grouped.items())}
     runtime_inputs = {key: grouped.get(key, []) for key in ('runtime', 'tests', 'assets', 'native-inputs')}

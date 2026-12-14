@@ -1,6 +1,8 @@
 #include "v8trace/recording.h"
 #include "v8trace/trace_conversion.h"
+#include "v8trace/pftrace_reader.h"
 #include "v8trace/http_drain.h"
+#include <fstream>
 #include <thread>
 #include <algorithm>
 #include <cmath>
@@ -127,11 +129,69 @@ Json capture_native_recording(const Json& o, Store& store, Process& process,
     throw std::runtime_error("Browser recording control timeout: " + phase);
   };
   PointerInjectionSession pointer(o, store, process);
+  ActionScriptRunner action_runner(o, store, process, &control);
+  const bool browser_native_triggers = str(config, "nativeTriggerProtocol") == "v8trace/trigger/2";
+  const Json start_trigger_cfg = field(o, "startTrigger").is_object() ? o.at("startTrigger") : Json();
+  const bool has_start_trigger = start_trigger_cfg.is_object();
+  const std::string start_trigger_needle = has_start_trigger ? (!str(start_trigger_cfg, "urlPattern").empty() ? str(start_trigger_cfg, "urlPattern") : (!str(start_trigger_cfg, "headerName").empty() ? str(start_trigger_cfg, "headerName") : str(start_trigger_cfg, "cookieName"))) : "";
+  const uint64_t start_preroll_ms = has_start_trigger ? field(start_trigger_cfg, "preRollTimeoutMs", 60000).get<uint64_t>() : 0;
+  bool start_trigger_matched = !has_start_trigger;
+  bool start_trigger_adopted = !has_start_trigger;
+  uint64_t start_scan_offset = 0;
+  Json start_trigger_receipt = nullptr;
+  const Json trigger_cfg = field(o, "stopTrigger").is_object() ? o.at("stopTrigger") : (field(o, "trigger").is_object() ? o.at("trigger") : Json());
+  const std::string trigger_url = trigger_cfg.is_object() ? (!str(trigger_cfg, "urlPattern").empty() ? str(trigger_cfg, "urlPattern") : (!str(trigger_cfg, "headerName").empty() ? str(trigger_cfg, "headerName") : str(trigger_cfg, "cookieName"))) : "";
+  const uint64_t trigger_post_ms = trigger_cfg.is_object() ? field(trigger_cfg, "postTriggerMs", 2000).get<uint64_t>() : 0;
+  bool trigger_matched = false;
+  Clock::time_point trigger_stop_at{};
+  uint64_t trigger_scan_offset = 0;
+  uint64_t trigger_scan_window = 0;
+  Json trigger_receipt = nullptr;
+  const auto standby_started_at = Clock::now();
   std::string reason = "duration", error; Json http_drain;
+  auto sync_browser_triggers = [&](const Json& status) -> bool {
+    if (!browser_native_triggers) return false;
+    const auto trig = field(status, "triggerState");
+    if (!trig.is_object()) return false;
+    if (has_start_trigger && !start_trigger_matched) {
+      if (field(trig, "startTriggerMatched", false) == true) {
+        start_trigger_matched = true;
+        start_trigger_receipt = field(trig, "startTrigger").is_object() ? trig.at("startTrigger") : Json{{"protocol", "v8trace/trigger/2"}, {"gate", "start"}, {"observer", "browser-native"}};
+        store.notice("capture-start-trigger-matched", start_trigger_receipt);
+      } else if (field(trig, "startTriggerTimedOut", false) == true) {
+        store.gap("start-trigger-timeout", {{"preRollTimeoutMs", start_preroll_ms}, {"startTrigger", start_trigger_cfg}, {"observer", "browser-native"}});
+        reason = "start-trigger-timeout";
+        return true;
+      }
+    }
+    if (has_start_trigger && start_trigger_matched && !start_trigger_adopted && field(status, "paused", true) == false) {
+      start_trigger_adopted = true;
+      if (control.paused()) {
+        control.adopt_paused(false, "native-start-trigger");
+        clock.update(false);
+        state_changed();
+      }
+    }
+    if (trigger_cfg.is_object() && !trigger_matched && field(trig, "stopTriggerMatched", false) == true) {
+      trigger_matched = true;
+      trigger_stop_at = Clock::now() + std::chrono::milliseconds(trigger_post_ms);
+      trigger_receipt = field(trig, "stopTrigger").is_object() ? trig.at("stopTrigger") : Json{{"protocol", "v8trace/trigger/2"}, {"gate", "stop"}, {"observer", "browser-native"}, {"postTriggerMs", trigger_post_ms}};
+      store.notice("capture-trigger-matched", trigger_receipt);
+    }
+    if (trigger_cfg.is_object() && field(trig, "stopTriggerReady", false) == true) {
+      reason = "trigger";
+      return true;
+    }
+    return false;
+  };
   try {
     auto initial = await(0, "launching", true);
     if (initial && str(*initial, "state") != "finished") {
-      if (field(*initial, "paused") != field(o, "startPaused", false)) throw std::runtime_error("Browser initial recording state mismatch");
+      if (browser_native_triggers && has_start_trigger && field(field(*initial, "triggerState"), "startTriggerMatched", false) == true) {
+        sync_browser_triggers(*initial);
+      } else {
+        if (field(*initial, "paused") != field(o, "startPaused", false)) throw std::runtime_error("Browser initial recording state mismatch");
+      }
       clock.update(control.paused()); control.ready(); state_changed();
       while (!stop && store.accepting && clock.active_ms() < o.at("durationSeconds").get<uint64_t>() * 1000) {
         if (!control.paused()) {
@@ -144,7 +204,10 @@ Json capture_native_recording(const Json& o, Store& store, Process& process,
             if (fs::exists(trace) && fs::file_size(trace) > available - netlog_bytes) throw std::runtime_error("Native live trace/NetLog exceed remaining raw byte budget; evidence retained");
           }
         }
-        if (auto status = read_status(); status && str(*status, "state") == "finished") { reason = "browser-closed"; break; }
+        if (auto status = read_status()) {
+          if (str(*status, "state") == "finished") { reason = "browser-closed"; break; }
+          if (sync_browser_triggers(*status)) break;
+        }
         if (file_streaming && str(last_status, "state") == "recording" && Clock::now() - last_file_sample >= std::chrono::seconds(1)) {
           last_file_sample = Clock::now();
           auto name = "trace-" + std::to_string(closed_windows + 1) + ".pftrace";
@@ -206,7 +269,74 @@ Json capture_native_recording(const Json& o, Store& store, Process& process,
             continue;
           }
         }
+        if (!browser_native_triggers && has_start_trigger && !start_trigger_matched && control.paused()) {
+          if (uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - standby_started_at).count()) >= start_preroll_ms) {
+            store.gap("start-trigger-timeout", {{"preRollTimeoutMs", start_preroll_ms}, {"startTrigger", start_trigger_cfg}});
+            reason = "start-trigger-timeout";
+            break;
+          }
+          if (!start_trigger_needle.empty()) {
+            const auto live_nl = store.filename("native-output/netlog-" + std::to_string(closed_windows + 1) + ".json");
+            const auto alt_nl = store.filename("native-output/netlog.json");
+            const auto& scan_file = fs::is_regular_file(live_nl) ? live_nl : alt_nl;
+            std::error_code nl_ec;
+            if (fs::is_regular_file(scan_file, nl_ec) && !nl_ec) {
+              const uint64_t sz = fs::file_size(scan_file, nl_ec);
+              if (!nl_ec && sz > start_scan_offset) {
+                std::ifstream nl_in(scan_file, std::ios::binary);
+                if (nl_in) {
+                  const uint64_t start_off = start_scan_offset > start_trigger_needle.size() ? start_scan_offset - start_trigger_needle.size() : 0;
+                  nl_in.seekg(static_cast<std::streamoff>(start_off));
+                  const size_t to_read = static_cast<size_t>(std::min<uint64_t>(sz - start_off, 262144ULL));
+                  std::string chunk(to_read, '\0');
+                  nl_in.read(chunk.data(), static_cast<std::streamsize>(to_read));
+                  chunk.resize(static_cast<size_t>(nl_in.gcount()));
+                  start_scan_offset = start_off + chunk.size();
+                  if (auto pos = chunk.find(start_trigger_needle); pos != std::string::npos) {
+                    start_trigger_matched = true;
+                    start_trigger_receipt = {{"protocol", "v8trace/trigger/2"}, {"gate", "start"}, {"matchedAt", now()}, {"needle", start_trigger_needle}, {"netLogFile", utf8(scan_file.filename())}, {"byteOffset", start_off + pos}};
+                    store.notice("capture-start-trigger-matched", start_trigger_receipt);
+                    control.request(false, "start-trigger");
+                  }
+                }
+              }
+            }
+          }
+        }
         if (pointer.enabled() && !control.paused()) pointer.tick();
+        if (action_runner.enabled() && !action_runner.done()) action_runner.tick();
+        if (!browser_native_triggers && !trigger_url.empty() && !control.paused()) {
+          if (!trigger_matched) {
+            const uint64_t cur_win = closed_windows + 1;
+            if (cur_win != trigger_scan_window) { trigger_scan_window = cur_win; trigger_scan_offset = 0; }
+            auto live_nl = store.filename("native-output/netlog-" + std::to_string(cur_win) + ".json");
+            std::error_code nl_ec;
+            if (fs::is_regular_file(live_nl, nl_ec) && !nl_ec) {
+              const uint64_t sz = fs::file_size(live_nl, nl_ec);
+              if (!nl_ec && sz > trigger_scan_offset) {
+                std::ifstream nl_in(live_nl, std::ios::binary);
+                if (nl_in) {
+                  const uint64_t start_off = trigger_scan_offset > trigger_url.size() ? trigger_scan_offset - trigger_url.size() : 0;
+                  nl_in.seekg(static_cast<std::streamoff>(start_off));
+                  const size_t to_read = static_cast<size_t>(std::min<uint64_t>(sz - start_off, 262144ULL));
+                  std::string chunk(to_read, '\0');
+                  nl_in.read(chunk.data(), static_cast<std::streamsize>(to_read));
+                  chunk.resize(static_cast<size_t>(nl_in.gcount()));
+                  trigger_scan_offset = start_off + chunk.size();
+                  if (auto pos = chunk.find(trigger_url); pos != std::string::npos) {
+                    trigger_matched = true;
+                    trigger_stop_at = Clock::now() + std::chrono::milliseconds(trigger_post_ms);
+                    trigger_receipt = {{"protocol", "v8trace/trigger/1"}, {"matchedAt", now()}, {"urlPattern", trigger_url}, {"netLogFile", utf8(live_nl.filename())}, {"byteOffset", start_off + pos}, {"postTriggerMs", trigger_post_ms}};
+                    store.notice("capture-trigger-matched", trigger_receipt);
+                  }
+                }
+              }
+            }
+          } else if (Clock::now() >= trigger_stop_at) {
+            reason = "trigger";
+            break;
+          }
+        }
         report(control.paused() ? "paused" : "capturing");
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
       }
@@ -256,7 +386,10 @@ Json capture_native_recording(const Json& o, Store& store, Process& process,
   if (file_streaming) result["nativeLiveFileWitness"] = {{"protocol", "v8trace/native-live-file/1"}, {"windows", live_file_witness}, {"configurationAloneIsNotStreamingProof", true}};
   if (startup_handoff) result["startupTraceHandoff"] = {{"protocol", "v8trace/http-startup-handoff/1"}, {"configured", true}, {"owner", "system"}, {"independentConsumer", false}, {"scope", "Initial native startup buffer is adopted into the single controlled trace; its observed records may precede the regular window start. Explicit user pause/resume never enables this path."}, {"adoptionInferredFromConfiguration", false}};
   if (!http_drain.is_null()) result["httpDrain"] = http_drain;
+  if (!start_trigger_receipt.is_null()) result["startTrigger"] = start_trigger_receipt;
+  if (!trigger_receipt.is_null()) result["trigger"] = trigger_receipt;
   if (pointer.enabled()) result["pointerInjection"] = pointer.summary();
+  if (action_runner.enabled()) result["actionScript"] = action_runner.summary();
   if (field(config, "nativeFlushTimeoutConfigured", false) == true)
     result["finishAcknowledgmentBudgetMilliseconds"] = o.at("traceFlushTimeout").get<uint64_t>() * 2 + field(o, "commandTimeout", 30000).get<uint64_t>();
   if (!traces.empty()) {
@@ -268,7 +401,16 @@ Json capture_native_recording(const Json& o, Store& store, Process& process,
           auto output = raw.parent_path() / (utf8(raw.stem()) + ".decoded.json");
           auto timeout = o.at("traceFlushTimeout").get<uint64_t>() * 2 + field(o, "commandTimeout", 30000).get<uint64_t>();
           auto converting = [&](const Json& value) { if (progress) { auto update = store.progress("converting-native-trace"); update.update(value); progress(update); } };
-          result["traceConversions"].push_back(convert_perfetto_trace(executable_path().parent_path(), raw, output, o.at("maxBytes").get<uint64_t>(), timeout, converting));
+          if (field(o, "nativeFastDecode", true) == true) {
+            try {
+              result["traceConversions"].push_back(convert_pftrace_native(raw, output, o.at("maxBytes").get<uint64_t>(), &stop, converting));
+            } catch (const std::exception& fast_err) {
+              store.notice("native-fast-decode-fallback", {{"rawFile", utf8(raw.filename())}, {"reason", sanitize_utf8(fast_err.what())}});
+              result["traceConversions"].push_back(convert_perfetto_trace(executable_path().parent_path(), raw, output, o.at("maxBytes").get<uint64_t>(), timeout, converting));
+            }
+          } else {
+            result["traceConversions"].push_back(convert_perfetto_trace(executable_path().parent_path(), raw, output, o.at("maxBytes").get<uint64_t>(), timeout, converting));
+          }
           decoded.push_back(output);
         }
       } else decoded = traces;
@@ -284,5 +426,90 @@ Json capture_native_recording(const Json& o, Store& store, Process& process,
   result["error"] = error;
   control.finish(!error.empty()); state_changed();
   store.json("recording-summary.json", result); return result;
+}
+
+ActionScriptRunner::ActionScriptRunner(const Json& options, Store& store, Process& process, RecordingControl* control)
+    : options_(options), store_(store), process_(process), control_(control), started_at_(Clock::now()) {
+  if (options.contains("actions") && options["actions"].is_array() && !options["actions"].empty()) {
+    enabled_ = true;
+    steps_ = options["actions"];
+  }
+}
+
+void ActionScriptRunner::tick() {
+  if (!enabled_ || cursor_ >= steps_.size()) return;
+  if (waiting_) {
+    if (Clock::now() < wait_until_) return;
+    waiting_ = false;
+  }
+  const auto& step = steps_[cursor_];
+  const std::string kind = str(step, "type");
+  const uint64_t step_idx = cursor_;
+  Json entry{{"index", step_idx}, {"type", kind}, {"at", now()}, {"elapsedMs", uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started_at_).count())}};
+  if (kind == "sleep" || kind == "waitMs") {
+    const uint64_t ms = step.at("ms").get<uint64_t>();
+    waiting_ = true;
+    wait_until_ = Clock::now() + std::chrono::milliseconds(ms);
+    entry["ok"] = true;
+    entry["ms"] = ms;
+    ++executed_;
+    ++cursor_;
+    log_.push_back(entry);
+    store_.notice("action-step-executed", entry);
+    return;
+  }
+  if (kind == "pauseRecording" || kind == "resumeRecording") {
+    const bool pause_req = (kind == "pauseRecording");
+    if (control_) {
+      control_->request(pause_req, "action-step-" + std::to_string(step_idx));
+      entry["ok"] = true;
+      entry["pausedRequested"] = pause_req;
+    } else {
+      entry["ok"] = false;
+      entry["error"] = "recordingControl-not-enabled";
+      ++failed_;
+    }
+    ++executed_;
+    ++cursor_;
+    log_.push_back(entry);
+    store_.notice("action-step-executed", entry);
+    return;
+  }
+  fs::path shot_out;
+  std::string shot_rel;
+  if (kind == "screenshot") {
+    shot_rel = "native-output/action-shot-" + std::to_string(step_idx) + ".png";
+    shot_out = store_.filename(shot_rel);
+  }
+  Json res = input_action(process_.id(), step, shot_out);
+  const auto elapsed_ms = entry["elapsedMs"].get<uint64_t>();
+  const std::string err = str(res, "error");
+  if (field(res, "ok", false) != true &&
+      (err == "pointer-window-not-found" || err == "no-chrome-window-found") &&
+      elapsed_ms < 5000) {
+    waiting_ = true;
+    wait_until_ = Clock::now() + std::chrono::milliseconds(250);
+    return;
+  }
+  if (!shot_rel.empty()) entry["file"] = shot_rel;
+  entry["result"] = res;
+  entry["ok"] = field(res, "ok", false) == true;
+  if (entry["ok"] != true) ++failed_;
+  ++executed_;
+  ++cursor_;
+  log_.push_back(entry);
+  store_.notice("action-step-executed", entry);
+}
+
+Json ActionScriptRunner::summary() const {
+  return {
+      {"protocol", "v8trace/actions/1"},
+      {"enabled", enabled_},
+      {"totalSteps", steps_.size()},
+      {"executedSteps", executed_},
+      {"failedSteps", failed_},
+      {"completed", cursor_ >= steps_.size() && !waiting_},
+      {"steps", log_},
+  };
 }
 }

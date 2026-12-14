@@ -24,13 +24,17 @@ namespace V8Trace {
             foreach (var item in channels) {
                 if (editionRestricted.Contains(item.Key) && !item.Value.Text.EndsWith("[专业版]", StringComparison.Ordinal)) item.Value.Text += " [专业版]";
             }
-            if (!advancedAnalysis) causalStatus.Text = "Community 保留完整原始日志检索；HTTP 根链联合分析属于 Professional。";
+            if (!advancedAnalysis) {
+                causalStatus.Text = "Community 保留完整原始日志检索；HTTP 根链联合分析属于 Professional。";
+                foreach (var button in studioActions) if ((button.Name == "ArsenalVmpButton" || button.Name == "ArsenalTabVmpButton" || button.Name == "ArsenalTaintButton" || button.Name == "ArsenalTabTaintButton") && !button.Text.EndsWith("[专业版]", StringComparison.Ordinal)) button.Text += " [专业版]";
+            }
         }
         bool PresetAvailable(ScenarioChoice choice) { return choice == null || Value(choice.Record, "available") != "False"; }
         void ApplyEditionAvailability() {
             foreach (var item in channels) if (editionRestricted.Contains(item.Key)) item.Value.Enabled = false;
             if (!advancedAnalysis) {
-                foreach (var button in studioActions) if (button.Name.StartsWith("Causal", StringComparison.Ordinal)) button.Enabled = false;
+                foreach (var button in studioActions) if (button.Name.StartsWith("Causal", StringComparison.Ordinal) || button.Name == "ArsenalVmpButton" || button.Name == "ArsenalTabVmpButton" || button.Name == "ArsenalTaintButton" || button.Name == "ArsenalTabTaintButton") button.Enabled = false;
+                arsenalVmpSteps.Enabled = false;
                 foreach (Control input in new Control[] { vmpProbeFile, vmpDepth, vmpNodes, vmpProperties, vmpTypedMiB, vmpMaxActive, causalDirection, causalKind, causalRootId, causalRoots, causalCallChannel, causalFunctionGrid, causalFunctionBlobs, causalIncludeAfter }) input.Enabled = false;
                 if (vmpProbeBrowseButton != null) vmpProbeBrowseButton.Enabled = false;
             }

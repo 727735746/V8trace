@@ -370,6 +370,16 @@ function installDiagnosticHooks(bindingName, maxEvents, recordingGate) {
         ["Element", ["getAttribute", "setAttribute", "querySelector", "querySelectorAll", "getBoundingClientRect"]],
         ["HTMLCanvasElement", ["getContext", "toDataURL", "toBlob"]],
         ["CanvasRenderingContext2D", ["fillText", "measureText", "getImageData", "putImageData", "fillRect", "drawImage"]],
+        ["WebGLRenderingContext", ["getParameter", "getExtension", "getSupportedExtensions", "readPixels", "getShaderPrecisionFormat"]],
+        ["WebGL2RenderingContext", ["getParameter", "getExtension", "getSupportedExtensions", "readPixels", "getShaderPrecisionFormat"]],
+        ["AudioContext", ["createOscillator", "createDynamicsCompressor", "createAnalyser"]],
+        ["OfflineAudioContext", ["createOscillator", "createDynamicsCompressor", "createAnalyser", "startRendering"]],
+        ["RTCPeerConnection", ["createOffer", "createAnswer", "setLocalDescription", "createDataChannel"]],
+        ["BroadcastChannel", ["postMessage", "close"]],
+        ["ServiceWorkerContainer", ["register", "getRegistration", "getRegistrations"]],
+        ["Worker", ["postMessage", "terminate"]],
+        ["SharedWorker", ["port"]],
+        ["Performance", ["now", "getEntries", "getEntriesByType"]],
         ["Storage", ["getItem", "setItem", "removeItem", "clear", "key"]],
         ["XMLHttpRequest", ["open", "send", "setRequestHeader", "getResponseHeader", "getAllResponseHeaders"]],
         ["Crypto", ["getRandomValues", "randomUUID"]],
@@ -382,7 +392,7 @@ function installDiagnosticHooks(bindingName, maxEvents, recordingGate) {
         if (typeof constructor === "function") install(constructor.prototype, name, members);
     }
     if (typeof global.Document === "function") install(global.Document.prototype, "Document", ["cookie"]);
-    install(global, "WindowOrWorkerGlobalScope", ["fetch", "setTimeout", "setInterval", "queueMicrotask", "atob", "btoa"]);
+    install(global, "WindowOrWorkerGlobalScope", ["fetch", "setTimeout", "setInterval", "queueMicrotask", "atob", "btoa", "eval"]);
     install(Math, "Math", ["random"]);
     announceReady();
 }

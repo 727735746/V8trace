@@ -97,7 +97,17 @@ class Server final {
 #endif
         continue;
       }
-      auto socket=std::make_unique<ix::Socket>(int(native));if(connections_.size()>=service_.config().connections)continue;std::string error;if(!socket->init(error))continue;ix::SocketConnect::configure(int(native));auto connection=std::make_shared<Connection>();connections_.push_back(connection);
+      auto socket=std::make_unique<ix::Socket>(int(native));
+      if(connections_.size()>=service_.config().connections){
+        std::string init_err;
+        if(socket->init(init_err)){
+          ix::SocketConnect::configure(int(native));
+          response(*socket,429,dump(mcp_error(nullptr,-32603,"MCP HTTP connection limit reached; retry later")),stop_,"Retry-After: 1\r\n");
+        }
+        socket->close();
+        continue;
+      }
+      std::string error;if(!socket->init(error))continue;ix::SocketConnect::configure(int(native));auto connection=std::make_shared<Connection>();connections_.push_back(connection);
       try{connection->thread=std::thread([this,connection,socket=std::move(socket)]()mutable{handleConnection(std::move(socket));connection->done=true;});}catch(...){connections_.pop_back();throw;}
     }
   }

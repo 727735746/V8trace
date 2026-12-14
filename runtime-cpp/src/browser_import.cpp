@@ -55,6 +55,8 @@ struct Request {
   Json wire_header_attempts = Json::array();
   Json source_start, source_end;
   std::vector<std::string> errors;
+  std::vector<std::string> rebound_upload_ids;
+  bool body_overridden_exact = false;
   std::optional<double> started, finished;
   uint64_t request_bytes = 0, response_bytes = 0, source_bytes = 0;
   bool request_budget = false, response_budget = false, source_budget = false;
@@ -104,13 +106,13 @@ void import_browser(Trace& trace, Store& store, const Json& o, const Json* nativ
   const bool cdp = str(o, "transport") == "cdp"; std::set<std::string> enabled; Json counts = Json::object();
   // A native env probe is selected by its own flags, not by hooks. Include the
   // env browser channel whenever either path is on; CDP still only carries http.
-  for (auto [key, channel] : std::vector<std::pair<std::string, std::string>>{{"hooks", "env"}, {"http", "http"}, {"scripts", "script"}, {"consoleEvents", "console"}, {"exceptionEvents", "exception"}}) if ((field(o, key, false) == true || (channel == "env" && env_selected(o))) && (!cdp || (channel == "http" && field(o, "redirectBodies", false) == true))) { enabled.insert(channel); counts[channel] = 0; }
+  for (auto [key, channel] : std::vector<std::pair<std::string, std::string>>{{"hooks", "env"}, {"http", "http"}, {"scripts", "script"}, {"consoleEvents", "console"}, {"exceptionEvents", "exception"}, {"contextEvents", "lifecycle"}}) if ((field(o, key, false) == true || (channel == "env" && env_selected(o))) && (!cdp || (channel == "http" && field(o, "redirectBodies", false) == true))) { enabled.insert(channel); counts[channel] = 0; }
   if (enabled.empty()) return;
   uint64_t browser_records = 0, disabled_channel_records = 0, cdp_filtered_records = 0, causality_records = 0, failed_requests = 0;
   std::map<std::string, uint64_t> native_channel_records;
   Json failed_request_list = Json::array(), failure_reasons = Json::object();
   std::map<std::string, Sequence> sequences, realm_sequences; std::map<std::string, std::string> last_isolate; std::map<std::string, std::pair<bool, bool>> realms;
-  std::map<std::string, Request> requests; std::map<std::string, std::vector<std::string>> uploads; std::set<std::string> scripts, object_observers; uint64_t invalid = 0;
+  std::map<std::string, Request> requests; std::map<std::string, std::vector<std::string>> uploads; std::set<std::string> scripts, object_observers, body_overridden_urls, claimed_uploads; uint64_t invalid = 0;
   BodySpool spool(store); auto maximum = o.at("maxBodyBytes").get<uint64_t>();
   bool native_trace_loss = false; if (native_diagnostics) { const auto losses = field(*native_diagnostics, "losses"); native_trace_loss = losses.is_array() && !losses.empty(); }
   auto bad = [&](Request& value, const std::string& reason, Json details = Json::object(), bool critical = true) { value.errors.push_back(reason); details["requestId"] = value.key; store.gap(reason, std::move(details), critical); };
@@ -176,6 +178,7 @@ void import_browser(Trace& trace, Store& store, const Json& o, const Json* nativ
       auto owner = text(event.at("pid")) + '/' + text(event.at("tid")); auto base_key = owner + '/' + str(record, "producer") + '/' + channel;
       const auto isolate = str(record, "isolateId");
       auto key = base_key; if (!isolate.empty()) key += "/isolate:" + isolate;
+      if (kind == "wasm-override-applied") key += "/wasm-override";
       auto& previous_isolate = last_isolate[base_key];
       if (!isolate.empty() && previous_isolate != isolate) { if (!previous_isolate.empty()) store.notice("browser-producer-isolate-epoch", {{"key", base_key}, {"isolateId", isolate}, {"previousIsolateId", previous_isolate}}); previous_isolate = isolate; }
       if (!sequences[key].insert(sequence)) store.gap("browser-duplicate-sequence", {{"key", key}, {"sequence", str(record, "producerSeq")}});
@@ -195,16 +198,63 @@ void import_browser(Trace& trace, Store& store, const Json& o, const Json* nativ
           if (kind == "hook-installed") status.first = true;
           if (kind == "hook") { auto hook = parse(str(record, "hookRecord")); need(safe_uint(field(hook, "producerSeq"), true) && field(hook, "kind").is_string(), "Invalid env hook payload"); if (!realm_sequences[realm].insert(hook.at("producerSeq").get<uint64_t>())) store.gap("env-duplicate-sequence", {{"realm", realm}}); auto hook_kind = str(hook, "kind"); if (hook_kind == "ready") status.second = true; if (hook_kind == "budget" || hook_kind == "gap" || hook_kind == "install-failed") store.gap("env-producer-gap", {{"scope", scope}, {"hook", hook}}); hook.update({{"url", field(record, "url")}, {"transport", "native"}, {"identityChanged", true}}); if (store.event("env", hook_kind, hook, scope)) counts["env"] = counts.at("env").get<uint64_t>() + 1; return; }
         }
+      } else if (channel == "lifecycle") {
+        need(kind == "context-created" || kind == "context-destroyed", "Invalid native lifecycle event kind");
+        if (kind == "context-created") {
+          Json ctx_row = scope;
+          ctx_row["kind"] = kind;
+          ctx_row["transport"] = "native";
+          ctx_row["lifecycleProtocol"] = str(record, "lifecycleProtocol", "v8trace/lifecycle/1");
+          ctx_row["context"] = {{"id", field(record, "contextId")}, {"url", field(record, "url")}, {"realmKind", field(record, "realmKind")}, {"isMainWorld", field(record, "isMainWorld")}, {"isMainFrame", field(record, "isMainFrame")}, {"worldId", field(record, "worldId")}};
+          store.append("catalog/contexts.jsonl", std::move(ctx_row));
+        }
       } else if (channel == "script") {
-        need(field(record, "source").is_string() && field(record, "url").is_string(), "Native script source missing"); auto source = str(record, "source"), units = utf16le(source); auto identity = text(event.at("pid")) + '/' + text(field(record, "isolateAddress")) + '/' + text(field(record, "scriptId")) + '/' + sha256(units) + '/' + kind;
-        auto source_utf8 = store.blob(replacement_utf8(source), "native-script-source-utf8");
-        auto source_utf16 = store.blob(units, "native-script-source-utf16le-lossless");
-        if (scripts.insert(identity).second) { Json catalog = scope; for (auto name : {"scriptId", "url", "kind", "compilationKind", "isModule", "lineOffset", "columnOffset"}) catalog[name] = field(record, name); catalog["source"] = source_utf8; catalog["sourceUtf16"] = source_utf16; catalog["sourceCodeUnits"] = units.size() / 2; store.append("catalog/scripts.jsonl", catalog); }
-        record["source"] = std::move(source_utf8); record["sourceUtf16"] = std::move(source_utf16);
-        record["sourceCodeUnits"] = units.size() / 2; record["sourceStorageProtocol"] = "v8trace/native-script-source/2";
+        if (kind == "script-override-applied") {
+          need(field(record, "url").is_string() && field(record, "urlPattern").is_string(), "Native script override record missing url");
+          store.notice("script-override-applied", record);
+        } else if (kind == "wasm-override-applied") {
+          need(field(record, "url").is_string() && field(record, "urlPattern").is_string(), "Native wasm override record missing url");
+          store.notice("wasm-override-applied", record);
+        } else {
+          need(field(record, "source").is_string() && field(record, "url").is_string(), "Native script source missing"); auto source = str(record, "source"), units = utf16le(source); auto identity = text(event.at("pid")) + '/' + text(field(record, "isolateAddress")) + '/' + text(field(record, "scriptId")) + '/' + sha256(units) + '/' + kind;
+          auto source_utf8 = store.blob(replacement_utf8(source), "native-script-source-utf8");
+          auto source_utf16 = store.blob(units, "native-script-source-utf16le-lossless");
+          if (scripts.insert(identity).second) { Json catalog = scope; for (auto name : {"scriptId", "url", "kind", "compilationKind", "isModule", "lineOffset", "columnOffset"}) catalog[name] = field(record, name); catalog["source"] = source_utf8; catalog["sourceUtf16"] = source_utf16; catalog["sourceCodeUnits"] = units.size() / 2; store.append("catalog/scripts.jsonl", catalog); }
+          record["source"] = std::move(source_utf8); record["sourceUtf16"] = std::move(source_utf16);
+          record["sourceCodeUnits"] = units.size() / 2; record["sourceStorageProtocol"] = "v8trace/native-script-source/2";
+        }
       } else if (channel == "http") {
+        if (kind == "network-override-applied" || kind == "ws-override-applied") {
+          need(field(record, "url").is_string() && field(record, "urlPattern").is_string(), "Native network/WS override record missing url");
+          if (kind == "network-override-applied" && str(record, "stage") == "request-body") {
+            const auto rid = str(record, "requestId");
+            const auto uid = str(record, "uploadStreamId");
+            if (!rid.empty()) {
+              auto rkey = text(event.at("pid")) + '/' + rid;
+              auto& rval = requests[rkey];
+              if (rval.key.empty()) { rval.key = rkey; rval.scope = scope; }
+              rval.body_overridden_exact = true;
+              if (!uid.empty()) rval.rebound_upload_ids.push_back(uid);
+            } else {
+              body_overridden_urls.insert(text(event.at("pid")) + '|' + str(record, "url"));
+            }
+          }
+          store.notice(kind, record);
+          return;
+        }
         need(field(record, "requestId").is_string(), "HTTP request ID missing"); auto request_key = text(event.at("pid")) + '/' + str(record, "requestId"); auto& value = requests[request_key]; if (value.key.empty()) { value.key = request_key; value.scope = scope; }
         if (kind == "request") { value.request = record; value.started = event.at("ts").get<double>(); }
+        else if (kind == "request-upload-rebind") {
+          const auto new_uid = str(record, "uploadStreamId");
+          value.body_overridden_exact = true;
+          if (!new_uid.empty()) {
+            value.rebound_upload_ids.push_back(new_uid);
+            if (value.request.is_object()) {
+              value.request["uploadStreamId"] = new_uid;
+              value.request["requestBodyPresent"] = true;
+            }
+          }
+        }
         else if (kind == "request-headers") value.actual_headers = field(record, "headers");
         else if (kind == "request-wire-headers") {
           need(str(record, "wireHeadersProtocol") == "v8trace/http-wire-headers/1", "Wire header protocol differs");
@@ -465,7 +515,48 @@ void import_browser(Trace& trace, Store& store, const Json& o, const Json* nativ
       }
       std::optional<std::string> post; bool post_complete = true;
       if (str(request, "layer") == "network") {
-        auto upload_id = str(request, "uploadStreamId"); if (!upload_id.empty()) { value.upload_attempts = Json::array(); Request* last = nullptr; auto candidates = uploads[text(field(value.scope, "processId")) + '/' + upload_id]; for (auto& upload_key : candidates) { auto& upload = requests.at(upload_key); if (upload.started && value.started && *upload.started >= *value.started && (!value.finished || *upload.started <= *value.finished)) { value.upload_attempts.push_back({{"requestId", upload.key}, {"complete", field(upload.request_end, "complete")}, {"bytes", upload.request_bytes}}); if (field(upload.request_end, "complete") == true) last = &upload; } } if (last) post = body(*last, true, last->request_end); post_complete = post.has_value(); if (!post_complete) open_gap(value, capture_boundary, "http-upload-not-finalized", {{"gapStage", "upload-not-finalized"}}); }
+        std::vector<std::string> candidate_upload_ids;
+        for (const auto& ruid : value.rebound_upload_ids) candidate_upload_ids.push_back(ruid);
+        auto orig_upload_id = str(request, "uploadStreamId");
+        if (!orig_upload_id.empty() && std::find(candidate_upload_ids.begin(), candidate_upload_ids.end(), orig_upload_id) == candidate_upload_ids.end()) {
+          candidate_upload_ids.push_back(orig_upload_id);
+        }
+        if (!candidate_upload_ids.empty() || value.body_overridden_exact) {
+          value.upload_attempts = Json::array();
+          Request* last = nullptr;
+          const auto pid_prefix = text(field(value.scope, "processId")) + '/';
+          for (const auto& uid : candidate_upload_ids) {
+            auto it_u = uploads.find(pid_prefix + uid);
+            if (it_u == uploads.end()) continue;
+            for (const auto& upload_key : it_u->second) {
+              auto& upload = requests.at(upload_key);
+              if (upload.started && value.started && *upload.started >= *value.started && (!value.finished || *upload.started <= *value.finished)) {
+                value.upload_attempts.push_back({{"requestId", upload.key}, {"complete", field(upload.request_end, "complete")}, {"bytes", upload.request_bytes}, {"overriddenBody", value.body_overridden_exact}});
+                if (field(upload.request_end, "complete") == true) { last = &upload; claimed_uploads.insert(upload.key); }
+              }
+            }
+            if (last && value.body_overridden_exact) break;
+          }
+          // Legacy fallback only for older Chromium binaries that do not emit request-upload-rebind.
+          const bool legacy_overridden = !value.body_overridden_exact && body_overridden_urls.contains(text(field(value.scope, "processId")) + '|' + str(request, "url"));
+          if (!last && legacy_overridden) {
+            for (const auto& [ukey, ulist] : uploads) {
+              if (!ukey.starts_with(pid_prefix)) continue;
+              for (const auto& upload_key : ulist) {
+                if (claimed_uploads.contains(upload_key)) continue;
+                auto& upload = requests.at(upload_key);
+                if (upload.started && value.started && *upload.started >= *value.started && (!value.finished || *upload.started <= *value.finished) && field(upload.request_end, "complete") == true) {
+                  value.upload_attempts.push_back({{"requestId", upload.key}, {"complete", true}, {"bytes", upload.request_bytes}, {"overriddenBody", true}});
+                  last = &upload;
+                }
+              }
+            }
+            if (last) claimed_uploads.insert(last->key);
+          }
+          if (last) post = body(*last, true, last->request_end);
+          post_complete = post.has_value() || value.body_overridden_exact || legacy_overridden;
+          if (!post_complete) open_gap(value, capture_boundary, "http-upload-not-finalized", {{"gapStage", "upload-not-finalized"}});
+        }
       } else { post = body(value, true, value.request_end); post_complete = field(request, "requestBodyPresent") != true || post.has_value(); }
       int64_t expected = -1; auto expected_value = field(completion, "expectedDecodedBytes"); if (expected_value.is_string()) { auto s = text(expected_value); if (s != "-1") expected = int64_t(decimal(s)); } else if (safe_uint(expected_value)) expected = expected_value.get<int64_t>();
       Json end = value.redirect_end; std::string end_source = end.is_null() ? "none" : "redirect-end"; if (end.is_null()) { end = field(completion, "pipe") == true ? value.response_end : completion.is_null() ? Json(nullptr) : Json{{"complete", field(completion, "success")}, {"bytes", field(completion, "bytes")}}; end_source = field(completion, "pipe") == true ? "response-end-pipe" : completion.is_null() ? "none" : "completion-bytes"; }
@@ -556,7 +647,7 @@ void import_browser(Trace& trace, Store& store, const Json& o, const Json* nativ
       const bool network = str(request, "layer") == "network";
       const bool wire_observed = !value.wire_headers.is_null();
       const bool wire_declared = str(completion, "wireHeadersProtocol") == "v8trace/http-wire-headers/1";
-      if (network && (wire_observed || completion.contains("wireHeadersProtocol") || str(field(o, "browserIdentity"), "httpWireHeadersProtocol") == "v8trace/http-wire-headers/1")) {
+      if (network && !completion.is_null() && (wire_observed || completion.contains("wireHeadersProtocol") || str(field(o, "browserIdentity"), "httpWireHeadersProtocol") == "v8trace/http-wire-headers/1")) {
         if (!wire_declared) bad(value, "http-wire-headers-protocol-unobserved");
         else {
           need(field(completion, "wireHeaderCount").is_string(), "Wire header final count missing");

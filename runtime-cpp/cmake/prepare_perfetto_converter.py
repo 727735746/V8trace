@@ -32,27 +32,44 @@ def prepare(destination, cache, receipt):
     destination.mkdir(parents=True,exist_ok=True)
     cache.mkdir(parents=True,exist_ok=True)
     binary = cache/(pin['sha256']+'.exe')
-    shared = os.environ.get('V8TRACE_PERFETTO_CACHE')
-    if not binary.exists() and shared:
-        candidate = Path(shared)/(pin['sha256']+'.exe')
-        if candidate.is_file() and candidate.stat().st_size==pin['bytes'] and digest(candidate)==pin['sha256']:
-            shutil.copy2(candidate,binary)
+    shared_candidates = []
+    if os.environ.get('V8TRACE_PERFETTO_CACHE'):
+        shared_candidates.append(Path(os.environ['V8TRACE_PERFETTO_CACHE']))
+    # Auto-reuse sibling .cache/cpp-*/perfetto-converter-cache when offline or fresh build dir.
+    repo_cache = Path(__file__).resolve().parents[2] / '.cache'
+    if repo_cache.is_dir():
+        for sib in repo_cache.glob('cpp-*/perfetto-converter-cache'):
+            shared_candidates.append(sib)
+    if not binary.exists():
+        for shared in shared_candidates:
+            candidate = shared/(pin['sha256']+'.exe')
+            if candidate.is_file() and candidate.stat().st_size==pin['bytes'] and digest(candidate)==pin['sha256']:
+                tmp_copy = cache/(str(uuid.uuid4())+'.copy')
+                try:
+                    shutil.copy2(candidate, tmp_copy)
+                    os.replace(tmp_copy, binary)
+                finally:
+                    tmp_copy.unlink(missing_ok=True)
+                break
     if not binary.exists():
         temporary = cache/(str(uuid.uuid4())+'.download')
-        value,size = hashlib.sha256(),0
-        with urllib.request.urlopen(pin['url'],timeout=90) as response,temporary.open('xb') as stream:
-            while True:
-                chunk = response.read(1048576)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size>pin['bytes']:
-                    raise RuntimeError('Converter download exceeds the exact pinned length; partial evidence retained')
-                value.update(chunk)
-                stream.write(chunk)
-        if size!=pin['bytes'] or value.hexdigest()!=pin['sha256']:
-            raise RuntimeError('Converter download length or SHA-256 differs from its source pin; partial evidence retained')
-        temporary.rename(binary)
+        try:
+            value,size = hashlib.sha256(),0
+            with urllib.request.urlopen(pin['url'],timeout=90) as response,temporary.open('xb') as stream:
+                while True:
+                    chunk = response.read(1048576)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size>pin['bytes']:
+                        raise RuntimeError('Converter download exceeds the exact pinned length; partial evidence retained')
+                    value.update(chunk)
+                    stream.write(chunk)
+            if size!=pin['bytes'] or value.hexdigest()!=pin['sha256']:
+                raise RuntimeError('Converter download length or SHA-256 differs from its source pin; partial evidence retained')
+            os.replace(temporary, binary)
+        finally:
+            temporary.unlink(missing_ok=True)
     if binary.is_symlink() or not binary.is_file() or binary.stat().st_size!=pin['bytes'] or digest(binary)!=pin['sha256']:
         raise RuntimeError('Converter cache differs from the exact source pin')
     executable = destination/pin['fileName']
@@ -74,8 +91,13 @@ def prepare(destination, cache, receipt):
         sourcePin=dict(path=str(source),sha256=digest(source)),binary=dict(path=str(executable),bytes=pin['bytes'],sha256=digest(executable)),
         installedPin=dict(path=str(installed_pin),sha256=digest(installed_pin)),version=actual,versionOutput=banner,
         browserSandboxModified=False,conversionRuntimeValidated=False)
-    with receipt.open('x',encoding='utf-8') as stream:
-        json.dump(result,stream,indent=2)
+    tmp_receipt = receipt.with_name(receipt.name + '.' + str(uuid.uuid4()) + '.tmp')
+    try:
+        with tmp_receipt.open('x',encoding='utf-8') as stream:
+            json.dump(result,stream,indent=2)
+        os.replace(tmp_receipt, receipt)
+    finally:
+        tmp_receipt.unlink(missing_ok=True)
     print(json.dumps(dict(status=result['status'],sha256=pin['sha256'],version=actual)))
 
 

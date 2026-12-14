@@ -18,7 +18,8 @@ def export_into(output):
         raise RuntimeError('A fresh export outside the internal source tree is required')
     allowed = {
         'build.ps1', 'build-cpp.ps1', 'hooks.js', 'scenario_presets.json', 'case_prompt_templates.json',
-        'README-cheatsheet.md', '操作手册.md', '编译指令.txt', 'UI主题与日志管理说明.md',
+        'README-cheatsheet.md', '操作手册.md', '逆向武器库与反向污点使用说明.md', '编译指令.txt', 'UI主题与日志管理说明.md',
+        'docs/高级采集通道与过滤指南.md', 'docs/HTTP因果根链与完整性边界.md', 'docs/配置索引与分享副本.md', 'docs/构建绑定与发行规范.md',
         'editions/runtime-identity.ps1', 'editions/verify-runtime.ps1', 'editions/verify-host-package.py',
         'editions/verify-distribution.ps1',
         'editions/export-community-host.py', 'editions/atomic_export.py', 'editions/test_atomic_export.py',
@@ -26,11 +27,10 @@ def export_into(output):
         'editions/artifact_binding.py', 'editions/test_artifact_binding.py',
         'editions/workspace_plan.py', 'editions/test_workspace_plan.py', 'editions/artifact-tools.ps1',
         'editions/stage-native-runtime.py', 'editions/test_stage_native_runtime.py',
-        'editions/产物绑定与工作区说明.md',
-        'editions/发行恢复与导出说明.md',
         'editions/verify-source-boundary.py', 'editions/source-policy.json', 'editions/版本拆分说明.md',
         'editions/community/LICENSE', 'editions/community/NOTICE',
-        'native/JSCall优化说明.md', 'native/network-http.h', 'native/v8trace-recording-control.h', 'native/v8trace-recording-browser.h', 'native/v8trace-function-cache.h', 'native/v8trace-call-ledger.h', 'native/v8trace-json.h', 'native/v8trace-wire-string-table.h', 'native/v8trace-script-intern-cache.h', 'native/v8trace-sha256.h',
+        'native/check_patch_portability.py',
+        'native/network-http.h', 'native/ws-override.h', 'native/v8trace-recording-control.h', 'native/v8trace-recording-browser.h', 'native/v8trace-function-cache.h', 'native/v8trace-call-ledger.h', 'native/v8trace-json.h', 'native/v8trace-wire-string-table.h', 'native/v8trace-script-intern-cache.h', 'native/v8trace-sha256.h',
         'runtime-cpp/CMakeLists.txt', 'runtime-cpp/CMakePresets.json',
         'runtime-cpp/cmake/edition_build.h.in', 'runtime-cpp/cmake/extract_diagnostic_hooks.cmake', 'runtime-cpp/cmake/msvc_utf8_launcher.py',
         'runtime-cpp/cmake/prepare_perfetto_converter.py', 'runtime-cpp/cmake/perfetto-converter.json',
@@ -38,16 +38,17 @@ def export_into(output):
         'runtime-cpp/tests/fixtures/correlation_legacy.cpp',
         'runtime-cpp/tests/import_spool_regression.ps1',
     }
-    sources = '''browser_import.cpp capture.cpp causality_import.cpp cdp.cpp closure.cpp community_services.cpp
+    sources = '''arsenal_internal.h arsenal_deobf_env.cpp arsenal_replay_proto.cpp arsenal_radar_crypto.cpp arsenal_report_stealth.cpp auth_proxy.cpp
+browser_import.cpp capture.cpp causality_import.cpp cdp.cpp closure.cpp community_services.cpp
 configuration.cpp scenario_contract.cpp share.cpp correlate.cpp edition.cpp env_import.cpp env_options.cpp export.cpp http_drain.cpp import.cpp index.cpp
-journal.cpp json.cpp main.cpp mcp_http.cpp mcp.cpp options.cpp platform.cpp recording_native.cpp recording.cpp
+journal.cpp js_ast.cpp json.cpp main.cpp mcp_http.cpp mcp.cpp options.cpp pftrace_reader.cpp platform.cpp recording_native.cpp recording.cpp
 runtime.rc state_correlate.cpp state_import.cpp state_options.cpp store.cpp stream.cpp tcp.cpp trace_conversion.cpp trace_line_index.cpp
 trace_search_export.cpp trace_search_internal.h trace_search_matcher.cpp trace_search.cpp trace.cpp viewer.cpp'''.split()
-    headers = '''causal_queries.h causality.h core.h edition.h http_drain.h index.h journal.h mcp.h recording.h state.h
-stream.h studio.h scenario_contract.h share.h trace_conversion.h trace_search.h vmp_probe.h'''.split()
-    tests = '''edition_tests.cpp core_tests.cpp integrity_tests.cpp http_integrity_tests.cpp http_drain_tests.cpp env_tests.cpp
+    headers = '''arsenal.h causal_queries.h causality.h core.h edition.h http_drain.h index.h journal.h js_ast.h mcp.h pftrace_reader.h recording.h state.h
+stream.h studio.h scenario_contract.h share.h taint.h trace_conversion.h trace_search.h vmp_probe.h'''.split()
+    tests = '''arsenal_tests.cpp taint_tests.cpp edition_tests.cpp core_tests.cpp integrity_tests.cpp http_integrity_tests.cpp http_drain_tests.cpp env_tests.cpp
 closure_tests.cpp state_tests.cpp share_tests.cpp stream_tests.cpp index_tests.cpp jscall_tests.cpp catalog_tests.cpp buffer_tests.cpp
-causal_storage_tests.cpp script_interning_tests.cpp script_cache_tests.cpp trace_conversion_tests.cpp
+causal_storage_tests.cpp script_interning_tests.cpp script_cache_tests.cpp trace_conversion_tests.cpp pftrace_reader_tests.cpp
 recording_tests.cpp studio_tests.cpp scenario_contract_tests.cpp trace_search_tests.cpp long_path_tests.cpp compiler_dependencies_test.py
 compiler_launcher_test.py stream_kill_test.py mcp_integration_test.py file_logging_test.py integration_test.py
 community_presets.py community_presets_test.py
@@ -58,13 +59,11 @@ ui_queue_fixture.cs ui_queue_benchmark.cs ui_queue_benchmark.ps1 ui_queue_ready.
 ui_guided_workflow_tests.cs ui_guided_workflow_tests.ps1
 ui_evidence_link_tests.cs ui_evidence_link_fixture.py ui_evidence_link_tests.ps1
 ui_share_copy_tests.cs ui_share_copy_tests.ps1 share_path_tests.ps1'''.split()
-    ui = '''AssemblyInfo.cs McpService.cs TraceWindow.Causality.cs TraceWindow.cs TraceWindow.Edition.cs
+    ui = '''AssemblyInfo.cs McpService.cs TraceWindow.Arsenal.cs TraceWindow.Causality.cs TraceWindow.cs TraceWindow.Edition.cs
 TraceWindow.Mcp.cs TraceWindow.Studio.cs TraceWindow.Cyber.cs TraceWindow.Logs.cs LogStorage.cs ThemePreferences.cs
 assets/alcohol-v8trace.png assets/alcohol-v8trace.ico assets/Build-Icon.ps1
 V8Trace.exe.config V8Trace.exe.manifest WorkerClient.cs'''.split()
-    docs = '''README.md JSVMP与缓冲说明.md 大日志索引说明.md 原生环境取证说明.md 闭包快照说明.md
-网络状态专项说明.md 持续分块说明.md VM探针与WASM模块说明.md 配置与证据索引说明.md 分享副本说明.md
-HTTP首栈与参数DOM插桩说明.md 后台HTTP与常驻Job完整性说明.md MCP搜索分析说明.md trace-search来源与适配.md'''.split()
+    docs = '''README.md MCP搜索分析说明.md'''.split()
     allowed.update('runtime-cpp/src/' + name for name in sources)
     allowed.update('runtime-cpp/include/v8trace/' + name for name in headers)
     allowed.update('runtime-cpp/tests/' + name for name in tests)
@@ -98,45 +97,34 @@ HTTP首栈与参数DOM插桩说明.md 后台HTTP与常驻Job完整性说明.md M
     cmake.write_text(projected, encoding='utf-8', newline='\n')
     shutil.copyfile(root / 'editions/community/LICENSE', output / 'LICENSE')
     shutil.copyfile(root / 'editions/community/NOTICE', output / 'NOTICE')
-    readme = '''# V8 Trace Community · 主机源码预览
+    readme = '''# V8 Trace Community 主机源码快照（v2.10.0）
 
-作者 Alcohol；Apache-2.0；本文为 UTF-8 中文。
+作者：Alcohol | 许可：Apache-2.0 | 编码：UTF-8 中文
 
-本仓库只公开 Community C++ 采集/索引/MCP 内核、共享界面、测试及必要依赖声明。
-不包含 Professional 实现、专业版软件包、完整内部 Chromium 补丁、用户日志或凭据。
+本仓库公开 Community C++20 采集/索引/武器库/MCP 内核、共享 WinForms 界面、测试与完整文档。不包含 Professional 私有实现、专业版软件包、完整内部 Chromium 补丁、用户日志或凭据。
 
 ## 当前交付边界
 
-- 本次为 **Community Host Preview**，不是已完成的社区版定制 Chromium 整包。
-- 配套 Community 原生浏览器仍在独立源码拆分/验证；本仓库不提供其生成链或伪造描述文件。
-- 使用本机 Chrome 的 CDP 通道可运行主机已有采集功能。原生细调用等需要配套浏览器的能力不以采样冒充。
-- 保留补环境场景组合、所选日志原值、HTTP 正文、脚本、状态、基础搜索、TCP、暂停和 MCP；实际通道以运行时能力/预检为准。
-- Opcode、WASM 内部指令、JSVMP 探针和高级 HTTP 根图属于 Professional；修改 UI 或 JSON 不会给社区内核增加这些实现。
-- 其余手册包含完整产品的历史说明，遇专业能力以版本能力目录及以上预览边界为准。
+- 本次为 **Community Host Preview**，不包含预编译定制 Chromium 二进制。
+- 使用本机 Chrome 的 CDP 通道可直接运行主机采集；原生细粒度调用需配套社区定制浏览器。
+- 完整保留补环境取证（Env Hook + 原生 4 探针）、定向 JSCall/Native 原值、HTTP 正文、认证代理本地桥接、原生无 CDP 双门控触发（`trigger/2`）、零-CDP 动作剧本（`actions[]`）与持久化 `profileDir`、统一确定性复现时钟、选择性 JIT（`selectiveJit`）、多规则脚本/WASM/网络层 v3 热替换（`scriptOverrides`/`wasmOverrides`/`networkOverrides` 含本地 Mock/自动 CORS/POST 体精确改写/WebSocket 帧改写）、Headless UA/UA-CH 与原生 ICU 时区地域对齐（`env-consistency/1`）、上下文生命周期、拟人贝塞尔轨迹、16 项离线隐身自检、默认纯 C++ `.pftrace` 直读、14 项社区武器库与纯算验真（`verify-purecalc`）、随停随开、TCP/分块与 **39 工具 C++ MCP**。
+- Opcode、WASM 内部指令、JSVMP 多分发器 IR、离线反向污点切片与 HTTP 高级因果根图属于 Professional，修改 UI 或 JSON 不会在社区内核解锁这些能力。
 
-## Windows 构建
+## Windows x64 构建
 
-需要 Visual Studio C++ 工具链、Windows SDK、CMake 3.24+、Ninja、Python 3 和 .NET Framework C# 编译器。
-在 x64 Native Tools 开发者终端执行：
+需要 Visual Studio C++ 工具链、Windows SDK、CMake 3.24+、Ninja、Python 3.10+ 和 .NET Framework C# 编译器。在 x64 Native Tools 开发者终端执行（输出与缓存须位于源码树之外）：
 
 ```powershell
-.\\build.ps1 -Edition community -BuildRoot .\\.cache\\cpp-community -OutputPath .\\dist\\V8Trace-Community -Jobs 1
+.\\build.ps1 -Edition community -BuildRoot <BUILD_ROOT>\\community-host -OutputPath <OUT_ROOT>\\V8Trace-Community -Jobs 1
 ```
 
-该命令配置、编译并运行主机测试，再生成 WinForms EXE 和独立 C++ runtime。运行产物不需要 Node.js。
-首次 CMake 构建下载固定哈希的第三方依赖；许可证随包复制。不要只复制 EXE，保留全部目录及 V8Trace.exe.config。
+该命令配置、编译并运行全部 Community CTest（38 项），再组装 WinForms EXE、C++ runtime、文档与许可证；运行产物不依赖 Node.js 或 Python。
 
-## 路径、MCP 与版本
+## 路径、文档与许可
 
-索引目录可填普通中文长路径，不要求更改系统长路径注册表；详细说明见 runtime-cpp/MCP搜索分析说明.md。
-公开主机测试不包含私有 Chromium 构建监督器/Native 插装静态检查；其注册仅在 Professional 分支生效。
-这不是删除共享主机回归：其余独立可用的 C++、MCP、文件日志和编译依赖测试全部保留并执行。
-SOURCE-MANIFEST.json 列明明确允许清单、源哈希和该项导出投影。
-
-## 许可
-
-社区共享源码使用 Apache-2.0，详见 LICENSE/NOTICE；第三方组件保留各自许可证。
-Professional 私有实现与私有发行不在本仓库的授权/分发内容中。
+- 武器库与隐身触发见 [逆向武器库与反向污点使用说明.md](逆向武器库与反向污点使用说明.md)，39 工具 MCP 见 [runtime-cpp/MCP搜索分析说明.md](runtime-cpp/MCP搜索分析说明.md)，深度参考见 `docs/`。
+- `SOURCE-MANIFEST.json` 记录显式导出白名单、SHA-256 哈希与测试投影。
+- 社区共享源码采用 Apache-2.0（详见 `LICENSE` / `NOTICE`），第三方组件保留各自许可证。
 '''
     (output / 'README.md').write_text(readme, encoding='utf-8', newline='\n')
     (output / '.gitignore').write_text('dist/\n.cache/\nbuild/\n__pycache__/\n*.pyc\n*.pdb\n', encoding='utf-8')

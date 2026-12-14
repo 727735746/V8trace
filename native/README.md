@@ -26,7 +26,7 @@
 在社区源码根目录执行，替换示例 checkout 路径：
 
 ```powershell
-python -B .\native\build_community_chrome.py --checkout G:\chromium-community\src --out-name V8TraceCommunity --evidence G:\chromium-community\build-evidence --jobs 1
+python -B .\native\build_community_chrome.py --checkout <COMMUNITY_SRC>\src --out-name V8TraceCommunity --evidence <EVIDENCE_DIR> --jobs 1
 ```
 
 构建入口先校验版本和已知源码，再在临时稀疏树中验证补丁并安装逐文件验证后的社区源码；遇到未知本地编辑会保留并报错。随后运行 GN、同步 Ninja 构建图，再固定链接器单线程规则并验证后续构建不会再次生成规则。Ninja 并行数默认 1。
@@ -39,9 +39,9 @@ python -B .\native\build_community_chrome.py --checkout G:\chromium-community\sr
 
 可用 `--stage apply`、`verify`、`configure`、`build`、`package` 分阶段执行。已有且哈希相符的社区源码可重复验证；失败日志保留在指定 evidence 目录。
 
-## macOS 状态（2026-11-05）
+## macOS arm64 构建与发行
 
-macOS 26.4 arm64 已完成 Community C++ 主机内核的本机编译与测试；这不等同于定制 Chromium 完成。当前 `build_community_chrome.py` 仍是 Windows x64/MSVC 构建入口，macOS 需要独立的 ARM64 GN 参数、完整 Xcode 工具链（至少 `actool`、`ibtool`）、`.app/Contents/Frameworks` 运行文件清单和身份描述生成。本机只有 Command Line Tools，未产出 macOS 定制 Chromium，也未执行原生 JSCall/Native/WASM 通道；系统 Google Chrome 的 CDP 结果不能替代原生浏览器验收。Chromium 源码与 CIPD 网络已复核可达，当前阻塞是完整 Xcode 未安装。
+当前 `build_community_chrome.py` 为 Windows x64/MSVC 构建入口；macOS arm64 需使用完整 Xcode 工具链与独立 ARM64 GN 参数（仓库已随附 `editions/community/published-assets/args-macos-arm64.gn` 与 `package_macos_community.py`）。macOS arm64 社区版定制 Chromium 完整包（`v2.2.1-macos-arm64-community`）已由 Apple M4 + Xcode 26.5 构建并发布，详情与 SHA-256 见 `macOS-RELEASE.md`。macOS 下仅提供 CLI 内核，不包含 Windows WinForms UI。
 
 ## 产物和验收
 
@@ -51,10 +51,11 @@ macOS 26.4 arm64 已完成 Community C++ 主机内核的本机编译与测试；
 
 源码应用、GN 生成、编译与原生运行验收分开记录。构建脚本成功仅说明编译和身份生成通过；运行验收仍应覆盖实际环境/HTTP、JSCall/Native、两种补环境组合、录制暂停/继续及专业选项负例。
 
-原生浏览器经验证后，再从软件源码根目录执行：
+原生浏览器经验证后，先按完整运行清单暂存浏览器，再从软件源码根目录打包（输出目录与缓存须位于源码树之外）：
 
 ```powershell
-.\build.ps1 -Edition community -NativeChromePath G:\chromium-community\src\out\V8TraceCommunity\chrome.exe -BuildRoot .\.cache\community -OutputPath .\dist\V8Trace-Community -Jobs 1
+python -B .\editions\stage-native-runtime.py --source <COMMUNITY_SRC>\src\out\V8TraceCommunity --output <STAGED_CHROME_DIR> --edition community
+.\build.ps1 -Edition community -NativeChromePath <STAGED_CHROME_DIR>\chrome.exe -BuildRoot <BUILD_ROOT>\community -OutputPath <OUT_ROOT>\V8Trace-Community -Jobs 1
 ```
 
 构建不要把整个 Chromium `out` 目录打入发行包；软件打包器按运行文件清单复制浏览器，不带 `obj`、PDB 或编译缓存。当前构建入口针对 Windows x64，其他平台另行原生构建及验收。

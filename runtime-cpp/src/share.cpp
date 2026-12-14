@@ -12,7 +12,6 @@ namespace {
 constexpr uint64_t record_budget = 1048576, file_budget = 20000, path_budget = 4194304;
 void require_share(bool condition, const char* message) { if (!condition) throw std::runtime_error(message); }
 void check_cancel(const std::atomic_bool* cancel) { if (cancel && cancel->load()) throw std::runtime_error("Sharing copy cancelled; originals retained"); }
-std::string folded(std::string value) { for (char& c : value) if (c >= 'A' && c <= 'Z') c += 'a' - 'A'; return value; }
 std::string pointer_key(std::string value) { std::string out; for (char c : value) out += c == '~' ? "~0" : c == '/' ? "~1" : std::string(1, c); return out; }
 Json coverage() { return {{"json", "exact member-name rules recursively, including objects in arrays; ASCII case folding"}, {"recordByteLimit", record_budget}, {"depthLimit", 128},
     {"serialization", "JSON is normalized to compact UTF-8 with LF; integers must fit int64/uint64, floating point uses runtime double semantics; original formatting is not preserved"}, {"summaryAnnotations", "root summary.json/export.summary.json are tagged derived-sharing-copy / derived-not-assessed after field rules"},
@@ -40,7 +39,7 @@ void transform(Json& value, const Json& settings, Json& counts, Json& examples, 
     require_share(depth <= 128, "JSON nesting exceeds sharing field coverage"); check_cancel(cancel);
     if (value.is_array()) { size_t at = 0; for (auto& item : value) transform(item, settings, counts, examples, location + "/" + std::to_string(at++), depth + 1, cancel); }
     else if (value.is_object()) for (auto it = value.begin(); it != value.end();) {
-        auto key = folded(it.key()); const Json* rule = nullptr;
+        auto key = lower(it.key()); const Json* rule = nullptr;
         for (const auto& candidate : settings.at("rules")) if (candidate.at("field") == key) { rule = &candidate; break; }
         auto where = location + "/" + pointer_key(it.key());
         if (rule) {
@@ -120,7 +119,7 @@ bool record_line(std::istream& input, std::string& line, const std::atomic_bool*
     require_share(input.eof(), "Sharing input stream failed"); return !line.empty();
 }
 Json process(Input& input, const fs::path& relative, const Json& settings, Json& examples, Output* output, const std::atomic_bool* cancel) {
-    auto extension = folded(utf8(relative.extension())); Json counts = Json::object(); uint64_t records = 0;
+    auto extension = lower(utf8(relative.extension())); Json counts = Json::object(); uint64_t records = 0;
     bool json = extension == ".json", jsonl = extension == ".jsonl";
     if (!json && !jsonl) {
         if (settings.at("copyOpaque") != true) return {{"disposition", "omitted"}, {"reason", "opaque-content-not-selected"}, {"fieldCounts", counts}, {"records", 0}};
@@ -218,7 +217,7 @@ Json share_field_settings(const Json& settings) {
     for (const auto& rule : rules) {
         require_share(rule.is_object(), "Sharing rule must be an object");
         for (auto it = rule.begin(); it != rule.end(); ++it) require_share(it.key() == "field" || it.key() == "action" || it.key() == "value", "Unknown sharing rule option");
-        require_share(field(rule, "field").is_string(), "Sharing field must be a string"); auto key = folded(str(rule, "field"));
+        require_share(field(rule, "field").is_string(), "Sharing field must be a string"); auto key = lower(str(rule, "field"));
         require_share(!key.empty() && key.size() <= 128 && key.find('\0') == key.npos && names.insert(key).second, "Empty, duplicate or oversized sharing field");
         auto action = str(rule, "action"); require_share(action == "replace" || action == "remove", "Sharing action must be replace or remove");
         Json item{{"field", key}, {"action", action}};

@@ -125,7 +125,7 @@ void import_state(Trace& trace, Store& store, const Json& options) {
         state_require(previous.at(0) == 0 && field(record, "selected").is_array(), "Duplicate/malformed state session start");
         std::set<std::string> native; for (const auto& item : record.at("selected")) native.insert(text(item)); state_require(native == family_channels(family(record)), "Native state session selection differs from options"); observed_selection.insert(native.begin(), native.end());
         if (native.contains("vmp")) state_require(str(record, "vmpConfigToken") == str(options.at("vmpProbeConfig"), "token") && field(record, "vmpConfigValid") == true, "Native confirmed VM descriptor is invalid or differs from options");
-        if(native.contains("vmp"))for(auto [key,name]:std::vector<std::pair<std::string,std::string>>{{"vmpDepth","depth"},{"vmpNodes","nodes"},{"vmpProperties","properties"},{"vmpTypedArrayBytes","typedArrayBytes"},{"vmpMaxActive","maxActive"}})state_require(field(field(record,"vmpBudget"),name)==options.at(key),"Native VM observation budget differs from options");
+        if(native.contains("vmp"))for(auto [opt_key,name]:std::vector<std::pair<std::string,std::string>>{{"vmpDepth","depth"},{"vmpNodes","nodes"},{"vmpProperties","properties"},{"vmpTypedArrayBytes","typedArrayBytes"},{"vmpMaxActive","maxActive"}})state_require(field(field(record,"vmpBudget"),name)==options.at(opt_key),"Native VM observation budget differs from options");
         index.run("UPDATE sessions SET started=1 WHERE k=?", Json::array({key})); ++sessions;
       } else if (phase == "stop") { state_require(previous.at(1) == 0, "Duplicate state session stop"); index.run("UPDATE sessions SET stopped=1 WHERE k=?", Json::array({key})); }
       else throw std::runtime_error("Unknown native state session phase");
@@ -245,7 +245,6 @@ void import_state(Trace& trace, Store& store, const Json& options) {
     const bool open_session = row.at(1) == 1 && row.at(2) == 0;
     const bool empty_family = open_session && !index.one("SELECT 1 FROM producers WHERE s=? LIMIT 1", Json::array({row.at(0)})) && !index.one("SELECT 1 FROM records WHERE s=? LIMIT 1", Json::array({row.at(0)}));
     const bool empty_aux = empty_family && family_name == "v8-aux";
-    const bool empty_blink = empty_family && family_name == "blink";
     // A start-only session is downgraded when every producer inside it already
     // delivered its final statistics receipt. Final stats come from the writer
     // drain path, so their presence proves no writer is still holding records,

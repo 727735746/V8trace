@@ -1,9 +1,14 @@
 #ifndef CHROME_BROWSER_V8TRACE_RECORDING_CONTROL_H_
 #define CHROME_BROWSER_V8TRACE_RECORDING_CONTROL_H_
 
+#include <algorithm>
+#include <atomic>
+#include <deque>
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 #include "base/command_line.h"
 #include "base/files/file.h"
 #include "base/files/file_util.h"
@@ -16,6 +21,7 @@
 #include "base/process/process_handle.h"
 #include "base/run_loop.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/strings/string_util.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/threading/platform_thread.h"
@@ -34,9 +40,176 @@
 #endif
 
 namespace v8trace_recording {
+
+struct TriggerRule {
+  bool active = false;
+  std::string url_pattern;
+  std::string header_name_raw;
+  std::string header_name_lower;
+  std::string script_pattern;
+  std::string cookie_name;
+  std::vector<int> status_codes;
+  uint64_t timeout_ms = 0;
+};
+
+struct TriggerObservation {
+  std::string source;  // "request", "response", "redirect", "cookie", "script"
+  std::string request_key;  // e.g. "req:123" or "nav:456" for exact per-request correlation
+  std::string url;
+  bool is_script = false;
+  int status_code = 0;
+  std::vector<std::string> header_names_lower;
+  std::vector<std::string> cookie_names;
+};
+
+inline bool TriggerGlobMatch(std::string_view text, std::string_view pattern) {
+  size_t ti = 0, pi = 0, star_pi = std::string_view::npos, star_ti = 0;
+  while (ti < text.size()) {
+    if (pi < pattern.size() && pattern[pi] == '*') {
+      star_pi = pi++;
+      star_ti = ti;
+    } else if (pi < pattern.size() &&
+               (pattern[pi] == '?' || pattern[pi] == text[ti])) {
+      ++ti;
+      ++pi;
+    } else if (star_pi != std::string_view::npos) {
+      pi = star_pi + 1;
+      ti = ++star_ti;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.size() && pattern[pi] == '*') ++pi;
+  return pi == pattern.size();
+}
+
+inline bool TriggerMatchPattern(std::string_view text, std::string_view pattern) {
+  if (pattern.empty()) return true;
+  if (pattern == "*") return true;
+  if (text.empty()) return false;
+  if (pattern.find('*') != std::string_view::npos ||
+      pattern.find('?') != std::string_view::npos) {
+    return TriggerGlobMatch(text, pattern);
+  }
+  return text.find(pattern) != std::string_view::npos;
+}
+
+inline bool ParseTriggerRule(const base::DictValue* dict, bool is_start,
+                             TriggerRule* out) {
+  if (!dict) return false;
+  TriggerRule rule;
+  bool has_predicate = false;
+  if (const auto* s = dict->FindString("urlPattern"); s && !s->empty()) {
+    rule.url_pattern = *s;
+    has_predicate = true;
+  }
+  if (const auto* s = dict->FindString("headerName"); s && !s->empty()) {
+    rule.header_name_raw = *s;
+    rule.header_name_lower = base::ToLowerASCII(*s);
+    has_predicate = true;
+  }
+  if (const auto* s = dict->FindString("scriptPattern"); s && !s->empty()) {
+    rule.script_pattern = *s;
+    has_predicate = true;
+  }
+  if (const auto* s = dict->FindString("cookieName"); s && !s->empty()) {
+    rule.cookie_name = *s;
+    has_predicate = true;
+  }
+  if (const auto* list = dict->FindList("statusCodes")) {
+    for (const auto& item : *list) {
+      if (item.is_int()) {
+        int code = item.GetInt();
+        if (code >= 100 && code <= 599) rule.status_codes.push_back(code);
+      } else if (item.is_double()) {
+        int code = static_cast<int>(item.GetDouble());
+        if (code >= 100 && code <= 599) rule.status_codes.push_back(code);
+      }
+    }
+    if (!rule.status_codes.empty()) has_predicate = true;
+  }
+  if (!has_predicate) return false;
+  if (is_start) {
+    double v = dict->FindDouble("preRollTimeoutMs").value_or(60000.0);
+    rule.timeout_ms = v >= 1000.0 && v <= 600000.0 ? static_cast<uint64_t>(v) : 60000ULL;
+  } else {
+    double v = dict->FindDouble("postTriggerMs").value_or(2000.0);
+    rule.timeout_ms = v >= 100.0 && v <= 120000.0 ? static_cast<uint64_t>(v) : 2000ULL;
+  }
+  rule.active = true;
+  *out = std::move(rule);
+  return true;
+}
+
+inline bool EvaluateTriggerRule(const TriggerRule& rule,
+                                const TriggerObservation& obs,
+                                const char* gate,
+                                base::DictValue* receipt_out) {
+  if (!rule.active) return false;
+  if (!rule.url_pattern.empty() && !TriggerMatchPattern(obs.url, rule.url_pattern)) {
+    return false;
+  }
+  if (!rule.script_pattern.empty() &&
+      (!obs.is_script || !TriggerMatchPattern(obs.url, rule.script_pattern))) {
+    return false;
+  }
+  if (!rule.status_codes.empty()) {
+    if (obs.status_code <= 0 ||
+        std::find(rule.status_codes.begin(), rule.status_codes.end(),
+                  obs.status_code) == rule.status_codes.end()) {
+      return false;
+    }
+  }
+  if (!rule.header_name_lower.empty()) {
+    bool found_header = false;
+    for (const auto& h : obs.header_names_lower) {
+      if (h == rule.header_name_lower) {
+        found_header = true;
+        break;
+      }
+    }
+    if (!found_header) return false;
+  }
+  if (!rule.cookie_name.empty()) {
+    bool found_cookie = false;
+    for (const auto& c : obs.cookie_names) {
+      if (c == rule.cookie_name) {
+        found_cookie = true;
+        break;
+      }
+    }
+    if (!found_cookie) return false;
+  }
+  if (receipt_out) {
+    base::DictValue r;
+    r.Set("protocol", "v8trace/trigger/2");
+    r.Set("gate", gate);
+    r.Set("observer", "browser-native");
+    r.Set("source", obs.source);
+    r.Set("matchedAtMs", base::NumberToString(base::Time::Now().InMillisecondsSinceUnixEpoch()));
+    r.Set("url", obs.url);
+    r.Set("isScript", obs.is_script);
+    if (obs.status_code > 0) r.Set("statusCode", obs.status_code);
+    if (!rule.url_pattern.empty()) r.Set("urlPattern", rule.url_pattern);
+    if (!rule.header_name_raw.empty()) r.Set("headerName", rule.header_name_raw);
+    if (!rule.script_pattern.empty()) r.Set("scriptPattern", rule.script_pattern);
+    if (!rule.cookie_name.empty()) r.Set("cookieName", rule.cookie_name);
+    if (std::string_view(gate) == "stop") {
+      r.Set("postTriggerMs", static_cast<double>(rule.timeout_ms));
+    } else {
+      r.Set("preRollTimeoutMs", static_cast<double>(rule.timeout_ms));
+    }
+    *receipt_out = std::move(r);
+  }
+  return true;
+}
+
 network::mojom::NetworkContext* GetNetworkContext();
 bool Navigate(const GURL& url);
 bool DrainHttp(base::OnceCallback<void(bool)> done);
+void SyncTriggerObservers();
+void DetachTriggerObservers();
+
 class Controller {
  public:
   static Controller& Get() { static base::NoDestructor<Controller> instance; return *instance; }
@@ -53,6 +226,9 @@ class Controller {
   void Shutdown() {
     if (!started_ || state_ == "finished" || state_ == "error") return;
     shutting_down_ = true; timer_.Stop();
+    start_preroll_timer_.Stop(); stop_post_timer_.Stop();
+    triggers_active_.store(false, std::memory_order_release);
+    DetachTriggerObservers();
     base::RunLoop loop(base::RunLoop::Type::kNestableTasksAllowed);
     finished_ = loop.QuitClosure();
     base::OneShotTimer deadline;
@@ -60,8 +236,136 @@ class Controller {
     if (!busy_) Finish();
     loop.Run();
   }
+  bool HasActiveTriggers() const {
+    return triggers_active_.load(std::memory_order_acquire);
+  }
+  void ObserveTriggerEvent(const TriggerObservation& raw_obs) {
+    if (!started_ || shutting_down_ || state_ == "finished" || state_ == "error") return;
+    TriggerObservation merged = raw_obs;
+    const base::TimeTicks now = base::TimeTicks::Now();
+    auto merge_into = [](TriggerObservation& dst, const TriggerObservation& src) {
+      if (src.is_script) dst.is_script = true;
+      if (src.status_code > 0) dst.status_code = src.status_code;
+      if (!src.url.empty() && dst.url.empty()) dst.url = src.url;
+      if (!src.source.empty() && dst.source != src.source) {
+        if (dst.source.find(src.source) == std::string::npos) {
+          if (!dst.source.empty()) dst.source.push_back('+');
+          dst.source += src.source;
+        }
+      }
+      for (const auto& h : src.header_names_lower) {
+        if (std::find(dst.header_names_lower.begin(), dst.header_names_lower.end(), h) ==
+            dst.header_names_lower.end()) {
+          dst.header_names_lower.push_back(h);
+        }
+      }
+      for (const auto& c : src.cookie_names) {
+        if (std::find(dst.cookie_names.begin(), dst.cookie_names.end(), c) ==
+            dst.cookie_names.end()) {
+          dst.cookie_names.push_back(c);
+        }
+      }
+    };
+    if (!raw_obs.request_key.empty() || !raw_obs.url.empty()) {
+      auto target = recent_trigger_obs_.end();
+      if (!raw_obs.request_key.empty()) {
+        for (auto it = recent_trigger_obs_.rbegin(); it != recent_trigger_obs_.rend(); ++it) {
+          if (it->obs.request_key == raw_obs.request_key &&
+              (now - it->updated_at) <= base::Seconds(15)) {
+            target = std::prev(it.base());
+            break;
+          }
+        }
+        // If a cookie event arrived slightly earlier for this URL without a request_key, attach it.
+        if (target == recent_trigger_obs_.end() && !raw_obs.url.empty()) {
+          for (auto it = recent_trigger_obs_.rbegin(); it != recent_trigger_obs_.rend(); ++it) {
+            if (it->obs.request_key.empty() && it->obs.url == raw_obs.url &&
+                (now - it->updated_at) <= base::Seconds(5)) {
+              target = std::prev(it.base());
+              target->obs.request_key = raw_obs.request_key;
+              break;
+            }
+          }
+        }
+      } else {
+        // Cookie/memory-cache/resource event without request_key: attach to newest matching URL within 5s.
+        for (auto it = recent_trigger_obs_.rbegin(); it != recent_trigger_obs_.rend(); ++it) {
+          if (it->obs.url == raw_obs.url && (now - it->updated_at) <= base::Seconds(5)) {
+            target = std::prev(it.base());
+            break;
+          }
+        }
+      }
+      if (target == recent_trigger_obs_.end()) {
+        while (recent_trigger_obs_.size() >= 512u) {
+          recent_trigger_obs_.pop_front();
+        }
+        RecentTriggerEntry entry;
+        entry.obs = raw_obs;
+        entry.updated_at = now;
+        recent_trigger_obs_.push_back(std::move(entry));
+        merged = recent_trigger_obs_.back().obs;
+      } else {
+        merge_into(target->obs, raw_obs);
+        target->updated_at = now;
+        RecentTriggerEntry promoted = std::move(*target);
+        recent_trigger_obs_.erase(target);
+        recent_trigger_obs_.push_back(std::move(promoted));
+        merged = recent_trigger_obs_.back().obs;
+      }
+    }
+    const TriggerObservation& obs = merged;
+    if (start_trigger_.active && !start_trigger_matched_ && !start_trigger_timed_out_ && paused_) {
+      base::DictValue receipt;
+      if (EvaluateTriggerRule(start_trigger_, obs, "start", &receipt)) {
+        start_trigger_matched_ = true;
+        start_preroll_timer_.Stop();
+        start_trigger_receipt_ = std::move(receipt);
+        UpdateTriggersActiveFlag();
+        if (busy_) {
+          pending_auto_begin_ = true;
+        } else {
+          Begin();
+        }
+        return;
+      }
+    }
+    if (stop_trigger_.active && !stop_trigger_matched_ && !paused_) {
+      base::DictValue receipt;
+      if (EvaluateTriggerRule(stop_trigger_, obs, "stop", &receipt)) {
+        stop_trigger_matched_ = true;
+        stop_trigger_receipt_ = std::move(receipt);
+        UpdateTriggersActiveFlag();
+        stop_post_timer_.Start(FROM_HERE, base::Milliseconds(stop_trigger_.timeout_ms),
+                               base::BindOnce(&Controller::OnStopTriggerReady, base::Unretained(this)));
+        RequestStatusRefresh();
+      }
+    }
+  }
  private:
   static constexpr char kProtocol[] = "v8trace/recording/1";
+  void UpdateTriggersActiveFlag() {
+    const bool need_start = start_trigger_.active && !start_trigger_matched_ && !start_trigger_timed_out_;
+    const bool need_stop = stop_trigger_.active && !stop_trigger_matched_;
+    triggers_active_.store(need_start || need_stop, std::memory_order_release);
+  }
+  void OnStartTriggerTimeout() {
+    if (start_trigger_matched_ || start_trigger_timed_out_ || !paused_ || state_ == "finished" || state_ == "error") return;
+    start_trigger_timed_out_ = true;
+    UpdateTriggersActiveFlag();
+    RequestStatusRefresh();
+  }
+  void OnStopTriggerReady() {
+    if (stop_trigger_ready_ || state_ == "finished" || state_ == "error") return;
+    stop_trigger_ready_ = true;
+    RequestStatusRefresh();
+  }
+  void RequestStatusRefresh() {
+    if (state_ == "finished" || state_ == "error") return;
+    if (busy_) { pending_status_refresh_ = true; return; }
+    busy_ = true;
+    WriteStatus(base::BindOnce(&Controller::Written, base::Unretained(this)));
+  }
   static std::optional<base::DictValue> Read(const base::FilePath& file) {
     std::string bytes;
     if (file.ReferencesParent()) { base::DictValue error; error.Set("readError", true); return error; }
@@ -118,22 +422,42 @@ class Controller {
     http_drain_ = config->FindBool("httpDrain").value_or(false);
     startup_trace_handoff_ = config->FindBool("startupTraceHandoff").value_or(false);
     if (http_drain_ && !netlog_enabled_) { Fail("HTTP drain requires its native network witness"); return; }
+    ParseTriggerRule(config->FindDict("startTrigger"), true, &start_trigger_);
+    ParseTriggerRule(config->FindDict("stopTrigger"), false, &stop_trigger_);
+    UpdateTriggersActiveFlag();
     if (!base::JSONWriter::Write(*tracing, &trace_config_)) { Fail("Recording trace configuration encoding failed"); return; }
     busy_ = false; waiting_for_browser_ = true; browser_deadline_ = base::TimeTicks::Now() + base::Seconds(30);
     timer_.Start(FROM_HERE, base::Milliseconds(100), base::BindRepeating(&Controller::Poll, base::Unretained(this))); Poll();
   }
   void Poll() {
-    if (busy_ || state_ == "finished" || state_ == "error") return;
+    if (state_ == "finished" || state_ == "error") return;
+    if (HasActiveTriggers()) SyncTriggerObservers();
+    if (busy_) return;
     if (shutting_down_) { Finish(); return; }
     if (waiting_for_browser_) {
       auto* network = GetNetworkContext();
       if (!network) { if (base::TimeTicks::Now() > browser_deadline_) Fail("Initial browser tab unavailable"); return; }
       waiting_for_browser_ = false;
+      if (HasActiveTriggers()) SyncTriggerObservers();
       if (netlog_enabled_) {
         network->CreateNetLogExporter(netlog_.BindNewPipeAndPassReceiver());
         netlog_.set_disconnect_handler(base::BindOnce(&Controller::Fail, base::Unretained(this), "Recording NetLog exporter disconnected"));
       }
+      if (start_trigger_.active && paused_) {
+        start_preroll_timer_.Start(FROM_HERE, base::Milliseconds(start_trigger_.timeout_ms),
+                                   base::BindOnce(&Controller::OnStartTriggerTimeout, base::Unretained(this)));
+      }
       if (paused_) Stable(); else Begin();
+      return;
+    }
+    if (pending_auto_begin_ && paused_ && state_ == "paused") {
+      pending_auto_begin_ = false;
+      Begin();
+      return;
+    }
+    if (pending_status_refresh_) {
+      pending_status_refresh_ = false;
+      RequestStatusRefresh();
       return;
     }
     if (sequence_ == std::numeric_limits<uint64_t>::max()) { Fail("Recording sequence exhausted"); return; }
@@ -145,7 +469,18 @@ class Controller {
     busy_ = false;
     if (state_ == "error" || state_ == "finished") return;
     if (shutting_down_) { Finish(); return; }
-    if (!request) return;
+    if (!request) {
+      if (pending_auto_begin_ && paused_ && state_ == "paused") {
+        pending_auto_begin_ = false;
+        Begin();
+        return;
+      }
+      if (pending_status_refresh_) {
+        pending_status_refresh_ = false;
+        RequestStatusRefresh();
+      }
+      return;
+    }
     if (request->FindBool("readError").value_or(false)) { Fail("Recording command read failed: " + base::NumberToString(request->FindInt("fileError").value_or(0))); return; }
     auto* protocol = request->FindString("protocol"); auto* capture = request->FindString("captureId"); auto* token = request->FindString("token"); auto* sequence = request->FindString("sequence"); auto* command = request->FindString("command");
     if (!protocol || *protocol != kProtocol || !capture || *capture != capture_id_ || !token || *token != token_ || !sequence || *sequence != base::NumberToString(sequence_ + 1) || !command) { Fail("Recording command identity or sequence invalid"); return; }
@@ -262,6 +597,9 @@ class Controller {
   }
   void Finish() {
     if (state_ == "finished" || state_ == "error") { Quit(); return; }
+    start_preroll_timer_.Stop(); stop_post_timer_.Stop();
+    triggers_active_.store(false, std::memory_order_release);
+    DetachTriggerObservers();
     if (!paused_) End(true);
     else { state_ = "finished"; Stable(); }
   }
@@ -279,6 +617,16 @@ class Controller {
       navigated_ = true;
       if (!Navigate(url_)) { Fail("Initial browser tab disappeared"); return; }
     }
+    if (pending_auto_begin_ && paused_ && state_ == "paused") {
+      pending_auto_begin_ = false;
+      Begin();
+      return;
+    }
+    if (pending_status_refresh_) {
+      pending_status_refresh_ = false;
+      RequestStatusRefresh();
+      return;
+    }
   }
   void WriteStatus(base::OnceCallback<void(bool)> done) {
     base::DictValue status;
@@ -289,6 +637,19 @@ class Controller {
       base::DictValue drain; drain.Set("protocol", "v8trace/http-drain/1"); drain.Set("navigationCommitted", http_navigation_committed_);
       status.Set("httpDrain", std::move(drain));
     }
+    if (start_trigger_.active || stop_trigger_.active) {
+      base::DictValue trig;
+      trig.Set("protocol", "v8trace/trigger/2");
+      trig.Set("hasStartTrigger", start_trigger_.active);
+      trig.Set("hasStopTrigger", stop_trigger_.active);
+      trig.Set("startTriggerMatched", start_trigger_matched_);
+      trig.Set("startTriggerTimedOut", start_trigger_timed_out_);
+      trig.Set("stopTriggerMatched", stop_trigger_matched_);
+      trig.Set("stopTriggerReady", stop_trigger_ready_);
+      if (!start_trigger_receipt_.empty()) trig.Set("startTrigger", start_trigger_receipt_.Clone());
+      if (!stop_trigger_receipt_.empty()) trig.Set("stopTrigger", stop_trigger_receipt_.Clone());
+      status.Set("triggerState", std::move(trig));
+    }
     if (!last_window_.empty()) status.Set("lastWindow", last_window_.Clone());
     if (!error_.empty()) status.Set("error", error_);
     std::string bytes;
@@ -297,7 +658,11 @@ class Controller {
   }
   void Fail(std::string error) {
     if (state_ == "error") { Quit(); return; }
-    error_ = std::move(error); state_ = "error"; timer_.Stop(); LOG(ERROR) << "V8Trace: " << error_;
+    error_ = std::move(error); state_ = "error"; timer_.Stop();
+    start_preroll_timer_.Stop(); stop_post_timer_.Stop();
+    triggers_active_.store(false, std::memory_order_release);
+    DetachTriggerObservers();
+    LOG(ERROR) << "V8Trace: " << error_;
     if (io_) WriteStatus(base::BindOnce(&Controller::Written, base::Unretained(this))); else Quit();
   }
   void Quit() { if (finished_) std::move(finished_).Run(); }
@@ -306,6 +671,18 @@ class Controller {
   bool trace_enabled_ = false, netlog_enabled_ = false, trace_started_ = false, netlog_started_ = false, finishing_ = false;
   bool http_drain_ = false, http_navigation_committed_ = false;
   bool startup_trace_handoff_ = false, adopted_startup_trace_ = false;
+  bool start_trigger_matched_ = false, start_trigger_timed_out_ = false;
+  bool stop_trigger_matched_ = false, stop_trigger_ready_ = false;
+  bool pending_auto_begin_ = false, pending_status_refresh_ = false;
+  std::atomic<bool> triggers_active_{false};
+  struct RecentTriggerEntry {
+    TriggerObservation obs;
+    base::TimeTicks updated_at;
+  };
+  std::deque<RecentTriggerEntry> recent_trigger_obs_;
+  TriggerRule start_trigger_, stop_trigger_;
+  base::DictValue start_trigger_receipt_, stop_trigger_receipt_;
+  base::OneShotTimer start_preroll_timer_, stop_post_timer_;
   int remaining_ = 0; uint64_t sequence_ = 0, window_ = 0; int64_t window_started_ = 0;
   uint64_t max_trace_file_bytes_ = 0;
   std::string capture_id_, token_, trace_config_, state_ = "starting", error_, trace_file_, netlog_file_;

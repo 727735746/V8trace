@@ -50,7 +50,7 @@ namespace V8Trace {
         static bool Overlaps(string left, string right) { return Within(left, right) || Within(right, left); }
         static bool ExpansionAllowed(string root) {
             // Walking a locked root is bounded, but never crawl the OS tree.
-            foreach (var folder in new[] { Environment.SpecialFolder.Windows, Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.System }) {
+            foreach (var folder in new[] { Environment.SpecialFolder.Windows, Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.System, Environment.SpecialFolder.CommonApplicationData }) {
                 var value = Environment.GetFolderPath(folder);
                 if (!String.IsNullOrEmpty(value) && Within(root, value)) return false;
             }
@@ -123,6 +123,15 @@ namespace V8Trace {
             }
             return false;
         }
+        static bool OsCriticalDirectory(string root) {
+            root = Canonical(root);
+            if (String.Equals(root, System.IO.Path.GetPathRoot(root), StringComparison.OrdinalIgnoreCase)) return true;
+            foreach (var folder in new[] { Environment.SpecialFolder.Windows, Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.System, Environment.SpecialFolder.CommonApplicationData }) {
+                var value = Environment.GetFolderPath(folder);
+                if (!String.IsNullOrEmpty(value) && Within(root, value)) return true;
+            }
+            return false;
+        }
         bool BrowseOnlyRoot(string root) {
             root = Canonical(root);
             if (String.Equals(root, System.IO.Path.GetPathRoot(root), StringComparison.OrdinalIgnoreCase)) return true;
@@ -139,7 +148,7 @@ namespace V8Trace {
                 var value = Environment.GetFolderPath(folder);
                 if (!String.IsNullOrEmpty(value) && String.Equals(root, Canonical(value), StringComparison.OrdinalIgnoreCase)) return true;
             }
-            foreach (var folder in new[] { Environment.SpecialFolder.Windows, Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.System }) {
+            foreach (var folder in new[] { Environment.SpecialFolder.Windows, Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.System, Environment.SpecialFolder.CommonApplicationData }) {
                 var value = Environment.GetFolderPath(folder);
                 if (!String.IsNullOrEmpty(value) && Within(root, value)) return true;
             }
@@ -331,6 +340,45 @@ namespace V8Trace {
             var value = fullPath + "\0" + ((int)info.Attributes).ToString() + "\0" + info.CreationTimeUtc.Ticks + "\0" + info.LastWriteTimeUtc.Ticks + "\0" + len + "\n";
             var bytes = Encoding.UTF8.GetBytes(value); hash.TransformBlock(bytes, 0, bytes.Length, bytes, 0);
         }
+        LogStorageItem InspectForce(string path, List<string> activeProtectedPaths, CancellationToken stop) {
+            stop.ThrowIfCancellationRequested();
+            var canonicalPath = Canonical(path);
+            var item = new LogStorageItem { Path = canonicalPath, Name = System.IO.Path.GetFileName(path), State = "可强制删除", CanClean = true, SizeKnown = true };
+            try {
+                var attributes = File.GetAttributes(canonicalPath); item.Directory = (attributes & FileAttributes.Directory) != 0;
+                FileSystemInfo rootInfo = item.Directory ? (FileSystemInfo)new DirectoryInfo(canonicalPath) : new FileInfo(canonicalPath);
+                item.ModifiedUtc = rootInfo.LastWriteTimeUtc;
+                if (OsCriticalDirectory(canonicalPath)) throw new IOException("系统核心目录，保留");
+                if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("链接 / 重解析点，保留");
+                if (activeProtectedPaths != null && activeProtectedPaths.Any(value => Overlaps(canonicalPath, value))) throw new IOException("采集中正在写入，保留");
+                long count = 0;
+                if (!item.Directory) {
+                    item.Bytes = ((FileInfo)rootInfo).Length;
+                } else {
+                    var pending = new Stack<DirectoryInfo>();
+                    pending.Push((DirectoryInfo)rootInfo);
+                    while (pending.Count > 0) {
+                        stop.ThrowIfCancellationRequested();
+                        var dir = pending.Pop();
+                        IEnumerable<FileSystemInfo> children;
+                        try { children = dir.EnumerateFileSystemInfos(); } catch (Exception) { item.SizeKnown = false; continue; }
+                        foreach (var childInfo in children) {
+                            stop.ThrowIfCancellationRequested();
+                            if (++count > 200000) { item.SizeKnown = false; pending.Clear(); break; }
+                            var flags = childInfo.Attributes;
+                            if ((flags & FileAttributes.ReparsePoint) != 0) continue;
+                            if ((flags & FileAttributes.Directory) != 0) pending.Push((DirectoryInfo)childInfo);
+                            else {
+                                try { item.Bytes = checked(item.Bytes + ((FileInfo)childInfo).Length); } catch (Exception) { item.SizeKnown = false; }
+                            }
+                        }
+                    }
+                }
+                item.Stamp = "force:" + item.ModifiedUtc.Ticks + ":" + item.Bytes;
+            } catch (OperationCanceledException) { throw; }
+            catch (Exception error) { item.CanClean = false; item.SizeKnown = false; item.State = error is UnauthorizedAccessException ? "读取受限，保留" : error.Message; }
+            return item;
+        }
         LogStorageItem Inspect(string path, List<string> protectedPaths, bool strictPrograms, bool payloadVcs, CancellationToken stop) {
             stop.ThrowIfCancellationRequested();
             var canonicalPath = Canonical(path);
@@ -426,13 +474,18 @@ namespace V8Trace {
             }
             return found;
         }
-        public LogStorageSnapshot Scan(string root, IEnumerable<string> protectedPaths, CancellationToken stop) {
+        public LogStorageSnapshot Scan(string root, IEnumerable<string> protectedPaths, CancellationToken stop, bool forceMode = false) {
             root = Canonical(root);
             var snapshot = new LogStorageSnapshot { Root = root };
             if (!System.IO.Directory.Exists(root)) { snapshot.Warning = "目录不存在或没有读取权限；请选择其他日志目录。"; return snapshot; }
             NoLinks(root);
             string lockedRoot = null;
-            if (BrowseOnlyRoot(root)) {
+            if (forceMode) {
+                if (OsCriticalDirectory(root)) {
+                    snapshot.Warning = "系统核心目录或磁盘根仅供浏览，禁止批量强制删除。";
+                    lockedRoot = snapshot.Warning;
+                }
+            } else if (BrowseOnlyRoot(root)) {
                 snapshot.Warning = "此目录属于磁盘根、系统目录或软件上级目录，仅供浏览；请选择更具体的日志子目录。";
                 lockedRoot = snapshot.Warning;
             } else if (InVcsMetadata(root)) {
@@ -441,14 +494,17 @@ namespace V8Trace {
             } else if (SourceScope(root)) {
                 snapshot.Warning = "源码或工程根目录：仅可勾选其中可清理的日志条目，程序与工程数据保持原样。";
             }
-            var protectedList = Protected(protectedPaths); var strictPrograms = SourceScope(root); var payloadVcs = DisposableScope(root);
+            var forceActiveProtected = new List<string>();
+            if (forceMode && protectedPaths != null) foreach (var value in protectedPaths) if (!String.IsNullOrWhiteSpace(value)) forceActiveProtected.Add(Canonical(value));
+            var protectedList = forceMode ? forceActiveProtected : Protected(protectedPaths);
+            var strictPrograms = !forceMode && SourceScope(root); var payloadVcs = forceMode || DisposableScope(root);
             string readError = null;
             try {
             foreach (var path in System.IO.Directory.EnumerateFileSystemEntries(root)) {
                 stop.ThrowIfCancellationRequested();
                 if (snapshot.Items.Count >= 10000) { snapshot.Truncated = true; snapshot.Warning = "条目超过 10000，请进入更具体的子目录；全部清理暂时锁定。"; break; }
                 LogStorageItem item;
-                if (lockedRoot == null) item = Inspect(path, protectedList, strictPrograms, payloadVcs, stop);
+                if (lockedRoot == null) item = forceMode ? InspectForce(path, protectedList, stop) : Inspect(path, protectedList, strictPrograms, payloadVcs, stop);
                 else {
                     item = new LogStorageItem { Path = Canonical(path), Name = System.IO.Path.GetFileName(path), CanClean = false, SizeKnown = false, State = RootLockedState(lockedRoot) };
                     try { item.Directory = (File.GetAttributes(path) & FileAttributes.Directory) != 0; item.ModifiedUtc = File.GetLastWriteTimeUtc(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
@@ -467,7 +523,7 @@ namespace V8Trace {
                 var kind = b.Directory.CompareTo(a.Directory);
                 return kind != 0 ? kind : StringComparer.CurrentCultureIgnoreCase.Compare(a.Name, b.Name);
             });
-            if (readError == null && lockedRoot == null && !InVcsMetadata(root) && ExpansionAllowed(root) && snapshot.Items.Count > 0) {
+            if (!forceMode && readError == null && lockedRoot == null && !InVcsMetadata(root) && ExpansionAllowed(root) && snapshot.Items.Count > 0) {
                 // Expand when nothing direct is cleanable, and also when a locked container
                 // (source/build/workspace folder, or one holding a stray link) sits next to
                 // cleanable rows. Without the second case a single cleanable sibling hid every
@@ -507,31 +563,51 @@ namespace V8Trace {
             var bytes = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(value) + "\n");
             using (var stream = new FileStream(audit, FileMode.Append, FileAccess.Write, FileShare.Read)) { stream.Write(bytes, 0, bytes.Length); stream.Flush(true); }
         }
-        public LogCleanupResult Clean(LogStorageSnapshot snapshot, IEnumerable<string> selected, IEnumerable<string> protectedPaths, bool recycle, CancellationToken stop) {
+        public LogCleanupResult Clean(LogStorageSnapshot snapshot, IEnumerable<string> selected, IEnumerable<string> protectedPaths, bool recycle, CancellationToken stop, bool forceMode = false) {
             if (snapshot == null) throw new IOException("请先刷新日志列表。");
-            // A locked root (app parent / drive parent) stays read-only as a whole. When Scan
-            // expanded individually validated cleanable descendants, those rows may still be
-            // removed: every target is re-inspected below against the same protection rules.
-            try { Guard(snapshot.Root); }
-            catch (IOException) {
-                if (!snapshot.Expanded) throw;
+            if (forceMode) {
+                if (OsCriticalDirectory(snapshot.Root)) throw new IOException("系统核心目录或磁盘根禁止批量强制删除。");
                 if (!System.IO.Directory.Exists(snapshot.Root)) throw new IOException("日志目录不存在，或当前账户没有读取权限。");
                 NoLinks(snapshot.Root);
+            } else {
+                // A locked root (app parent / drive parent) stays read-only as a whole. When Scan
+                // expanded individually validated cleanable descendants, those rows may still be
+                // removed: every target is re-inspected below against the same protection rules.
+                try { Guard(snapshot.Root); }
+                catch (IOException) {
+                    if (!snapshot.Expanded) throw;
+                    if (!System.IO.Directory.Exists(snapshot.Root)) throw new IOException("日志目录不存在，或当前账户没有读取权限。");
+                    NoLinks(snapshot.Root);
+                }
             }
-            var result = new LogCleanupResult(); var protectedList = Protected(protectedPaths); var strictPrograms = SourceScope(snapshot.Root); var payloadVcs = DisposableScope(snapshot.Root);
+            var result = new LogCleanupResult();
+            var activeProtected = new List<string>();
+            if (forceMode && protectedPaths != null) foreach (var value in protectedPaths) if (!String.IsNullOrWhiteSpace(value)) activeProtected.Add(Canonical(value));
+            var protectedList = forceMode ? activeProtected : Protected(protectedPaths);
+            var strictPrograms = !forceMode && SourceScope(snapshot.Root); var payloadVcs = forceMode || DisposableScope(snapshot.Root);
             var wanted = new HashSet<string>(selected.Select(Canonical), StringComparer.OrdinalIgnoreCase);
             var listed = snapshot.Items.ToDictionary(item => item.Path, StringComparer.OrdinalIgnoreCase);
             foreach (var target in wanted) {
                 if (stop.IsCancellationRequested) { result.Cancelled = true; break; }
                 try {
                     if (!Within(target, snapshot.Root) || String.Equals(target, snapshot.Root, StringComparison.OrdinalIgnoreCase) || !listed.ContainsKey(target)) throw new IOException("目标不属于当前已列出的日志目录。");
-                    var original = listed[target]; var current = Inspect(target, protectedList, strictPrograms, payloadVcs, stop);
-                    if (!original.CanClean || !current.CanClean || original.Stamp != current.Stamp) { ++result.Skipped; result.Details.Add(original.Name + "：使用中、受保护或已有变化，请刷新。"); continue; }
-                    NoLinks(target); Audit("requested", snapshot.Root, target, recycle, "");
-                    remove(target, recycle);
+                    var original = listed[target];
+                    if (forceMode) {
+                        if (OsCriticalDirectory(target)) { ++result.Skipped; result.Details.Add(original.Name + "：系统核心目录，保留。"); continue; }
+                        if (protectedList.Any(value => Overlaps(target, value))) { ++result.Skipped; result.Details.Add(original.Name + "：采集中正在写入，保留。"); continue; }
+                        NoLinks(target);
+                        if (!recycle) ClearReadOnlyAttributes(target, true);
+                        Audit("force-requested", snapshot.Root, target, recycle, "");
+                        remove(target, recycle);
+                    } else {
+                        var current = Inspect(target, protectedList, strictPrograms, payloadVcs, stop);
+                        if (!original.CanClean || !current.CanClean || original.Stamp != current.Stamp) { ++result.Skipped; result.Details.Add(original.Name + "：使用中、受保护或已有变化，请刷新。"); continue; }
+                        NoLinks(target); Audit("requested", snapshot.Root, target, recycle, "");
+                        remove(target, recycle);
+                    }
                     if (File.Exists(target) || System.IO.Directory.Exists(target)) throw new IOException("条目仍存在，已保留失败信息。");
                     ++result.Removed;
-                    try { Audit("removed", snapshot.Root, target, recycle, ""); } catch (Exception error) { result.Details.Add(System.IO.Path.GetFileName(target) + "：已移除，结果审计追加失败：" + error.Message); }
+                    try { Audit(forceMode ? "force-removed" : "removed", snapshot.Root, target, recycle, ""); } catch (Exception error) { result.Details.Add(System.IO.Path.GetFileName(target) + "：已移除，结果审计追加失败：" + error.Message); }
                 } catch (OperationCanceledException) { result.Cancelled = true; break; }
                 catch (Exception error) { ++result.Failed; result.Details.Add(System.IO.Path.GetFileName(target) + "：" + error.Message); try { Audit("failed", snapshot.Root, target, recycle, error.Message); } catch (Exception) { } }
             }
@@ -565,10 +641,11 @@ namespace V8Trace {
         }
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
         static extern void SHCreateItemFromParsingName([MarshalAs(UnmanagedType.LPWStr)] string pszPath, IntPtr pbc, [MarshalAs(UnmanagedType.LPStruct)] Guid riid, out IShellItem ppv);
-        static void ClearReadOnlyAttributes(string path) {
+        static void ClearReadOnlyAttributes(string path, bool stripHiddenSystem = false) {
+            var stripMask = stripHiddenSystem ? (FileAttributes.ReadOnly | FileAttributes.Hidden | FileAttributes.System) : FileAttributes.ReadOnly;
             var attrs = File.GetAttributes(path);
             if ((attrs & FileAttributes.ReparsePoint) != 0) return;
-            if ((attrs & FileAttributes.ReadOnly) != 0) File.SetAttributes(path, attrs & ~FileAttributes.ReadOnly);
+            if ((attrs & stripMask) != 0) File.SetAttributes(path, attrs & ~stripMask);
             if ((attrs & FileAttributes.Directory) == 0) return;
             var stack = new Stack<DirectoryInfo>();
             stack.Push(new DirectoryInfo(path));
@@ -576,7 +653,7 @@ namespace V8Trace {
                 var dir = stack.Pop();
                 foreach (var child in dir.EnumerateFileSystemInfos()) {
                     if ((child.Attributes & FileAttributes.ReparsePoint) != 0) continue;
-                    if ((child.Attributes & FileAttributes.ReadOnly) != 0) child.Attributes = child.Attributes & ~FileAttributes.ReadOnly;
+                    if ((child.Attributes & stripMask) != 0) child.Attributes = child.Attributes & ~stripMask;
                     var sub = child as DirectoryInfo;
                     if (sub != null) stack.Push(sub);
                 }

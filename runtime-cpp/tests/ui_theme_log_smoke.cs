@@ -231,8 +231,21 @@ public static class ThemeLogSmoke {
             var logRoot = Find<TextBox>(form, "LogRootInput"); logRoot.Text = logs; Find<Button>(form, "LogRefreshButton").PerformClick();
             Wait(() => !(bool)Field("logsScanning").GetValue(form) && Field("logSnapshot").GetValue(form) != null, "Background log scan");
             var grid = Find<DataGridView>(form, "LogTable"); Check(grid.Rows.Count == 3, "Exact fixture list");
-            foreach (var name in new[] { "LogBrowseButton", "LogOpenDirectoryButton", "LogRefreshButton" }) { var action = Find<Button>(form, name); Check(action.ClientSize.Height >= TextRenderer.MeasureText(action.Text, action.Font).Height + 4, "Log path action text not clipped " + name); }
-            var current = grid.Rows.Cast<DataGridViewRow>().Single(row => ((LogStorageItem)row.Tag).Name == "current"); Check(current.Cells[0].ReadOnly && !((LogStorageItem)current.Tag).CanClean, "Loaded capture protected; readOnly=" + current.Cells[0].ReadOnly + "; canClean=" + ((LogStorageItem)current.Tag).CanClean + "; columnReadOnly=" + grid.Columns[0].ReadOnly + "; state=" + ((LogStorageItem)current.Tag).State);
+            foreach (var name in new[] { "LogUpButton", "LogBrowseButton", "LogOpenDirectoryButton", "LogRefreshButton" }) { var action = Find<Button>(form, name); Check(action.ClientSize.Height >= TextRenderer.MeasureText(action.Text, action.Font).Height + 4, "Log path action text not clipped " + name); }
+            var forceToggle = Find<CheckBox>(form, "LogForceDeleteMode");
+            Check(forceToggle.Checked, "Force delete mode defaults on (unprotected)");
+            var currentForce = grid.Rows.Cast<DataGridViewRow>().Single(row => ((LogStorageItem)row.Tag).Name == "current");
+            Check(((LogStorageItem)currentForce.Tag).CanClean, "Default force mode unlocks non-active items for deletion");
+            // Verify entering child directory and stepping back with LogUpButton
+            Invoke(form, "EnterLogDirectory", available);
+            Wait(() => !(bool)Field("logsScanning").GetValue(form) && Field("logSnapshot").GetValue(form) != null && String.Equals(((LogStorageSnapshot)Field("logSnapshot").GetValue(form)).Root, LogStorage.Canonical(available), StringComparison.OrdinalIgnoreCase), "Enter child directory");
+            Check(Find<Button>(form, "LogUpButton").Enabled, "LogUpButton enabled inside child directory");
+            Find<Button>(form, "LogUpButton").PerformClick();
+            Wait(() => !(bool)Field("logsScanning").GetValue(form) && Field("logSnapshot").GetValue(form) != null && String.Equals(((LogStorageSnapshot)Field("logSnapshot").GetValue(form)).Root, LogStorage.Canonical(logs), StringComparison.OrdinalIgnoreCase), "LogUpButton returns to parent directory");
+            // Toggle standard protection mode on to exercise strict protection UI & checkbox theme contrast
+            forceToggle.Checked = false;
+            Wait(() => !(bool)Field("logsScanning").GetValue(form) && Field("logSnapshot").GetValue(form) != null, "Rescan under standard protection mode");
+            var current = grid.Rows.Cast<DataGridViewRow>().Single(row => ((LogStorageItem)row.Tag).Name == "current"); Check(current.Cells[0].ReadOnly && !((LogStorageItem)current.Tag).CanClean, "Loaded capture protected when standard mode enabled; readOnly=" + current.Cells[0].ReadOnly + "; canClean=" + ((LogStorageItem)current.Tag).CanClean + "; columnReadOnly=" + grid.Columns[0].ReadOnly + "; state=" + ((LogStorageItem)current.Tag).State);
             Check(Find<CheckBox>(form, "LogUseRecycleBin").Checked, "Recycle is default");
             Find<CheckBox>(form, "LogSelectAll").Checked = true; var selectedText=Find<Button>(form, "LogClearSelectedButton").Text; var rowStates=String.Join(" | ", grid.Rows.Cast<DataGridViewRow>().Select(row => ((LogStorageItem)row.Tag).Name + ":" + ((LogStorageItem)row.Tag).CanClean + ":" + row.Cells[0].Value)); Check(selectedText.Contains("(2)"), "Select all only eligible rows; button=" + selectedText + "; rows=" + rowStates + "; status=" + Find<Label>(form, "LogStatus").Text);
             Check(Find<CheckBox>(form, "LogSelectAll").Enabled && Find<Button>(form, "LogClearAllButton").Enabled, "Select-all and clear-all stay enabled after the scan completes");

@@ -38,7 +38,7 @@ namespace V8Trace {
         long valueOffset, valueNextOffset;
 
         Button StudioButton(string name, string text, Action action) {
-            var button = new Button { Name = name, Text = text, AutoSize = true, Height = 28 };
+            var button = new Button { Name = name, Text = text, AutoSize = true, Height = 30, Padding = new Padding(8, 2, 8, 2), Margin = new Padding(0, 0, 6, 4) };
             button.Click += (sender, args) => { try { action(); } catch (Exception error) { ShowError(error.Message); } };
             studioActions.Add(button); return button;
         }
@@ -207,18 +207,28 @@ namespace V8Trace {
         }
         Control BuildDiagnosticsPanel() {
             var panel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
-            panel.RowStyles.Add(new RowStyle(SizeType.Percent, 55)); panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
-            panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 38)); panel.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
+            panel.RowStyles.Add(new RowStyle(SizeType.Percent, 50)); panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+            panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 64)); panel.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
             panel.Controls.Add(summaryText, 0, 0); panel.Controls.Add(gapFindings, 0, 1);
-            var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
+            var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = true, AutoScroll = true };
             actions.Controls.Add(StudioButton("OpenGapEvidenceButton", "全部原始缺口", OpenGapEvidence));
             actions.Controls.Add(StudioButton("CopyRecaptureOptionsButton", "复制重采参数补丁", CopyRecaptureOptions));
+            actions.Controls.Add(StudioButton("ArsenalDeobfuscateButton", "反混淆脚本", () => RunArsenal("arsenal-deobfuscate", new Dictionary<string, object>(), "正在基于 JSCall 真值反混淆目标脚本…")));
+            actions.Controls.Add(StudioButton("ArsenalEnvDiffButton", "补环境骨架", () => RunArsenal("arsenal-diff-env", new Dictionary<string, object>(), "正在提取环境访问并生成补环境骨架…")));
+            actions.Controls.Add(StudioButton("ArsenalReplayButton", "导出回放脚本", () => RunArsenal("arsenal-export-replay", new Dictionary<string, object> { { "format", "python" }, { "pythonClient", "chrome_tls" } }, "正在生成 Python 回放脚本…")));
+            actions.Controls.Add(StudioButton("ArsenalSliceButton", "根切片", () => RunArsenal("arsenal-slice-root", new Dictionary<string, object>(), "正在切片目标 HTTP 请求最小链路…")));
+            actions.Controls.Add(StudioButton("ArsenalVmpButton", "VMP分析", () => RunArsenal("arsenal-vmp-analyze", new Dictionary<string, object>(), "正在分析 JSVMP 多分发器与 Tracelet IR…")));
+            actions.Controls.Add(StudioButton("ArsenalTaintButton", "反向污点", () => RunArsenal("arsenal-taint-slice", new Dictionary<string, object>(), "正在执行离线反向污点与 VMP 数据流切片…")));
             panel.Controls.Add(actions, 0, 2); panel.Controls.Add(gapDiagnosticText, 0, 3);
             gapFindings.SelectedIndexChanged += delegate {
                 var selected = gapFindings.SelectedItem as ScenarioChoice;
                 gapDiagnosticText.Text = selected == null ? "" : Pretty(selected.Record) + "\n\n建议仅为参数补丁；请与原采集 capture-options.json 核对，并选择新输出目录。不会自动应用或启动浏览器。";
             };
             return panel;
+        }
+        void RunArsenal(string command, Dictionary<string, object> options, string status) {
+            if (captureDirectory == null) throw new InvalidOperationException("请先载入或完成一个采集包。");
+            StudioSend(command, new Dictionary<string, object> { { "capture", captureDirectory }, { "options", options } }, status);
         }
         void ShowCaptureDiagnostics(Dictionary<string, object> summary) {
             gapFindings.Items.Clear(); gapDiagnosticText.Clear();
@@ -257,11 +267,31 @@ namespace V8Trace {
         bool EqualOption(object left, object right) { return json.Serialize(left) == json.Serialize(right); }
         Dictionary<string, object> EffectiveOptions(bool portable) {
             var visible = VisibleOptions(); var result = importedOptions == null ? new Dictionary<string, object>() : CloneOptions(importedOptions);
-            var paths = new Dictionary<string, string> { { "output", output.Text }, { "chromePath", chrome.Text }, { "vmpProbeFile", vmpProbeFile.Text }, { "streamTokenFile", tcpToken.Text } };
+            var paths = new Dictionary<string, string> {
+                { "output", output.Text }, { "chromePath", chrome.Text }, { "vmpProbeFile", vmpProbeFile.Text },
+                { "streamTokenFile", tcpToken.Text }, { "profileDir", stealthProfileDir.Text }, { "profileSeed", profileSeedInput.Text }
+            };
             foreach (var entry in visible) {
                 object baseline;
                 if (importedSnapshot != null && importedSnapshot.TryGetValue(entry.Key, out baseline) && EqualOption(baseline, entry.Value)) continue;
-                result[entry.Key] = portable && paths.ContainsKey(entry.Key) ? paths[entry.Key] : entry.Value;
+                if (portable && paths.ContainsKey(entry.Key)) {
+                    result[entry.Key] = paths[entry.Key];
+                } else if (portable && entry.Key == "extensions" && entry.Value is object[]) {
+                    result[entry.Key] = ((object[])entry.Value).Select(x => (object)DisplayLocalPath(Convert.ToString(x))).ToArray();
+                } else if (portable && (entry.Key == "scriptOverrides" || entry.Key == "wasmOverrides") && entry.Value is object[]) {
+                    var list = new List<object>();
+                    foreach (var item in (object[])entry.Value) {
+                        var dict = item as Dictionary<string, object>;
+                        if (dict != null) {
+                            var copy = CloneOptions(dict);
+                            if (copy.ContainsKey("replacementFile")) copy["replacementFile"] = DisplayLocalPath(Value(copy, "replacementFile"));
+                            list.Add(copy);
+                        } else list.Add(item);
+                    }
+                    result[entry.Key] = list.ToArray();
+                } else {
+                    result[entry.Key] = entry.Value;
+                }
             }
             return result;
         }
@@ -302,7 +332,7 @@ namespace V8Trace {
         Dictionary<string, NumericUpDown> StudioNumbers() {
             var result = PresetNumbers(); result["closureScopes"] = closureScopes; result["closureBindingsLimit"] = closureBindingsLimit; result["closureDepth"] = closureDepth; result["closureNodes"] = closureNodes; result["closureProperties"] = closureProperties;
             result["envInventoryProperties"] = envInventoryProperties; result["vmpDepth"] = vmpDepth; result["vmpNodes"] = vmpNodes; result["vmpProperties"] = vmpProperties; result["vmpTypedArrayBytes"] = vmpTypedMiB; result["vmpMaxActive"] = vmpMaxActive; result["streamPort"] = tcpPort; result["nativeWindowSeconds"] = nativeWindow;
-            result["nativeFlushPeriodMs"] = nativeFlushMs; result["maxDetailEvents"] = maxDetailEvents; return result;
+            result["nativeFlushPeriodMs"] = nativeFlushMs; result["maxDetailEvents"] = maxDetailEvents; result["maxTrackedObjects"] = maxTrackedObjects; return result;
         }
         void ApplyConfigurationDocument(Dictionary<string, object> rawOptions, Dictionary<string, object> displayPlan) {
             var options = displayPlan ?? rawOptions;
@@ -321,7 +351,8 @@ namespace V8Trace {
                 foreach (var entry in new Dictionary<string, CheckBox> { { "headless", headless }, { "rawCdp", raw }, { "recordingControl", recordingControl }, { "startPaused", startPaused }, { "jsCallValues", jsCallValues }, { "detailExcludeInternal", detailExcludeInternal }, { "envExcludeInternal", envExcludeInternal }, { "closureBindings", closureBindings }, { "chunkSpool", chunkSpool }, { "streamTCP", streamTCP }, { "pointerInjection", pointerInjectionOption }, { "interpretOnly", interpretOnlyOption }, { "gpuInProcess", gpuInProcessOption } }) entry.Value.Checked = options.ContainsKey(entry.Key) && Convert.ToBoolean(options[entry.Key]);
                 foreach (var entry in new Dictionary<string, TextBox> { { "url", url }, { "output", output }, { "chromePath", chrome }, { "vmpProbeFile", vmpProbeFile }, { "streamHost", tcpHost }, { "streamTokenFile", tcpToken }, { "untilExpression", until }, { "envScriptInclude", envScriptInclude }, { "envScriptExclude", envScriptExclude }, { "profileSeed", profileSeedInput } }) entry.Value.Text = Value(options, entry.Key);
                 pointerClickAutoInput.SelectedIndex = Value(options, "pointerClickAuto") == "none" ? 1 : 0;
-                nativeFlushMs.Value = 0; maxDetailEvents.Value = 0;
+                nativeFlushMs.Value = 0; maxDetailEvents.Value = 0; maxTrackedObjects.Value = 65536;
+                ApplyStealthTriggerControls(options);
                 foreach (var entry in detailRules) entry.Value.Text = Value(options, entry.Key);
                 foreach (var entry in StudioNumbers()) if (options.ContainsKey(entry.Key)) {
                     decimal value = Convert.ToDecimal(options[entry.Key]); if (new[] { "maxBytes", "maxBodyBytes", "writeBufferBytes", "vmpTypedArrayBytes" }.Contains(entry.Key)) value /= 1048576; if (entry.Key == "writeBatchBytes") value /= 1024;
@@ -330,7 +361,7 @@ namespace V8Trace {
                 envUnknownSource.SelectedIndex = Value(options, "envUnknownSource") == "exclude" ? 1 : 0; detailUnknownSource.SelectedIndex = Value(options, "detailUnknownSource") == "exclude" ? 0 : 1;
                 var kinds = Value(options, "nativeKinds"); if (String.IsNullOrEmpty(kinds)) kinds = "all";
                 for (int i = 0; i < nativeKinds.Items.Count; i++) nativeKinds.SetItemChecked(i, kinds.Split(',').Contains("all") || kinds.Split(',').Contains(Value(((ScenarioChoice)nativeKinds.Items[i]).Record, "id")));
-                detailFiltering.Checked = detailRules.Values.Any(input => !String.IsNullOrWhiteSpace(input.Text)) || detailExcludeInternal.Checked || detailUnknownSource.SelectedIndex == 0 || kinds != "all";
+                detailFiltering.Checked = detailRules.Where(kv => !kv.Key.StartsWith("opcode", StringComparison.Ordinal)).Any(kv => !String.IsNullOrWhiteSpace(kv.Value.Text)) || detailExcludeInternal.Checked || detailUnknownSource.SelectedIndex == 0 || kinds != "all";
                 activePreset = options.ContainsKey("preset") ? Value(options, "preset") : null;
                 presetStatus.Text = "已应用导入配置 · 精确预算和高级字段以配置全文 / 预检为准";
                 ApplyTransportAvailability(); UpdateDetailFilters();
@@ -342,7 +373,7 @@ namespace V8Trace {
         }
         void StudioSend(string command, Dictionary<string, object> fields, string status) {
             if (!studioAvailable || busy || studioRequestId != null) throw new InvalidOperationException("当前内核未声明工作台协议，或正在执行其他任务。");
-            studioRequestKind = command; SetBusy(true); stop.Enabled = command == "viewer-index" || command.StartsWith("causality-", StringComparison.Ordinal); phase.Text = status;
+            studioRequestKind = command; SetBusy(true); stop.Enabled = command == "viewer-index" || command.StartsWith("causality-", StringComparison.Ordinal) || command.StartsWith("arsenal-", StringComparison.Ordinal); phase.Text = status;
             try { studioRequestId = worker.Send(command, fields); } catch { studioRequestId = null; SetBusy(false); throw; }
         }
         void StudioReady(Dictionary<string, object> message) { studioAvailable = Value(message, "studioProtocol") == "v8trace/studio/1"; sharingAvailable = Value(message, "sharingCopyProtocol") == "v8trace/sharing-copy/1"; }
@@ -365,18 +396,17 @@ namespace V8Trace {
             var tab = new TabPage("证据索引 / 全文") { Name = "IndexedEvidenceTab" }; var panel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(6) };
             panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 110)); panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 32)); panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 22)); panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); panel.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
-            var filters = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 2 };
-            for (int i = 0; i < 4; i++) filters.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25));
+            var filters = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 5, RowCount = 2 };
+            for (int i = 0; i < 5; i++) filters.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 20));
             filters.RowStyles.Add(new RowStyle(SizeType.Percent,50)); filters.RowStyles.Add(new RowStyle(SizeType.Percent,50));
-            var keys = new[] { "script", "function", "request", "window", "process", "isolate", "producer", "call" }; var labels = new[] { "脚本 URL / ID", "函数名称 / ID", "Request ID", "录制窗口", "Process ID", "Isolate ID", "Producer ID", "Call ID" };
-            for (int i = 0; i < keys.Length; i++) { var cell = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, Margin = new Padding(2, 0, 2, 0) }; cell.RowStyles.Add(new RowStyle(SizeType.Absolute, 20)); cell.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); var input = new TextBox { Name = "Index" + keys[i] + "Filter", Dock = DockStyle.Fill, MaxLength = 8192, AccessibleName = labels[i], Margin = new Padding(0, 2, 0, 2) }; indexFilters[keys[i]] = input; cell.Controls.Add(new Label { Text = labels[i], Dock = DockStyle.Fill, Margin = new Padding(0) }, 0, 0); cell.Controls.Add(input, 0, 1); filters.Controls.Add(cell, i % 4, i / 4); }
+            var keys = new[] { "script", "function", "request", "window", "text", "process", "isolate", "producer", "call" }; var labels = new[] { "脚本 URL / ID", "函数名称 / ID", "Request ID", "录制窗口", "全文检索 (FTS5)", "Process ID", "Isolate ID", "Producer ID", "Call ID" };
+            for (int i = 0; i < keys.Length; i++) { var cell = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, Margin = new Padding(2, 0, 2, 0) }; cell.RowStyles.Add(new RowStyle(SizeType.Absolute, 20)); cell.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); var input = new TextBox { Name = "Index" + keys[i] + "Filter", Dock = DockStyle.Fill, MaxLength = 8192, AccessibleName = labels[i], Margin = new Padding(0, 2, 0, 2) }; indexFilters[keys[i]] = input; cell.Controls.Add(new Label { Text = labels[i], Dock = DockStyle.Fill, Margin = new Padding(0) }, 0, 0); cell.Controls.Add(input, 0, 1); filters.Controls.Add(cell, i % 5, i / 5); }
             panel.Controls.Add(filters, 0, 0); var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false };
             actions.Controls.Add(StudioButton("BuildIndexButton", "建立 / 重建", BuildIndex)); actions.Controls.Add(StudioButton("QueryIndexButton", "精确查询", () => QueryIndex(false))); actions.Controls.Add(indexNext); indexNext.Click += (sender, args) => QueryIndex(true);
             actions.Controls.Add(StudioButton("CloseIndexButton", "关闭索引", () => { StudioSend("viewer-close", new Dictionary<string, object>(), "正在清理自有索引…"); })); indexedCategory.Items.AddRange(new object[] { "", "http", "script", "env", "jscall", "native", "opcode", "wasm", "websocket", "indexeddb", "cookie", "storage", "wasm-module", "vmp", "console", "exception", "lifecycle", "causality", "pointer", "notices", "catalog/scripts", "catalog/resources", "catalog/calls", "catalog/correlations", "catalog/state-correlations", "report/summary", "report/gaps", "gaps" }); indexedCategory.AccessibleName = "索引类别（空为全部）"; actions.Controls.Add(indexedCategory); panel.Controls.Add(actions, 0, 1);
             viewerStatus.Text = "只筛选显示，不修改生产端范围；先载入采集包，再建立临时磁盘索引。"; panel.Controls.Add(viewerStatus, 0, 2);
-            var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, Size = new Size(700, 460), SplitterDistance = 205, Panel1MinSize = 40, Panel2MinSize = 40 };
-            bool resizingSplit = false;
-            split.Resize += (sender, args) => { if (resizingSplit) return; resizingSplit = true; try { split.Orientation = split.ClientSize.Height < 180 ? Orientation.Vertical : Orientation.Horizontal; int extent = split.Orientation == Orientation.Horizontal ? split.ClientSize.Height : split.ClientSize.Width; if (extent > 84) split.SplitterDistance = Math.Max(40, Math.Min(extent - 44, extent / 2)); } finally { resizingSplit = false; } };
+            var split = new SplitContainer { Dock = DockStyle.Fill };
+            CyberPalette.ConfigureSafeSplit(split, Orientation.Horizontal, 44, 52, 0.48, true, 180);
             indexGrid.Columns.Add("File", "类别 / 文件"); indexGrid.Columns[0].Width = 130; indexGrid.Columns.Add("Kind", "事件"); indexGrid.Columns[1].Width = 120; indexGrid.Columns.Add("Seq", "序号"); indexGrid.Columns[2].Width = 80; indexGrid.Columns.Add("Function", "函数 / 脚本"); indexGrid.Columns[3].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
             indexGrid.RowTemplate.Height = 26; indexGrid.SelectionChanged += (sender, args) => { if (!renderingIndex && !busy) SelectIndexedRow(); }; split.Panel1.Controls.Add(indexGrid); split.Panel2.Controls.Add(indexedText); panel.Controls.Add(split, 0, 3);
             var values = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = true, AutoScroll = true };
@@ -419,7 +449,7 @@ namespace V8Trace {
         bool StudioMessage(Dictionary<string, object> message) {
             if (SharingMessage(message)) return true;
             var type = Value(message, "type"); if (type.StartsWith("causality-", StringComparison.Ordinal)) return CausalityMessage(message);
-            if (!(type == "config-preview" || type == "preflight" || type == "studio-error" || type.StartsWith("viewer-", StringComparison.Ordinal))) return false;
+            if (!(type == "config-preview" || type == "preflight" || type == "studio-error" || type.StartsWith("viewer-", StringComparison.Ordinal) || type.StartsWith("arsenal-", StringComparison.Ordinal))) return false;
             if (Value(message, "id") != studioRequestId) return true;
             if (type == "viewer-progress") { viewerStatus.Text = "已索引 " + Value(message, "records") + " 行 · " + Value(message, "source"); return true; }
             var kind = studioRequestKind; studioRequestId = null; studioRequestKind = null; SetBusy(false);
@@ -440,9 +470,10 @@ namespace V8Trace {
                     if (!String.IsNullOrWhiteSpace(Value(incomingOpts, "untilExpression"))) secNotes.Add("• 包含页面执行表达式 untilExpression = " + Value(incomingOpts, "untilExpression"));
                 }
                 var previewHeader = secNotes.Count > 0 ? "【安全敏感字段变更提醒】\n" + String.Join("\n", secNotes) + "\n\n" : "";
-                using (var dialog = new Form { Text = "配置差异预览 · 确认后应用", StartPosition = FormStartPosition.CenterParent, Size = new Size(850, 620), MinimizeBox = false, MaximizeBox = false }) {
-                    var text = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, WordWrap = false, Font = new Font("Consolas", 10F), Text = previewHeader + Pretty(report) };
-                    var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 42, FlowDirection = FlowDirection.RightToLeft }; var cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel }; var apply = new Button { Text = "确认应用", DialogResult = DialogResult.OK, Width = 110 }; buttons.Controls.Add(cancel); buttons.Controls.Add(apply); dialog.Controls.Add(text); dialog.Controls.Add(buttons); dialog.AcceptButton = apply; dialog.CancelButton = cancel;
+                using (var modalFont = new Font("Consolas", 10F))
+                using (var dialog = new Form { Text = "配置差异预览 · 确认后应用", StartPosition = FormStartPosition.CenterParent, AutoScaleMode = AutoScaleMode.Dpi, Size = new Size(850, 620), MinimizeBox = false, MaximizeBox = false, Icon = Icon }) {
+                    var text = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, WordWrap = false, Font = modalFont, Text = previewHeader + Pretty(report) };
+                    var buttons = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 44, FlowDirection = FlowDirection.RightToLeft, Padding = new Padding(8, 6, 8, 6) }; var cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel, Height = 30 }; var apply = new Button { Text = "确认应用", DialogResult = DialogResult.OK, Width = 110, Height = 30 }; buttons.Controls.Add(cancel); buttons.Controls.Add(apply); dialog.Controls.Add(text); dialog.Controls.Add(buttons); CyberPalette.Apply(dialog); dialog.AcceptButton = apply; dialog.CancelButton = cancel;
                     if (dialog.ShowDialog(this) == DialogResult.OK) { ApplyConfigurationDocument(ObjectValue(pendingConfiguration, "options"), ObjectValue(structure, "plan")); configurationStatus.Text = "已应用；未知字段/精确预算完整保留。启动前仍核对真实浏览器。"; } else configurationStatus.Text = "已取消应用；当前配置未变，编辑稿保留供核对。";
                 }
             } else if (type == "preflight") {
@@ -469,6 +500,9 @@ namespace V8Trace {
                 indexedText.Text = "[原始字节 " + valueOffset + " .. " + valueNextOffset + " / " + Value(message, "totalBytes") + "；安全文本显示，完整另存保留精确原始字节]\n\n" + DecodePreviewBytes(Convert.FromBase64String(Value(message, "base64"))); StudioBusy();
                 phase.Text = "已读取字节页 · 原始完整值保持不变";
             } else if (type == "viewer-copy") { viewerStatus.Text = "完整另存 " + Value(message, "bytes") + " bytes · SHA-256 " + Value(message, "sha256"); phase.Text = "已保存完整原始证据"; }
+            else if (type.StartsWith("arsenal-", StringComparison.Ordinal)) {
+                RenderArsenalResult(type, message);
+            }
             return true;
         }
     }

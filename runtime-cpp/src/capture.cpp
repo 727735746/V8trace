@@ -309,8 +309,20 @@ void apply_adaptive_ring(Json& options) {
 Json capture(Json input, const fs::path& assets, std::atomic_bool& stop, Sink progress, Sink events, RecordingControl* control) {
   auto o = validate_options(std::move(input), assets); o["assets"] = utf8(assets); auto output = path(str(o, "output")); fs::create_directories(output.parent_path());
   if (str(o, "transport") == "native") apply_adaptive_ring(o);
-  Store store(output, o, std::move(events)); Process process;
-  store.json("capture-options.json", {{"schemaVersion",1},{"protocol","v8trace/capture-options/1"},{"options",o}});
+  Store store(output, o, std::move(events)); LocalAuthProxy auth_proxy; Process process;
+  const std::string raw_proxy_spec = str(o, "proxyServer");
+  const bool auth_proxy_active = !raw_proxy_spec.empty() && auth_proxy.start_if_needed(raw_proxy_spec);
+  auto redacted_options = [&](const Json& src) {
+    if (!auth_proxy_active) return src;
+    Json copy = src;
+    copy["proxyServer"] = redact_proxy_credentials(raw_proxy_spec);
+    copy["localAuthProxyBridge"] = true;
+    return copy;
+  };
+  if (auth_proxy_active) {
+    o["proxyServer"] = auth_proxy.local_proxy_url();
+  }
+  store.json("capture-options.json", {{"schemaVersion",1},{"protocol","v8trace/capture-options/1"},{"options",redacted_options(o)}});
   const bool native = str(o, "transport") == "native"; Json result{{"backend", o.at("backend")}, {"transport", o.at("transport")}, {"runtime", "cpp"}, {"runtimeVersion", V8TRACE_VERSION}, {"platform", platform_name()}, {"startedAt", now()}, {"url", o.at("url")}, {"stopReason", "duration"}, {"captureConclusion", "collected"}, {"capabilities", capabilities(o)}, {"selectedCategories", o.at("categories")}, {"profileRetained", true}, {"baselineEligible", false}, {"automaticFallback", false}, {"remoteDebugging", !native}, {"cdpConnected", false}, {"rawCdp", o.at("rawCdp")}, {"pageExpressionsExecuted", false}, {"envHooksInjected", o.at("hooks")}};
   for (auto key : {"causalityBackend", "scenario", "browserIdentity", "opcodeBackend", "detailBackend", "browserBackend", "envBackend", "environmentExecutionPolicy", "stateBackend"}) if (o.contains(key)) result[key] = o.at(key);
   if (o.contains("nativeTraceBufferAdaptive")) result["nativeTraceBufferAdaptive"] = o.at("nativeTraceBufferAdaptive");
@@ -328,8 +340,36 @@ Json capture(Json input, const fs::path& assets, std::atomic_bool& stop, Sink pr
       // what consumes the headroom the planning reading still saw.
       apply_adaptive_ring(o); store.refresh_diagnostic_options(o);
       if (o.contains("nativeTraceBufferAdaptive")) result["nativeTraceBufferAdaptive"] = o.at("nativeTraceBufferAdaptive");
-      store.json("capture-options.json", {{"schemaVersion",1},{"protocol","v8trace/capture-options/1"},{"options",o}});
-      auto launch = launch_config(o, store); store.json("launch.json", {{"backend", o.at("backend")}, {"transport", "native"}, {"runtime", "cpp"}, {"executable", o.at("chromePath")}, {"args", launch.at("args")}, {"profileSeed", launch.at("profileSeed")}, {"options", o}, {"remoteDebugging", false}, {"cdpConnected", false}, {"automaticFallback", false}});
+      store.json("capture-options.json", {{"schemaVersion",1},{"protocol","v8trace/capture-options/1"},{"options",redacted_options(o)}});
+      auto launch = launch_config(o, store); store.json("launch.json", {{"backend", o.at("backend")}, {"transport", "native"}, {"runtime", "cpp"}, {"executable", o.at("chromePath")}, {"args", launch.at("args")}, {"profileSeed", launch.at("profileSeed")}, {"options", redacted_options(o)}, {"remoteDebugging", false}, {"cdpConnected", false}, {"automaticFallback", false}});
+      if (o.contains("deterministicSeed") && o["deterministicSeed"].is_object() && field(o["deterministicSeed"], "enabled", true) == true) {
+        result["deterministicSeed"] = {{"active", true}, {"mode", "native-v8-blink"}, {"protocol", "v8trace/deterministic-seed/1"}, {"seed", o["deterministicSeed"].at("seed")}, {"baseEpochMs", o["deterministicSeed"].at("baseEpochMs")}, {"stepMs", o["deterministicSeed"].at("stepMs")}, {"freezePerformanceNow", field(o["deterministicSeed"], "freezePerformanceNow", true)}};
+        store.notice("deterministic-seed-active", result["deterministicSeed"]);
+      }
+      if (o.contains("scriptOverrides") && o["scriptOverrides"].is_array() && !o["scriptOverrides"].empty()) {
+        result["scriptOverrides"] = {{"active", true}, {"mode", "native-v8-compiler-bytecode"}, {"protocol", "v8trace/script-override/1"}, {"ruleCount", o["scriptOverrides"].size()}};
+      }
+      if (o.contains("wasmOverrides") && o["wasmOverrides"].is_array() && !o["wasmOverrides"].empty()) {
+        result["wasmOverrides"] = {{"active", true}, {"mode", "native-v8-wasm-engine"}, {"protocol", "v8trace/wasm-override/1"}, {"ruleCount", o["wasmOverrides"].size()}};
+      }
+      if (o.contains("networkOverrides") && o["networkOverrides"].is_array() && !o["networkOverrides"].empty()) {
+        result["networkOverrides"] = {{"active", true}, {"mode", "native-network-service-v3"}, {"protocol", "v8trace/network-override/3"}, {"ruleCount", o["networkOverrides"].size()}};
+      }
+      if (field(o, "normalizeHeadlessUa", false) == true || !str(o, "uaBrandProfile").empty()) {
+        result["uaConsistency"] = {{"protocol", "v8trace/ua-consistency/1"}, {"normalizeHeadlessUa", field(o, "normalizeHeadlessUa", false) == true}, {"uaBrandProfile", str(o, "uaBrandProfile")}};
+      }
+      if (!str(o, "timezone").empty() || !str(o, "acceptLanguage").empty() || !str(o, "geoProfile").empty() || o.contains("viewport")) {
+        result["envConsistency"] = {{"protocol", "v8trace/env-consistency/1"}, {"geoProfile", str(o, "geoProfile")}, {"timezone", str(o, "timezone")}, {"language", str(o, "language")}, {"acceptLanguage", str(o, "acceptLanguage")}, {"viewport", field(o, "viewport")}};
+      }
+      if (!str(o, "profileDir").empty()) {
+        result["profileDir"] = str(o, "profileDir");
+      }
+      if (field(o, "disableQuic", true) == false) {
+        result["http3"] = {{"enabled", true}, {"forceQuicOrigins", field(o, "forceQuicOrigins", Json::array())}};
+      }
+      if (o.contains("extensions") && o["extensions"].is_array() && !o["extensions"].empty()) {
+        result["extensions"] = {{"count", o["extensions"].size()}, {"directories", o["extensions"]}};
+      }
       report("launching"); process.start(path(str(o, "chromePath")), launch.at("args").get<std::vector<std::string>>(), store.root, store.filename("native-output/browser-stdout.log"), store.filename("native-output/browser-stderr.log")); store.json("browser.json", {{"executable", o.at("chromePath")}, {"processId", process.id()}, {"transport", "native"}, {"remoteDebugging", false}, {"runtime", "cpp"}, {"identity", field(o, "browserIdentity")}});
       if (launch.at("controlled") == true) {
         result["recordingControlRequested"] = o.at("recordingControl");
@@ -344,12 +384,14 @@ Json capture(Json input, const fs::path& assets, std::atomic_bool& stop, Sink pr
       } else {
         auto end = Clock::now() + std::chrono::seconds(o.at("durationSeconds").get<uint64_t>());
         PointerInjectionSession pointer(o, store, process);
+        ActionScriptRunner action_runner(o, store, process, nullptr);
         while (Clock::now() < end) {
           report("capturing");
           if (stop) { result["stopReason"] = "interrupted"; process.close(); break; }
           if (!store.accepting) { result["stopReason"] = "budget"; process.close(); break; }
           if (auto exit = process.poll()) { result["browserExit"] = *exit; if (field(*exit, "code") != 0 || !field(*exit, "signal").is_null()) throw std::runtime_error("Chrome exited during native capture: " + dump(*exit)); result["stopReason"] = "browser-closed"; break; }
           if (pointer.enabled()) pointer.tick();
+          if (action_runner.enabled() && !action_runner.done()) action_runner.tick();
           pause(200);
         }
         if (pointer.enabled()) {
@@ -360,6 +402,7 @@ Json capture(Json input, const fs::path& assets, std::atomic_bool& stop, Sink pr
         }
         result["gpu"] = {{"inProcess", launch.value("gpuInProcess", false)}, {"softwareComposite", launch.value("gpuSoftwareComposite", false)}, {"softwareCompositeForced", launch.value("gpuSoftwareCompositeForced", false)}};
         if (pointer.enabled()) result["pointerInjection"] = pointer.summary();
+        if (action_runner.enabled()) result["actionScript"] = action_runner.summary();
         const auto grace = std::chrono::milliseconds(o.at("drainGraceMs").get<uint64_t>());
         if (grace.count() > 0) {
           report("draining");
@@ -403,6 +446,7 @@ Json capture(Json input, const fs::path& assets, std::atomic_bool& stop, Sink pr
     try { process.close(); auto end = Clock::now() + std::chrono::seconds(20); while (!process.poll() && Clock::now() < end) pause(50); if (!process.poll()) { process.kill(); auto stats = field(result, "traceDiagnostics"); const bool trace_attempted = stats.is_object() && !stats.empty(); const bool flush_unverified = trace_attempted && field(stats, "finalFlushSucceeded") != true; Json close_details = {{"processId", process.id()}}; close_details["classification"] = !trace_attempted ? "consequence-of-pre-trace-failure" : (flush_unverified ? "flush-unverified" : "post-flush-cleanup"); if (!trace_attempted) close_details["note"] = "native trace never produced diagnostics; the buffer-allocation gap is the primary record"; if (native && flush_unverified) { close_details["severity"] = "gap"; store.gap("owned-browser-forced-close-after-flush", close_details, true); } else { close_details["severity"] = "notice"; close_details["dataLost"] = false; close_details["closeWaitSeconds"] = 20; close_details["explanation"] = "trace file was fully flushed before the forced close; process exit is cleanup-only and no captured byte depends on it"; store.notice("owned-browser-forced-close-after-flush", close_details); } end = Clock::now() + std::chrono::seconds(20); while (!process.poll() && Clock::now() < end) pause(50); } if (auto exit = process.poll()) result["browserExit"] = *exit; }
     catch (const std::exception& e) { store.gap("owned-browser-close-error", {{"error", sanitize_utf8(e.what())}}); }
   }
+  if (auth_proxy_active) auth_proxy.stop();
   try {
     uint64_t native_trace_bytes = 0; bool native_flush_verified = false;
     if (native) { auto trace_file = store.filename("native-output/trace.json"); if (fs::exists(trace_file)) native_trace_bytes = fs::file_size(trace_file); native_flush_verified = field(field(result, "traceDiagnostics"), "finalFlushSucceeded") == true; }

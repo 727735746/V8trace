@@ -12,8 +12,24 @@
 namespace v8trace {
 namespace {
 const std::vector<std::string> booleans{"httpRootTrace", "domTrace", "cryptoTrace", "headless", "disableExtensions", "hooks", "cpuProfile", "nativeTimeline", "opcode", "jsCallDetail", "jsCallValues", "nativeDetail", "wasm", "objectSnapshots", "correlations", "http", "redirectBodies", "scripts", "contextEvents", "consoleEvents", "exceptionEvents", "rawCdp", "netLog", "recordingControl", "startPaused", "envAbsentProbe", "envInterfaceProbe", "envHostMutation", "envInventory", "pointerInjection", "pointerInterstitialReload", "gpuInProcess", "gpuSoftwareComposite", "opcodeTraceCategory"};
-const std::vector<std::pair<std::string, std::string>> browser_options{{"hooks", "env"}, {"http", "http"}, {"scripts", "script"}, {"consoleEvents", "console"}, {"exceptionEvents", "exception"}};
+const std::vector<std::pair<std::string, std::string>> browser_options{{"hooks", "env"}, {"http", "http"}, {"scripts", "script"}, {"consoleEvents", "console"}, {"exceptionEvents", "exception"}, {"contextEvents", "lifecycle"}};
 bool enabled(const Json& value, std::string_view key) { return field(value, key, false) == true; }
+bool has_bad_chars(std::string_view s, std::string_view extra = {}) {
+  for (unsigned char c : s) {
+    if (c == 0 || c == '\r' || c == '\n') return true;
+    if (!extra.empty() && extra.find(char(c)) != std::string_view::npos) return true;
+  }
+  return false;
+}
+bool network_rule_requires_v2(const Json& r) {
+  return field(r, "mockResponse", false) == true || (r.contains("delayMs") && safe_uint(r["delayMs"], true)) ||
+         r.contains("replacementRequestBody") || r.contains("replacementRequestBodyBase64") ||
+         r.contains("replacementRequestFile") || !str(r, "wsDirection").empty();
+}
+bool network_rule_requires_v3(const Json& r) {
+  return r.contains("autoCors") || (r.contains("matchPayloadHex") && !str(r, "matchPayloadHex").empty()) ||
+         (r.contains("delayMs") && safe_uint(r["delayMs"], true) && r["delayMs"].get<uint64_t>() > 15000);
+}
 bool hash_string(const Json& value) { return value.is_string() && is_lower_hex64(value.get_ref<const std::string&>()); }
 void require(bool value, std::string_view error) { if (!value) throw std::runtime_error(std::string(error)); }
 void supported(const Json& descriptor, std::string_view name, const std::string& channel) { auto features = field(descriptor, name, Json::array()); require(features.is_array() && std::find(features.begin(), features.end(), Json(channel)) != features.end(), "Browser descriptor does not advertise selected channel: " + channel); }
@@ -121,6 +137,40 @@ Json normalize_filter(const Json& options) {
   require(token.size() <= 16384, "Encoded filter exceeds 16 KiB");
   return {{"protocol", value_rules ? "v8trace/detail-filter/2" : "v8trace/detail-filter/1"}, {"active", active}, {"valueRules", value_rules}, {"token", active ? token : ""}, {"rules", rules}, {"nativeKinds", kinds}, {"excludeInternal", exclude}, {"unknownSource", unknown}, {"matching", "exact-or-star-question-glob; basename when script pattern has no slash"}, {"filteringStage", "native-before-parameter-serialization"}, {"selectedCallsRetainFullValues", field(options, "jsCallValues", true) == true && !value_rules}, {"selectedValueCallsRetainFullValues", true}};
 }
+Json normalize_opcode_filter(const Json& options) {
+  const std::vector<std::pair<std::string, std::string>> fields{
+      {"opcodeScriptInclude", "S+"}, {"opcodeScriptExclude", "S-"},
+      {"opcodeFunctionInclude", "J+"}, {"opcodeFunctionExclude", "J-"}};
+  Json rules = Json::object();
+  size_t count = 0;
+  std::string rule_token;
+  constexpr char hex[] = "0123456789abcdef";
+  for (auto& [name, key] : fields) {
+    auto input = field(options, name, "");
+    require(input.is_string() && text(input).find('\0') == std::string::npos, name + " must be text without NUL");
+    rules[name] = Json::array();
+    for (auto pattern : split(text(input), '\n')) {
+      pattern = trim(pattern);
+      if (pattern.empty()) continue;
+      auto data = utf16le(pattern);
+      require(data.size() <= 4096 && ++count <= 128, "Opcode filter exceeds 128 rules or 2048 UTF-16 units");
+      rules[name].push_back(pattern);
+      rule_token += key + '=';
+      for (auto b : data) {
+        rule_token += hex[uint8_t(b) >> 4];
+        rule_token += hex[uint8_t(b) & 15];
+      }
+      rule_token += ';';
+    }
+  }
+  const bool active = count > 0;
+  require(!active || enabled(options, "opcode"), "Opcode filtering requires opcode=true");
+  const bool exclude_internal = field(options, "detailExcludeInternal", true) == true;
+  const std::string unknown = rules["opcodeScriptInclude"].empty() ? "include" : "exclude";
+  std::string token = std::string("1;K=127;U=") + (unknown == "include" ? "1" : "0") + ";X=" + (exclude_internal ? "1" : "0") + ";" + rule_token;
+  require(token.size() <= 16384, "Encoded opcode filter exceeds 16 KiB");
+  return {{"protocol", "v8trace/opcode-filter/1"}, {"active", active}, {"token", active ? token : ""}, {"rules", rules}, {"excludeInternal", exclude_internal}, {"unknownSource", unknown}};
+}
 Json verify_backend(const fs::path& executable) {
   auto binary = fs::canonical(executable);
   fs::path root = binary.parent_path(), descriptor_file = root / "v8trace-opcode.json";
@@ -196,11 +246,18 @@ Json validate_options(Json input, const fs::path& assets, bool verify_browser) {
   auto interpret_only=field(input,"interpretOnly",false);require(interpret_only.is_boolean(),"interpretOnly must be boolean");
   const bool explicit_gpu_in_process = input.contains("gpuInProcess");
   const bool explicit_gpu_software = input.contains("gpuSoftwareComposite");
+  const bool explicit_norm_headless_ua = input.contains("normalizeHeadlessUa");
+  const bool explicit_ua_brand = input.contains("uaBrandProfile");
   Json o{{"transport", "native"}, {"durationSeconds", 30}, {"headless", false}, {"hooks", false}, {"cpuProfile", false}, {"nativeTimeline", false}, {"opcode", false}, {"jsCallDetail", false}, {"nativeDetail", false}, {"wasm", false}, {"objectSnapshots", false}, {"correlations", false}, {"objectDepth", 2}, {"objectNodes", 64}, {"objectProperties", 256}, {"http", false}, {"redirectBodies", false}, {"scripts", false}, {"contextEvents", false}, {"consoleEvents", false}, {"exceptionEvents", false}, {"rawCdp", false}, {"netLog", false}, {"maxBytes", 268435456ULL}, {"maxEvents", 100000}, {"maxBodyBytes", 16777216}, {"commandTimeout", 15000}, {"traceFlushTimeout", 240000}, {"drainGraceMs", 1500}, {"pointerInjection", false}, {"gpuInProcess", false}, {"gpuSoftwareComposite", false}, {"opcodeTraceCategory", true}};
   o["httpRootTrace"] = false;
   o["domTrace"] = false;o["cryptoTrace"] = false;
   o.update(input); o["interpretOnly"]=interpret_only; if (!o.contains("maxDetailEvents")) o["maxDetailEvents"] = o.at("maxEvents"); const bool native = str(o, "transport") == "native";
-  if (enabled(o, "pointerInjection") || (enabled(o, "headless") && enabled(o, "httpRootTrace"))) {
+  // Only auto-enable GDI-readable software compositing when pointerClickAuto
+  // requires PrintWindow/BitBlt screen template matching (e.g. turnstile-checkbox).
+  // Plain direct-coordinate pointerInjection and headless causality runs preserve
+  // hardware GPU/WebGL identity so anti-bot probes do not observe SwiftShader.
+  const bool pointer_needs_gdi_readback = enabled(o, "pointerInjection") && o.contains("pointerClickAuto") && o["pointerClickAuto"].is_string() && !str(o, "pointerClickAuto").empty();
+  if (pointer_needs_gdi_readback) {
     if (!explicit_gpu_in_process) o["gpuInProcess"] = true;
     if (!explicit_gpu_software) o["gpuSoftwareComposite"] = true;
   }
@@ -211,6 +268,381 @@ Json validate_options(Json input, const fs::path& assets, bool verify_browser) {
     require(!enabled(o,key) || enabled(o,"httpRootTrace"),"Native DOM/crypto checkpoints require HTTP-root causality capture");
   }
   if (!o.contains("disableExtensions")) o["disableExtensions"] = false;
+  require(o["disableExtensions"].is_boolean(), "disableExtensions must be boolean");
+  if (o.contains("extensions") && !o["extensions"].is_null()) {
+    require(o["extensions"].is_array() && o["extensions"].size() <= 8, "extensions must be an array of at most 8 unpacked extension directories");
+    require(!enabled(o, "disableExtensions"), "Cannot combine extensions with disableExtensions=true");
+    Json normalized_exts = Json::array();
+    for (const auto& item : o["extensions"]) {
+      require(item.is_string() && !text(item).empty() && !has_bad_chars(text(item), ","), "extensions entries must be valid directory paths without commas or control characters");
+      auto ext_dir = fs::absolute(path(text(item)));
+      require(fs::is_directory(ext_dir) && fs::is_regular_file(ext_dir / "manifest.json"), "Extension directory must exist and contain manifest.json: " + text(item));
+      normalized_exts.push_back(utf8(fs::canonical(ext_dir)));
+    }
+    o["extensions"] = std::move(normalized_exts);
+  }
+  if (!o.contains("nativeFastDecode")) o["nativeFastDecode"] = true;
+  require(o["nativeFastDecode"].is_boolean(), "nativeFastDecode must be boolean");
+  if (!o.contains("disableQuic")) o["disableQuic"] = true;
+  require(o["disableQuic"].is_boolean(), "disableQuic must be boolean");
+  if (o.contains("forceQuicOrigins") && !o["forceQuicOrigins"].is_null()) {
+    require(o["forceQuicOrigins"].is_array() && o["forceQuicOrigins"].size() <= 16, "forceQuicOrigins must be an array of at most 16 host:port entries");
+    require(!enabled(o, "disableQuic"), "forceQuicOrigins requires disableQuic=false");
+    for (const auto& orig : o["forceQuicOrigins"]) {
+      require(orig.is_string() && !text(orig).empty() && text(orig).size() <= 256 && !has_bad_chars(text(orig), " \t,"), "forceQuicOrigins entry must be a host:port string without whitespace or commas");
+    }
+  }
+  if (!o.contains("ignoreCertErrors")) o["ignoreCertErrors"] = false;
+  require(o["ignoreCertErrors"].is_boolean(), "ignoreCertErrors must be boolean");
+  if (!o.contains("normalizeHeadlessUa")) o["normalizeHeadlessUa"] = (native && enabled(o, "headless"));
+  require(o["normalizeHeadlessUa"].is_boolean(), "normalizeHeadlessUa must be boolean");
+  if (!o.contains("uaBrandProfile")) o["uaBrandProfile"] = native ? "Google Chrome" : "";
+  require(o["uaBrandProfile"].is_string() && str(o, "uaBrandProfile").size() <= 128 && !has_bad_chars(str(o, "uaBrandProfile")), "uaBrandProfile must be a single-line string <= 128 bytes without control characters");
+  if (o.contains("geoProfile") && !o["geoProfile"].is_null() && !str(o, "geoProfile").empty()) {
+    require(o["geoProfile"].is_string(), "geoProfile must be a string preset");
+    const auto gp = lower(trim(str(o, "geoProfile")));
+    struct GeoSpec { const char* id; const char* tz; const char* lang; const char* accept_lang; };
+    static constexpr GeoSpec kGeos[] = {
+        {"us-ny", "America/New_York", "en-US", "en-US,en"},
+        {"us-la", "America/Los_Angeles", "en-US", "en-US,en"},
+        {"uk-ldn", "Europe/London", "en-GB", "en-GB,en"},
+        {"de-fra", "Europe/Berlin", "de-DE", "de-DE,de,en"},
+        {"jp-tyo", "Asia/Tokyo", "ja-JP", "ja-JP,ja,en"},
+        {"sg-sin", "Asia/Singapore", "en-SG", "en-SG,en"},
+        {"hk", "Asia/Hong_Kong", "zh-HK", "zh-HK,zh,en"},
+        {"cn-sh", "Asia/Shanghai", "zh-CN", "zh-CN,zh,en"},
+    };
+    const GeoSpec* matched = nullptr;
+    for (const auto& g : kGeos) if (gp == g.id) { matched = &g; break; }
+    require(matched != nullptr, "geoProfile must be one of us-ny, us-la, uk-ldn, de-fra, jp-tyo, sg-sin, hk, cn-sh");
+    o["geoProfile"] = gp;
+    if (!o.contains("timezone") || str(o, "timezone").empty()) o["timezone"] = matched->tz;
+    if (!o.contains("language") || str(o, "language").empty()) o["language"] = matched->lang;
+    if (!o.contains("acceptLanguage") || str(o, "acceptLanguage").empty()) o["acceptLanguage"] = matched->accept_lang;
+    if ((!o.contains("webrtcPolicy") || str(o, "webrtcPolicy").empty()) && !str(o, "proxyServer").empty()) {
+      o["webrtcPolicy"] = "disable_non_proxied_udp";
+    }
+  }
+  if (!o.contains("language")) o["language"] = "en-US";
+  require(o["language"].is_string() && !str(o, "language").empty() && str(o, "language").size() <= 64 && !has_bad_chars(str(o, "language"), " \t"), "language must be a valid locale tag without whitespace or control characters");
+  if (o.contains("acceptLanguage") && !o["acceptLanguage"].is_null()) {
+    require(o["acceptLanguage"].is_string() && str(o, "acceptLanguage").size() <= 128 && !has_bad_chars(str(o, "acceptLanguage")), "acceptLanguage must be a single-line string <= 128 bytes");
+  }
+  if (o.contains("timezone") && !o["timezone"].is_null()) {
+    require(o["timezone"].is_string() && str(o, "timezone").size() <= 128 && !has_bad_chars(str(o, "timezone"), " \t"), "timezone must be a valid IANA timezone ID (e.g. America/New_York)");
+  }
+  if (o.contains("viewport") && !o["viewport"].is_null()) {
+    require(o["viewport"].is_object(), "viewport must be an object {width, height, deviceScaleFactor?}");
+    const auto& vp = o["viewport"];
+    require(vp.contains("width") && vp.contains("height") && safe_uint(vp["width"], true) && safe_uint(vp["height"], true), "viewport requires positive integer width and height");
+    const uint64_t vw = vp["width"].get<uint64_t>(), vh = vp["height"].get<uint64_t>();
+    require(vw >= 320 && vw <= 7680 && vh >= 240 && vh <= 4320, "viewport dimensions must be 320..7680 x 240..4320");
+    if (vp.contains("deviceScaleFactor") && !vp["deviceScaleFactor"].is_null()) {
+      require(vp["deviceScaleFactor"].is_number() && vp["deviceScaleFactor"].get<double>() >= 0.5 && vp["deviceScaleFactor"].get<double>() <= 4.0, "viewport.deviceScaleFactor must be 0.5..4.0");
+    }
+  }
+  if (o.contains("profileDir") && !o["profileDir"].is_null() && !str(o, "profileDir").empty()) {
+    require(o["profileDir"].is_string() && str(o, "profileDir").find('\0') == std::string::npos, "profileDir must be a valid directory path without NUL");
+    const auto pdir = fs::absolute(path(str(o, "profileDir"))).lexically_normal();
+    require(!fs::is_symlink(fs::symlink_status(pdir)), "profileDir must not be a symlink");
+    o["profileDir"] = utf8(pdir);
+  }
+  if (o.contains("actions") && !o["actions"].is_null()) {
+    require(o["actions"].is_array() && o["actions"].size() <= 64, "actions must be an array of at most 64 steps");
+    require(native, "actions requires native transport");
+    for (size_t idx = 0; idx < o["actions"].size(); ++idx) {
+      auto& step = o["actions"][idx];
+      require(step.is_object(), "actions step must be an object");
+      const auto kind = str(step, "type");
+      require(kind == "sleep" || kind == "waitMs" || kind == "moveClick" || kind == "pressHold" ||
+                  kind == "typeText" || kind == "keyPress" || kind == "scroll" || kind == "navigate" ||
+                  kind == "screenshot" || kind == "pauseRecording" || kind == "resumeRecording" || kind == "reload",
+              "Unsupported action step type: " + kind);
+      if (kind == "sleep" || kind == "waitMs") {
+        const uint64_t ms = step.contains("ms") && safe_uint(step["ms"]) ? step["ms"].get<uint64_t>() : 0;
+        require(ms > 0 && ms <= 120000, "actions sleep/waitMs requires ms in 1..120000");
+      } else if (kind == "moveClick" || kind == "pressHold") {
+        require(step.contains("x") && step.contains("y") && step["x"].is_number() && step["y"].is_number(), "actions click/pressHold requires numeric x and y");
+        if (step.contains("holdMs")) require(safe_uint(step["holdMs"]) && step["holdMs"].get<uint64_t>() <= 15000, "actions holdMs must be 0..15000");
+      } else if (kind == "typeText") {
+        require(step.contains("text") && step["text"].is_string() && str(step, "text").size() <= 4096 && str(step, "text").find('\0') == std::string::npos, "actions typeText requires text string <= 4096 bytes");
+      } else if (kind == "keyPress") {
+        require(step.contains("key") && step["key"].is_string() && !str(step, "key").empty() && str(step, "key").size() <= 32, "actions keyPress requires key name");
+      } else if (kind == "scroll") {
+        require((step.contains("deltaY") && step["deltaY"].is_number_integer()) || (step.contains("deltaX") && step["deltaX"].is_number_integer()), "actions scroll requires integer deltaY or deltaX");
+      } else if (kind == "navigate") {
+        const auto nav = str(step, "url");
+        require(!nav.empty() && nav.size() <= 2048 && !has_bad_chars(nav), "actions navigate requires single-line url");
+      }
+    }
+    bool has_ui_action = false;
+    for (const auto& step : o["actions"]) {
+      const auto kind = str(step, "type");
+      if (kind != "sleep" && kind != "waitMs" && kind != "pauseRecording" && kind != "resumeRecording") {
+        has_ui_action = true;
+        break;
+      }
+    }
+    if (has_ui_action && !input.contains("headless") && o.value("headless", false)) {
+      o["headless"] = false;
+      o["actionsHeadlessOverride"] = true;
+    }
+  }
+  for (auto [key, max_len] : std::vector<std::pair<std::string, size_t>>{{"proxyServer", 1024}, {"proxyBypassList", 2048}, {"userAgent", 1024}}) {
+    if (o.contains(key)) {
+      require(o[key].is_string() && str(o, key).size() <= max_len && !has_bad_chars(str(o, key)), key + " must be a single-line string without control characters");
+    }
+  }
+  if ((!o.contains("webrtcPolicy") || str(o, "webrtcPolicy").empty()) && !str(o, "proxyServer").empty()) {
+    o["webrtcPolicy"] = "disable_non_proxied_udp";
+  }
+  if (o.contains("webrtcPolicy")) {
+    require(o["webrtcPolicy"].is_string(), "webrtcPolicy must be a string");
+    const auto wp = str(o, "webrtcPolicy");
+    require(wp.empty() || wp == "default" || wp == "disable_non_proxied_udp" || wp == "default_public_interface_only" || wp == "default_public_and_private_interfaces", "webrtcPolicy must be default, disable_non_proxied_udp, default_public_interface_only, or default_public_and_private_interfaces");
+  }
+  auto validate_trigger_rule = [&](Json& trg, const std::string& label, bool is_start) {
+    require(trg.is_object(), label + " must be an object");
+    bool has_rule = false;
+    for (auto key : {"urlPattern", "scriptPattern", "cookieName"}) {
+      if (trg.contains(key)) {
+        require(trg[key].is_string() && !has_bad_chars(str(trg, key)), label + "." + key + " must be a single-line string");
+        if (!str(trg, key).empty()) has_rule = true;
+      }
+    }
+    if (trg.contains("headerName")) {
+      require(trg["headerName"].is_string() && !has_bad_chars(str(trg, "headerName"), ":"), label + ".headerName must be a valid HTTP header name");
+      if (!str(trg, "headerName").empty()) has_rule = true;
+    }
+    if (trg.contains("statusCodes")) {
+      require(trg["statusCodes"].is_array(), label + ".statusCodes must be an array of HTTP status integers");
+      for (const auto& sc : trg["statusCodes"]) {
+        require(safe_uint(sc, true) && sc.get<uint64_t>() >= 100 && sc.get<uint64_t>() <= 599, label + ".statusCodes entries must be 100..599");
+      }
+      if (!trg["statusCodes"].empty()) has_rule = true;
+    }
+    if (is_start) {
+      if (!trg.contains("preRollTimeoutMs")) trg["preRollTimeoutMs"] = 60000;
+      require(safe_uint(trg["preRollTimeoutMs"], true) && trg["preRollTimeoutMs"].get<uint64_t>() >= 1000 && trg["preRollTimeoutMs"].get<uint64_t>() <= 600000, label + ".preRollTimeoutMs must be 1000..600000");
+    } else {
+      if (!trg.contains("postTriggerMs")) trg["postTriggerMs"] = 2000;
+      require(safe_uint(trg["postTriggerMs"], true) && trg["postTriggerMs"].get<uint64_t>() >= 100 && trg["postTriggerMs"].get<uint64_t>() <= 120000, label + ".postTriggerMs must be 100..120000");
+    }
+    require(has_rule, label + " requires at least one of urlPattern, headerName, statusCodes, scriptPattern, or cookieName");
+  };
+  const bool has_legacy_trigger = o.contains("trigger") && !o["trigger"].is_null();
+  const bool has_stop_trigger = o.contains("stopTrigger") && !o["stopTrigger"].is_null();
+  require(!(has_legacy_trigger && has_stop_trigger), "Specify either trigger or stopTrigger, not both");
+  if (has_legacy_trigger) validate_trigger_rule(o["trigger"], "trigger", false);
+  if (has_stop_trigger) validate_trigger_rule(o["stopTrigger"], "stopTrigger", false);
+  const bool has_start_trigger = o.contains("startTrigger") && !o["startTrigger"].is_null();
+  if (has_start_trigger) validate_trigger_rule(o["startTrigger"], "startTrigger", true);
+  if (o.contains("deterministicSeed") && !o["deterministicSeed"].is_null()) {
+    require(o["deterministicSeed"].is_object(), "deterministicSeed must be an object");
+    auto& ds = o["deterministicSeed"];
+    if (!ds.contains("enabled")) ds["enabled"] = true;
+    require(ds["enabled"].is_boolean(), "deterministicSeed.enabled must be boolean");
+    if (!ds.contains("seed")) ds["seed"] = 1337ULL;
+    require(safe_uint(ds["seed"]), "deterministicSeed.seed must be an unsigned integer");
+    if (!ds.contains("baseEpochMs")) ds["baseEpochMs"] = 1700000000000ULL;
+    require(safe_uint(ds["baseEpochMs"], true), "deterministicSeed.baseEpochMs must be a positive epoch timestamp in ms");
+    if (!ds.contains("stepMs")) ds["stepMs"] = 1ULL;
+    require(safe_uint(ds["stepMs"]) && ds["stepMs"].get<uint64_t>() <= 60000ULL, "deterministicSeed.stepMs must be 0..60000");
+    if (!ds.contains("freezePerformanceNow")) ds["freezePerformanceNow"] = true;
+    require(ds["freezePerformanceNow"].is_boolean(), "deterministicSeed.freezePerformanceNow must be boolean");
+    if (!ds.contains("nativeOnly")) ds["nativeOnly"] = false;
+    require(ds["nativeOnly"].is_boolean(), "deterministicSeed.nativeOnly must be boolean");
+  }
+  if (o.contains("scriptOverrides") && !o["scriptOverrides"].is_null()) {
+    require(o["scriptOverrides"].is_array() && o["scriptOverrides"].size() <= 256, "scriptOverrides must be an array of at most 256 rules");
+    for (size_t idx = 0; idx < o["scriptOverrides"].size(); ++idx) {
+      auto& rule = o["scriptOverrides"][idx];
+      require(rule.is_object(), "scriptOverrides entry must be an object");
+      bool has_url = rule.contains("urlPattern") && !rule["urlPattern"].is_null() && !str(rule, "urlPattern").empty();
+      if (has_url) {
+        require(rule["urlPattern"].is_string() && !has_bad_chars(str(rule, "urlPattern")), "scriptOverrides.urlPattern must be a single-line string");
+      } else if (!rule.contains("urlPattern")) {
+        rule["urlPattern"] = "";
+      }
+      bool has_sha = rule.contains("sourceSha256") && !rule["sourceSha256"].is_null() && !str(rule, "sourceSha256").empty();
+      if (has_sha) {
+        require(rule["sourceSha256"].is_string(), "scriptOverrides.sourceSha256 must be a 64-char hex string");
+        auto sha_val = lower(trim(str(rule, "sourceSha256")));
+        require(is_lower_hex64(sha_val), "scriptOverrides.sourceSha256 must be a valid 64-char SHA-256 hex digest");
+        rule["sourceSha256"] = sha_val;
+      }
+      bool has_eval = rule.contains("evalPattern") && !rule["evalPattern"].is_null() && !str(rule, "evalPattern").empty();
+      if (has_eval) {
+        require(rule["evalPattern"].is_string() && !has_bad_chars(str(rule, "evalPattern")), "scriptOverrides.evalPattern must be a single-line string");
+      }
+      require(has_url || has_sha || has_eval, "scriptOverrides rule requires urlPattern, sourceSha256, or evalPattern");
+      if (!rule.contains("stripDebugger")) rule["stripDebugger"] = false;
+      require(rule["stripDebugger"].is_boolean(), "scriptOverrides.stripDebugger must be boolean");
+      if (!rule.contains("contentType")) rule["contentType"] = "application/javascript; charset=utf-8";
+      require(rule["contentType"].is_string() && !str(rule, "contentType").empty() && !has_bad_chars(str(rule, "contentType")), "scriptOverrides.contentType must be valid");
+      const bool has_src = rule.contains("replacementSource") && !rule["replacementSource"].is_null();
+      const bool has_file = rule.contains("replacementFile") && !rule["replacementFile"].is_null();
+      require(!(has_src && has_file), "scriptOverrides rule cannot set both replacementSource and replacementFile");
+      if (has_src) require(rule["replacementSource"].is_string() && str(rule, "replacementSource").size() <= 4194304ULL, "scriptOverrides.replacementSource must be string <= 4 MiB");
+      if (has_file) {
+        require(rule["replacementFile"].is_string() && !str(rule, "replacementFile").empty() && str(rule, "replacementFile").find('\0') == std::string::npos, "scriptOverrides.replacementFile must be a valid path");
+        auto rf = fs::absolute(path(str(rule, "replacementFile")));
+        require(fs::is_regular_file(rf) && fs::file_size(rf) <= 4194304ULL, "scriptOverrides.replacementFile must exist and be <= 4 MiB");
+      }
+      require(has_src || has_file || rule["stripDebugger"] == true, "scriptOverrides rule requires replacementSource, replacementFile, or stripDebugger=true");
+    }
+  }
+  if (o.contains("wasmOverrides") && !o["wasmOverrides"].is_null()) {
+    require(o["wasmOverrides"].is_array() && o["wasmOverrides"].size() <= 256, "wasmOverrides must be an array of at most 256 rules");
+    for (size_t idx = 0; idx < o["wasmOverrides"].size(); ++idx) {
+      auto& rule = o["wasmOverrides"][idx];
+      require(rule.is_object(), "wasmOverrides entry must be an object");
+      bool has_url = rule.contains("urlPattern") && !rule["urlPattern"].is_null() && !str(rule, "urlPattern").empty();
+      if (has_url) {
+        require(rule["urlPattern"].is_string() && !has_bad_chars(str(rule, "urlPattern")), "wasmOverrides.urlPattern must be a single-line string");
+      }
+      bool has_sha = rule.contains("moduleSha256") && !rule["moduleSha256"].is_null() && !str(rule, "moduleSha256").empty();
+      if (has_sha) {
+        require(rule["moduleSha256"].is_string(), "wasmOverrides.moduleSha256 must be a 64-char hex string");
+        auto sha_val = lower(trim(str(rule, "moduleSha256")));
+        require(is_lower_hex64(sha_val), "wasmOverrides.moduleSha256 must be a valid 64-char SHA-256 hex digest");
+        rule["moduleSha256"] = sha_val;
+      }
+      require(has_url || has_sha, "wasmOverrides rule requires urlPattern or moduleSha256");
+      const bool has_b64 = rule.contains("replacementBytesBase64") && !rule["replacementBytesBase64"].is_null();
+      const bool has_file = rule.contains("replacementFile") && !rule["replacementFile"].is_null();
+      require(has_b64 != has_file, "wasmOverrides rule requires exactly one of replacementBytesBase64 or replacementFile");
+      if (has_b64) {
+        require(rule["replacementBytesBase64"].is_string() && !str(rule, "replacementBytesBase64").empty(), "wasmOverrides.replacementBytesBase64 must be a non-empty base64 string");
+        auto decoded = unbase64(str(rule, "replacementBytesBase64"));
+        require(!decoded.empty() && decoded.size() <= 16777216ULL, "wasmOverrides decoded binary must be 1..16 MiB");
+      }
+      if (has_file) {
+        require(rule["replacementFile"].is_string() && !str(rule, "replacementFile").empty() && str(rule, "replacementFile").find('\0') == std::string::npos, "wasmOverrides.replacementFile must be a valid path");
+        auto rf = fs::absolute(path(str(rule, "replacementFile")));
+        require(fs::is_regular_file(rf) && fs::file_size(rf) > 0 && fs::file_size(rf) <= 16777216ULL, "wasmOverrides.replacementFile must exist and be 1..16 MiB");
+      }
+    }
+  }
+  if (o.contains("networkOverrides") && !o["networkOverrides"].is_null()) {
+    require(o["networkOverrides"].is_array() && o["networkOverrides"].size() <= 256, "networkOverrides must be an array of at most 256 rules");
+    for (size_t idx = 0; idx < o["networkOverrides"].size(); ++idx) {
+      auto& rule = o["networkOverrides"][idx];
+      require(rule.is_object(), "networkOverrides entry must be an object");
+      require(rule.contains("urlPattern") && rule["urlPattern"].is_string() && !str(rule, "urlPattern").empty() && !has_bad_chars(str(rule, "urlPattern")), "networkOverrides.urlPattern must be a non-empty single-line string");
+      if (rule.contains("method") && !rule["method"].is_null()) {
+        require(rule["method"].is_string() && str(rule, "method").size() <= 32 && !has_bad_chars(str(rule, "method"), " \t"), "networkOverrides.method must be a valid HTTP method");
+      }
+      if (!rule.contains("stripCsp")) rule["stripCsp"] = false;
+      require(rule["stripCsp"].is_boolean(), "networkOverrides.stripCsp must be boolean");
+      if (!rule.contains("mockResponse")) rule["mockResponse"] = false;
+      require(rule["mockResponse"].is_boolean(), "networkOverrides.mockResponse must be boolean");
+      if (rule.contains("autoCors") && !rule["autoCors"].is_null()) {
+        require(rule["autoCors"].is_boolean(), "networkOverrides.autoCors must be boolean");
+      }
+      bool has_mutation = (rule["stripCsp"] == true) || (rule["mockResponse"] == true);
+      if (rule.contains("delayMs") && !rule["delayMs"].is_null()) {
+        require(safe_uint(rule["delayMs"]) && rule["delayMs"].get<uint64_t>() <= 60000, "networkOverrides.delayMs must be 0..60000");
+        if (rule["delayMs"].get<uint64_t>() > 0) has_mutation = true;
+      }
+      if (rule.contains("wsDirection") && !rule["wsDirection"].is_null() && !str(rule, "wsDirection").empty()) {
+        const auto wd = lower(str(rule, "wsDirection"));
+        require(wd == "send" || wd == "receive" || wd == "both", "networkOverrides.wsDirection must be send, receive, or both");
+        rule["wsDirection"] = wd;
+        if (rule.contains("matchPayload") && !rule["matchPayload"].is_null()) {
+          require(rule["matchPayload"].is_string() && str(rule, "matchPayload").size() <= 4096, "networkOverrides.matchPayload must be string <= 4096 bytes");
+        }
+        if (rule.contains("matchPayloadHex") && !rule["matchPayloadHex"].is_null()) {
+          const auto mh = str(rule, "matchPayloadHex");
+          require(rule["matchPayloadHex"].is_string() && mh.size() <= 8192 && (mh.size() % 2 == 0) &&
+                  std::all_of(mh.begin(), mh.end(), [](unsigned char c) { return std::isxdigit(c) != 0; }),
+                  "networkOverrides.matchPayloadHex must be even-length hex <= 8192 chars");
+        }
+        if (rule.contains("dropFrame") && !rule["dropFrame"].is_null()) {
+          require(rule["dropFrame"].is_boolean(), "networkOverrides.dropFrame must be boolean");
+          if (rule["dropFrame"] == true) has_mutation = true;
+        }
+        if (rule.contains("replacementPayload") && !rule["replacementPayload"].is_null()) {
+          require(rule["replacementPayload"].is_string() && str(rule, "replacementPayload").size() <= 16777216ULL, "networkOverrides.replacementPayload must be string <= 16 MiB");
+          has_mutation = true;
+        }
+        if (rule.contains("replacementPayloadBase64") && !rule["replacementPayloadBase64"].is_null()) {
+          require(rule["replacementPayloadBase64"].is_string(), "networkOverrides.replacementPayloadBase64 must be a base64 string");
+          require(unbase64(str(rule, "replacementPayloadBase64")).size() <= 16777216ULL, "networkOverrides decoded WS payload must be <= 16 MiB");
+          has_mutation = true;
+        }
+      }
+      for (const char* arr_key : {"removeResponseHeaders", "removeRequestHeaders"}) {
+        if (rule.contains(arr_key) && !rule[arr_key].is_null()) {
+          require(rule[arr_key].is_array() && rule[arr_key].size() <= 64, std::string("networkOverrides.") + arr_key + " must be an array of at most 64 header names");
+          for (const auto& h : rule[arr_key]) {
+            require(h.is_string() && !text(h).empty() && !has_bad_chars(text(h), ":"), std::string("networkOverrides.") + arr_key + " contains invalid header name");
+          }
+          if (!rule[arr_key].empty()) has_mutation = true;
+        }
+      }
+      for (const char* obj_key : {"setResponseHeaders", "setRequestHeaders"}) {
+        if (rule.contains(obj_key) && !rule[obj_key].is_null()) {
+          require(rule[obj_key].is_object() && rule[obj_key].size() <= 64, std::string("networkOverrides.") + obj_key + " must be an object of at most 64 headers");
+          for (auto it = rule[obj_key].begin(); it != rule[obj_key].end(); ++it) {
+            require(!it.key().empty() && !has_bad_chars(it.key(), ":") && it.value().is_string() && !has_bad_chars(text(it.value())), std::string("networkOverrides.") + obj_key + " contains invalid header pair");
+          }
+          if (!rule[obj_key].empty()) has_mutation = true;
+        }
+      }
+      if (rule.contains("overrideStatusCode") && !rule["overrideStatusCode"].is_null()) {
+        require(safe_uint(rule["overrideStatusCode"], true) && rule["overrideStatusCode"].get<uint64_t>() >= 100 && rule["overrideStatusCode"].get<uint64_t>() <= 599, "networkOverrides.overrideStatusCode must be 100..599");
+        has_mutation = true;
+      }
+      if (rule.contains("overrideContentType") && !rule["overrideContentType"].is_null()) {
+        require(rule["overrideContentType"].is_string() && !str(rule, "overrideContentType").empty() && !has_bad_chars(str(rule, "overrideContentType")), "networkOverrides.overrideContentType must be a valid MIME string");
+        has_mutation = true;
+      }
+      const bool has_body = rule.contains("replacementBody") && !rule["replacementBody"].is_null();
+      const bool has_b64 = rule.contains("replacementBodyBase64") && !rule["replacementBodyBase64"].is_null();
+      const bool has_file = rule.contains("replacementFile") && !rule["replacementFile"].is_null();
+      require((has_body ? 1 : 0) + (has_b64 ? 1 : 0) + (has_file ? 1 : 0) <= 1, "networkOverrides rule may set at most one of replacementBody, replacementBodyBase64, or replacementFile");
+      if (has_body) {
+        require(rule["replacementBody"].is_string() && str(rule, "replacementBody").size() <= 16777216ULL, "networkOverrides.replacementBody must be string <= 16 MiB");
+        has_mutation = true;
+      }
+      if (has_b64) {
+        require(rule["replacementBodyBase64"].is_string(), "networkOverrides.replacementBodyBase64 must be a base64 string");
+        auto decoded = unbase64(str(rule, "replacementBodyBase64"));
+        require(decoded.size() <= 16777216ULL, "networkOverrides decoded body must be <= 16 MiB");
+        has_mutation = true;
+      }
+      if (has_file) {
+        require(rule["replacementFile"].is_string() && !str(rule, "replacementFile").empty() && str(rule, "replacementFile").find('\0') == std::string::npos, "networkOverrides.replacementFile must be a valid path");
+        auto rf = fs::absolute(path(str(rule, "replacementFile")));
+        require(fs::is_regular_file(rf) && fs::file_size(rf) <= 16777216ULL, "networkOverrides.replacementFile must exist and be <= 16 MiB");
+        has_mutation = true;
+      }
+      const bool has_rbody = rule.contains("replacementRequestBody") && !rule["replacementRequestBody"].is_null();
+      const bool has_rb64 = rule.contains("replacementRequestBodyBase64") && !rule["replacementRequestBodyBase64"].is_null();
+      const bool has_rfile = rule.contains("replacementRequestFile") && !rule["replacementRequestFile"].is_null();
+      require((has_rbody ? 1 : 0) + (has_rb64 ? 1 : 0) + (has_rfile ? 1 : 0) <= 1, "networkOverrides rule may set at most one of replacementRequestBody, replacementRequestBodyBase64, or replacementRequestFile");
+      if (has_rbody) {
+        require(rule["replacementRequestBody"].is_string() && str(rule, "replacementRequestBody").size() <= 16777216ULL, "networkOverrides.replacementRequestBody must be string <= 16 MiB");
+        has_mutation = true;
+      }
+      if (has_rb64) {
+        require(rule["replacementRequestBodyBase64"].is_string(), "networkOverrides.replacementRequestBodyBase64 must be a base64 string");
+        require(unbase64(str(rule, "replacementRequestBodyBase64")).size() <= 16777216ULL, "networkOverrides decoded request body must be <= 16 MiB");
+        has_mutation = true;
+      }
+      if (has_rfile) {
+        require(rule["replacementRequestFile"].is_string() && !str(rule, "replacementRequestFile").empty() && str(rule, "replacementRequestFile").find('\0') == std::string::npos, "networkOverrides.replacementRequestFile must be a valid path");
+        auto rf = fs::absolute(path(str(rule, "replacementRequestFile")));
+        require(fs::is_regular_file(rf) && fs::file_size(rf) <= 16777216ULL, "networkOverrides.replacementRequestFile must exist and be <= 16 MiB");
+        has_mutation = true;
+      }
+      require(has_mutation, "networkOverrides rule requires at least one header, CSP, status, content-type, mock, delay, request/response body, or WebSocket override");
+    }
+  }
+  if (o.contains("maxTrackedObjects") && !o["maxTrackedObjects"].is_null()) {
+    require(safe_uint(o["maxTrackedObjects"], true) && o["maxTrackedObjects"].get<uint64_t>() >= 1024ULL && o["maxTrackedObjects"].get<uint64_t>() <= 524288ULL, "maxTrackedObjects must be 1024 through 524288");
+  }
   for (auto key : {"chunkSpool", "streamTCP"}) { if (!o.contains(key)) o[key] = false; require(o[key].is_boolean(), "Stream switch must be boolean"); }
   if (o.at("streamTCP") == true) o["chunkSpool"] = true;
   for (auto [key, value] : std::vector<std::pair<std::string, uint64_t>>{{"streamPort", 17880}, {"streamSpoolMaxBytes", 1099511627776ULL}, {"streamDrainTimeout", 5000}}) if (!o.contains(key)) o[key] = value;
@@ -220,7 +652,12 @@ Json validate_options(Json input, const fs::path& assets, bool verify_browser) {
   for (auto key : {"streamHost", "streamTokenFile", "streamSpoolPath"}) if (o.contains(key)) require(o[key].is_string() && text(o[key]).find('\0') == std::string::npos, "Invalid stream text option");
   if (!o.contains("recordingControl")) o["recordingControl"] = false;
   if (!o.contains("startPaused")) o["startPaused"] = false;
+  if (has_start_trigger) { o["recordingControl"] = true; o["startPaused"] = true; }
   if (!o.contains("jsCallValues")) o["jsCallValues"] = true;
+  if (!o.contains("pointerHumanTrajectory")) o["pointerHumanTrajectory"] = true;
+  require(o["pointerHumanTrajectory"].is_boolean(), "pointerHumanTrajectory must be boolean");
+  if (!o.contains("pointerHoldMs")) o["pointerHoldMs"] = 0;
+  require(safe_uint(o["pointerHoldMs"]) && o["pointerHoldMs"].get<uint64_t>() <= 15000, "pointerHoldMs must be 0 through 15000");
   if (!o.contains("pointerClickX")) o["pointerClickX"] = 0.5;
   if (!o.contains("pointerClickY")) o["pointerClickY"] = 0.5;
   if (!o.contains("pointerClickDelayMs")) o["pointerClickDelayMs"] = 4000;
@@ -317,13 +754,14 @@ require(safe_uint(o["pointerClickIntervalMs"]) && o["pointerClickIntervalMs"].ge
     require(!inside(output, spool) && !inside(spool, output) && !fs::exists(spool), "Chunk spool must be a new separate directory"); o["streamSpoolPath"] = utf8(spool);
   }
   if (enabled(o, "streamTCP")) { auto host = str(o, "streamHost", "127.0.0.1"); require(!host.empty() && host.find_first_of(" \r\n\t") == host.npos, "Invalid streaming TCP host"); if (host != "127.0.0.1" && host != "::1" && host != "localhost") require(!str(o, "streamTokenFile").empty() && fs::is_regular_file(path(str(o, "streamTokenFile"))), "Remote streaming TCP requires a token file"); }
-  if (native) { for (auto name : {"cpuProfile", "contextEvents", "rawCdp"}) require(!enabled(o, name), std::string(name) + " requires CDP; no automatic fallback"); require(str(o, "untilExpression").empty() && str(o, "resultExpression").empty(), "Page expressions require CDP"); }
+  if (native) { for (auto name : {"cpuProfile", "rawCdp"}) require(!enabled(o, name), std::string(name) + " requires CDP; no automatic fallback"); require(str(o, "untilExpression").empty() && str(o, "resultExpression").empty(), "Page expressions require CDP"); }
   else require(!enabled(o, "netLog"), "NetLog requires native capture");
   require(!enabled(o, "redirectBodies") || enabled(o, "http"), "Redirect bodies require HTTP");
   require(!enabled(o, "correlations") || (enabled(o, "jsCallDetail") && enabled(o, "scripts") && enabled(o, "http")), "Correlations require JSCall, script and HTTP");
   auto selected = details(o); require(!enabled(o, "objectSnapshots") || !selected.empty() || state_selected(o) || (native && (enabled(o, "consoleEvents") || enabled(o, "exceptionEvents"))), "Object snapshots require a detailed channel");
   require(!enabled(o, "objectSnapshots") || state_selected(o) || (enabled(o, "jsCallDetail") && enabled(o, "jsCallValues")) || enabled(o, "nativeDetail") || enabled(o, "wasm") || (native && (enabled(o, "consoleEvents") || enabled(o, "exceptionEvents"))), "Object snapshots require at least one value-capture channel");
   o["detailFilter"] = normalize_filter(o);
+  o["opcodeFilter"] = normalize_opcode_filter(o);
   if (enabled(o, "closureBindings")) {
     bool concrete = false;
     for (auto field : {"detailScriptInclude", "jsFunctionInclude"}) for (auto& rule : o["detailFilter"]["rules"][field]) { require(text(rule).find_first_not_of("*? \t\r\n") != std::string::npos, "Closure observation scope requires concrete target rules, not global-only wildcards"); concrete = true; }
@@ -344,7 +782,12 @@ require(safe_uint(o["pointerClickIntervalMs"]) && o["pointerClickIntervalMs"].ge
   if (verify_browser) {
     auto chrome = path(str(o, "chromePath")); require(!chrome.empty() && fs::is_regular_file(chrome), "Specify an existing Chrome executable"); o["chromePath"] = utf8(fs::canonical(chrome));
     std::vector<std::string> browser_channels; if (native) for (auto& [key, channel] : browser_options) if (enabled(o, key)) browser_channels.push_back(channel); if (!native && enabled(o, "redirectBodies")) browser_channels.push_back("http");
-    const bool instrumented = enabled(o, "httpRootTrace") || enabled(o, "opcode") || !selected.empty() || !browser_channels.empty() || env_selected(o) || state_selected(o) || (native && enabled(o, "recordingControl"));
+    const bool has_triggers = (o.contains("startTrigger") && o["startTrigger"].is_object()) || (o.contains("stopTrigger") && o["stopTrigger"].is_object()) || (o.contains("trigger") && o["trigger"].is_object());
+    const bool has_overrides = o.contains("scriptOverrides") && o["scriptOverrides"].is_array() && !o["scriptOverrides"].empty();
+    const bool has_wasm_overrides = o.contains("wasmOverrides") && o["wasmOverrides"].is_array() && !o["wasmOverrides"].empty();
+    const bool has_network_overrides = o.contains("networkOverrides") && o["networkOverrides"].is_array() && !o["networkOverrides"].empty();
+    const bool has_det_seed = o.contains("deterministicSeed") && o["deterministicSeed"].is_object() && field(o["deterministicSeed"], "enabled", true) == true;
+    const bool instrumented = enabled(o, "httpRootTrace") || enabled(o, "opcode") || !selected.empty() || !browser_channels.empty() || env_selected(o) || state_selected(o) || (native && (enabled(o, "recordingControl") || has_triggers || has_overrides || has_wasm_overrides || has_network_overrides || has_det_seed));
     if (instrumented) {
       auto descriptor = verify_backend(chrome); o["browserIdentity"] = descriptor;
       if(enabled(o,"httpRootTrace")) {
@@ -396,10 +839,40 @@ require(safe_uint(o["pointerClickIntervalMs"]) && o["pointerClickIntervalMs"].ge
       if (enabled(o, "jsCallDetail") && str(descriptor, "callProtocol") == "v8trace/call/2") require(str(descriptor, "functionDictionaryProtocol") == "v8trace/function/1" && str(descriptor, "callStatsProtocol") == "v8trace/call-stats/1", "Incomplete compact-call backend declaration");
       if (enabled(o, "objectSnapshots")) require(str(descriptor, "objectSnapshotProtocol") == "v8trace/objects/1" && hash_string(field(descriptor, "objectSwitchPatchSha256")), "Object snapshot protocol missing");
       if (enabled(o, "redirectBodies")) require(str(descriptor, "redirectBodyProtocol") == "v8trace/redirect-body/1", "Redirect body protocol missing");
+      if (native && enabled(o, "contextEvents"))
+        require(str(descriptor, "lifecycleProtocol") == "v8trace/lifecycle/1", "Native contextEvents requires Chromium lifecycleProtocol=v8trace/lifecycle/1; rebuild custom Chromium or use transport=cdp");
+      if (native && o.contains("scriptOverrides") && o["scriptOverrides"].is_array() && !o["scriptOverrides"].empty())
+        require(str(descriptor, "scriptOverrideProtocol") == "v8trace/script-override/1", "Native scriptOverrides requires Chromium scriptOverrideProtocol=v8trace/script-override/1; rebuild custom Chromium or use transport=cdp");
+      if (native && o.contains("wasmOverrides") && o["wasmOverrides"].is_array() && !o["wasmOverrides"].empty())
+        require(str(descriptor, "wasmOverrideProtocol") == "v8trace/wasm-override/1", "Native wasmOverrides requires Chromium wasmOverrideProtocol=v8trace/wasm-override/1; rebuild custom Chromium");
+      if (native && o.contains("networkOverrides") && o["networkOverrides"].is_array() && !o["networkOverrides"].empty()) {
+        const auto net_proto = str(descriptor, "networkOverrideProtocol");
+        const bool has_v2 = std::any_of(o["networkOverrides"].begin(), o["networkOverrides"].end(), network_rule_requires_v2);
+        const bool has_v3 = std::any_of(o["networkOverrides"].begin(), o["networkOverrides"].end(), network_rule_requires_v3) || o["networkOverrides"].size() > 32;
+        const bool has_ws = std::any_of(o["networkOverrides"].begin(), o["networkOverrides"].end(), [](const Json& r) {
+          return r.contains("wsDirection") && !str(r, "wsDirection").empty();
+        });
+        const bool ok_proto = net_proto == "v8trace/network-override/3" ||
+            (!has_v3 && net_proto == "v8trace/network-override/2") ||
+            (!has_v2 && !has_v3 && net_proto == "v8trace/network-override/1");
+        require(ok_proto,
+                has_v3 ? "Native networkOverrides v3 requires Chromium networkOverrideProtocol=v8trace/network-override/3; rebuild custom Chromium"
+                : has_v2 ? "Native networkOverrides v2 requires Chromium networkOverrideProtocol=v8trace/network-override/2 or /3; rebuild custom Chromium"
+                         : "Native networkOverrides requires Chromium networkOverrideProtocol=v8trace/network-override/1, /2 or /3; rebuild custom Chromium");
+        if (has_ws) {
+          require(str(descriptor, "wsOverrideProtocol") == "v8trace/ws-override/1",
+                  "Native WebSocket frame override requires Chromium wsOverrideProtocol=v8trace/ws-override/1; rebuild custom Chromium");
+        }
+      }
+      if (native && ((explicit_norm_headless_ua && enabled(o, "normalizeHeadlessUa")) || (explicit_ua_brand && !str(o, "uaBrandProfile").empty())))
+        require(str(descriptor, "uaNormalizationProtocol") == "v8trace/ua-consistency/1", "Native UA normalization/brand consistency requires Chromium uaNormalizationProtocol=v8trace/ua-consistency/1; rebuild custom Chromium");
+      if (native && o.contains("deterministicSeed") && o["deterministicSeed"].is_object() && field(o["deterministicSeed"], "enabled", true) == true)
+        require(str(descriptor, "deterministicSeedProtocol") == "v8trace/deterministic-seed/1", "Native deterministicSeed requires Chromium deterministicSeedProtocol=v8trace/deterministic-seed/1; rebuild custom Chromium or use transport=cdp");
     }
     o["backend"] = native ? (instrumented ? "chromium-native" : "chrome-native") : (instrumented ? "chromium-opcode" : "chrome-cdp");
     auto export_protocol = str(field(o, "browserIdentity"), "nativeTraceExportProtocol");
-    if (native && (export_protocol == "v8trace/perfetto-file-export/1" || export_protocol == "v8trace/perfetto-file-export/2")
+    if (native && !enabled(o, "nativeFastDecode")
+        && (export_protocol == "v8trace/perfetto-file-export/1" || export_protocol == "v8trace/perfetto-file-export/2")
         && (enabled(o, "recordingControl") || (enabled(o, "http") && enabled(o, "netLog") && str(field(o, "browserIdentity"), "httpDrainProtocol") == "v8trace/http-drain/1")))
       o["nativeTraceConverter"] = verify_perfetto_converter(executable_path().parent_path());
   }
@@ -424,13 +897,31 @@ Json capabilities(const Json& o) { const bool native = str(o, "transport") == "n
   set("state.call-identity", state_selected(o), "observed-shared-identities-or-explicit-unresolved");
   set("logs.chunk-spool",enabled(o,"chunkSpool"),"durable-zstd-chunks-with-independent-commit");set("logs.stream-tcp",enabled(o,"streamTCP"),"host-produced-sealed-chunks-not-V8-producer-TCP");
   set("wasm.modules", enabled(o, "wasmModules"), "native-complete-compile-inputs-without-forcing-DrumBrake"); set("vmp.probe", enabled(o, "vmpProbe"), "native-explicitly-confirmed-state-sites");
-  set("recording.control", enabled(o, "recordingControl"), native ? "native-local-pause-resume" : "cdp-domain-pause-resume"); set("pointer.injection", enabled(o, "pointerInjection"), "win32-window-activate-screen-bitblt-and-SendInput-clicks; no-CDP-no-page-script");
-  set("http", enabled(o, "http"), native ? "native-network-renderer-body-streams" : "cdp-decoded-body"); set("script", enabled(o, "scripts"), native ? "native-v8-source" : "cdp-source"); set("console", enabled(o, "consoleEvents"), native ? "native-console-api" : "cdp-console-api"); set("exception", enabled(o, "exceptionEvents"), native ? "native-unhandled-exceptions" : "cdp-exceptions"); set("env.detail", enabled(o, "hooks"), native ? "native-injected-diagnostic-js-hooks" : "diagnostic-js-hooks"); set("native.detail", enabled(o, "nativeDetail"), "native-api-runtime-builtin-values"); set("jscall.detail", enabled(o, "jsCallDetail"), "native-function-entry-return"); set("jscall.values", enabled(o, "jsCallDetail") && field(o, "jsCallValues", true) == true, enabled(field(o, "detailFilter"), "valueRules") ? "native-selected-call-values" : "native-selected-full-values"); set("wasm.execution", enabled(o, "wasm"), "native-drumbrake-execution"); set("opcode", enabled(o, "opcode") && enabled(o, "opcodeTraceCategory"), "native-ignition-execution"); set("opcode.browser-flag", enabled(o, "opcode"), "native-ignition-execution-flag-without-perfetto-category"); set("objects.snapshot", enabled(o, "objectSnapshots"), "native-own-storage-observation"); set("native.timeline", enabled(o, "nativeTimeline"), "performance-events"); set("jscall.sample", enabled(o, "cpuProfile"), "cpu-sampling"); set("context", enabled(o, "contextEvents"), "cdp-lifecycle"); set("http.redirect-body", enabled(o, "redirectBodies"), "native-bounded-transaction-drain"); set("network.diagnostic", enabled(o, "netLog"), "native-netlog-raw-events-not-decoded-http-bodies"); set("evidence.correlations", enabled(o, "correlations"), "observed-identities-and-labeled-candidates"); return out; }
+  set("recording.control", enabled(o, "recordingControl"), native ? "native-local-pause-resume" : "cdp-domain-pause-resume");
+  const bool native_trigger_v2 = str(field(o, "browserIdentity"), "nativeTriggerProtocol") == "v8trace/trigger/2";
+  set("trigger.start", o.contains("startTrigger") && o["startTrigger"].is_object(), native ? (native_trigger_v2 ? "native-browser-trigger-v2-standby-arm" : "native-standby-netlog-arm") : "cdp-standby-network-script-arm");
+  set("trigger.stop", (o.contains("stopTrigger") && o["stopTrigger"].is_object()) || (o.contains("trigger") && o["trigger"].is_object()), native ? (native_trigger_v2 ? "native-browser-trigger-v2-stop" : "native-netlog-stop-trigger") : "cdp-network-script-stop-trigger");
+  set("deterministic.seed", o.contains("deterministicSeed") && o["deterministicSeed"].is_object() && field(o["deterministicSeed"], "enabled", true) == true, native ? (str(field(o, "browserIdentity"), "deterministicSeedProtocol") == "v8trace/deterministic-seed/1" ? "native-v8-blink-deterministic-prng-clock" : "requires-cdp-or-native-seed-protocol") : "cdp-new-document-deterministic-prng-clock");
+  set("script.overrides", o.contains("scriptOverrides") && o["scriptOverrides"].is_array() && !o["scriptOverrides"].empty(), native ? "native-v8-script-override-and-strip-debugger" : "cdp-fetch-response-override-and-strip-debugger");
+  set("wasm.overrides", o.contains("wasmOverrides") && o["wasmOverrides"].is_array() && !o["wasmOverrides"].empty(), "native-v8-wasm-override");
+  set("network.overrides", o.contains("networkOverrides") && o["networkOverrides"].is_array() && !o["networkOverrides"].empty(), "native-network-service-v2-mock-header-body-ws-override");
+  set("ua.consistency", native && (enabled(o, "normalizeHeadlessUa") || !str(o, "uaBrandProfile").empty()), "native-headless-ua-and-uach-brand-sync");
+  set("env.consistency", native && (!str(o, "timezone").empty() || !str(o, "acceptLanguage").empty() || !str(o, "geoProfile").empty() || o.contains("viewport")), "native-icu-timezone-locale-viewport-sync");
+  set("action.script", native && o.contains("actions") && o["actions"].is_array() && !o["actions"].empty(), "win32-zero-cdp-declarative-action-script");
+  set("profile.persistent", !str(o, "profileDir").empty(), "persistent-user-data-dir-session-reuse");
+  set("http3.quic", !field(o, "disableQuic", true).get<bool>(), (o.contains("forceQuicOrigins") && o["forceQuicOrigins"].is_array() && !o["forceQuicOrigins"].empty()) ? "native-quic-http3-forced-origins" : "native-quic-http3-enabled");
+  set("extensions.loaded", o.contains("extensions") && o["extensions"].is_array() && !o["extensions"].empty(), "native-unpacked-extensions-observed");
+  set("pointer.injection", enabled(o, "pointerInjection"), field(o, "pointerHumanTrajectory", true) == true ? "win32-window-activate-screen-bitblt-bezier-fitts-SendInput; no-CDP-no-page-script" : "win32-window-activate-screen-bitblt-and-SendInput-clicks; no-CDP-no-page-script");
+  set("http", enabled(o, "http"), native ? "native-network-renderer-body-streams" : "cdp-decoded-body"); set("script", enabled(o, "scripts"), native ? "native-v8-source" : "cdp-source"); set("console", enabled(o, "consoleEvents"), native ? "native-console-api" : "cdp-console-api"); set("exception", enabled(o, "exceptionEvents"), native ? "native-unhandled-exceptions" : "cdp-exceptions"); set("env.detail", enabled(o, "hooks"), native ? "native-injected-diagnostic-js-hooks" : "diagnostic-js-hooks"); set("native.detail", enabled(o, "nativeDetail"), "native-api-runtime-builtin-values"); set("jscall.detail", enabled(o, "jsCallDetail"), "native-function-entry-return"); set("jscall.values", enabled(o, "jsCallDetail") && field(o, "jsCallValues", true) == true, enabled(field(o, "detailFilter"), "valueRules") ? "native-selected-call-values" : "native-selected-full-values"); set("wasm.execution", enabled(o, "wasm"), "native-drumbrake-execution"); set("opcode", enabled(o, "opcode") && enabled(o, "opcodeTraceCategory"), "native-ignition-execution"); set("opcode.browser-flag", enabled(o, "opcode"), "native-ignition-execution-flag-without-perfetto-category"); set("objects.snapshot", enabled(o, "objectSnapshots"), "native-own-storage-observation"); set("native.timeline", enabled(o, "nativeTimeline"), "performance-events"); set("jscall.sample", enabled(o, "cpuProfile"), "cpu-sampling"); set("context", enabled(o, "contextEvents"), native ? "native-v8-lifecycle" : "cdp-lifecycle"); set("http.redirect-body", enabled(o, "redirectBodies"), "native-bounded-transaction-drain"); set("network.diagnostic", enabled(o, "netLog"), "native-netlog-raw-events-not-decoded-http-bodies"); set("evidence.correlations", enabled(o, "correlations"), "observed-identities-and-labeled-candidates"); return out; }
 Json launch_config(const Json& o, Store& store) {
+  const bool has_start_trigger = o.contains("startTrigger") && o["startTrigger"].is_object();
+  const bool has_stop_trigger = (o.contains("stopTrigger") && o["stopTrigger"].is_object()) || (o.contains("trigger") && o["trigger"].is_object());
+  const bool native_triggers = str(o, "transport") == "native" && (has_start_trigger || has_stop_trigger)
+      && str(field(o, "browserIdentity"), "nativeTriggerProtocol") == "v8trace/trigger/2";
   const bool http_drain = str(o, "transport") == "native" && enabled(o, "http") && enabled(o, "netLog")
       && str(field(o, "browserIdentity"), "httpDrainProtocol") == "v8trace/http-drain/1";
-  const bool controlled = str(o, "transport") == "native" && (enabled(o, "recordingControl") || http_drain);
-  const bool startup_handoff = http_drain && !enabled(o, "recordingControl") && !enabled(o, "startPaused")
+  const bool controlled = str(o, "transport") == "native" && (enabled(o, "recordingControl") || http_drain || native_triggers);
+  const bool startup_handoff = http_drain && !enabled(o, "recordingControl") && !enabled(o, "startPaused") && !native_triggers
       && str(field(o, "browserIdentity"), "startupTraceHandoffProtocol") == "v8trace/startup-trace-handoff/1";
   Json categories = Json::array(); if (enabled(o, "nativeTimeline")) { categories.push_back("v8"); categories.push_back("blink.bindings"); categories.push_back("loading"); categories.push_back("devtools.timeline"); }
   if (env_selected(o)) categories.push_back("disabled-by-default-v8.envprobe");
@@ -444,7 +935,7 @@ Json launch_config(const Json& o, Store& store) {
   if (enabled(o, "opcode") && enabled(o, "opcodeTraceCategory")) categories.push_back("disabled-by-default-v8.opcode"); for (auto& channel : details(o)) categories.push_back("disabled-by-default-v8." + channel); for (auto& [key, channel] : browser_options) if (enabled(o, key)) categories.push_back("disabled-by-default-v8." + channel);
   const auto export_protocol = str(field(o, "browserIdentity"), "nativeTraceExportProtocol");
   const bool protobuf_export = controlled && !categories.empty() && (export_protocol == "v8trace/perfetto-file-export/1" || export_protocol == "v8trace/perfetto-file-export/2");
-  if (protobuf_export) verify_perfetto_converter(executable_path().parent_path());
+  if (protobuf_export && !enabled(o, "nativeFastDecode")) verify_perfetto_converter(executable_path().parent_path());
   Json config{{"startup_duration", o.at("durationSeconds").get<uint64_t>() + (o.at("drainGraceMs").get<uint64_t>() + 999) / 1000}, {"result_file", utf8(store.filename("native-output/trace.json"))}, {"trace_config", {{"record_mode", str(o, "nativeRecordMode", "record-until-full")}, {"write_into_file", true}, {"trace_buffer_size_in_kb", o.value("nativeTraceBufferKb", native_trace_buffer_kb(o.at("maxBytes").get<uint64_t>()))}, {"included_categories", categories}, {"excluded_categories", Json::array({"*"})}}}};
   // Periodic flush is the only working tail-commit lever on this Chromium build.
   // Measured 2026-11-26 (env-protocol hooks=true, 120 s): the producer's pending
@@ -478,19 +969,34 @@ Json launch_config(const Json& o, Store& store) {
   std::string seed_source;
   if (o.contains("profileSeed") && o.at("profileSeed").is_string()) seed_source = o.at("profileSeed").get<std::string>();
   if (seed_source.empty()) {
-    if (const wchar_t* seed_value = _wgetenv(L"V8TRACE_PROFILE_SEED"); seed_value != nullptr && *seed_value != L'\0')
-      seed_source = utf8(fs::path(seed_value));
+#ifdef _WIN32
+    wchar_t* seed_value = nullptr;
+    size_t seed_len = 0;
+    if (_wdupenv_s(&seed_value, &seed_len, L"V8TRACE_PROFILE_SEED") == 0 && seed_value != nullptr) {
+      if (*seed_value != L'\0') seed_source = utf8(fs::path(seed_value));
+      std::free(seed_value);
+    }
+#else
+    if (const char* seed_value = std::getenv("V8TRACE_PROFILE_SEED"); seed_value != nullptr && *seed_value != '\0')
+      seed_source = seed_value;
+#endif
   }
-  if (!seed_source.empty()) {
+  fs::path user_data_dir = store.filename("browser-profile");
+  const bool explicit_profile_dir = !str(o, "profileDir").empty();
+  if (explicit_profile_dir) {
+    user_data_dir = path(str(o, "profileDir"));
+    fs::create_directories(user_data_dir);
+  }
+  if (!seed_source.empty() && !explicit_profile_dir) {
     std::u8string seed_utf8;
     seed_utf8.reserve(seed_source.size());
     for (const char ch : seed_source) seed_utf8.push_back(static_cast<char8_t>(static_cast<unsigned char>(ch)));
     const fs::path seed_path(seed_utf8);
     require(!fs::is_symlink(fs::symlink_status(seed_path)) && fs::is_directory(seed_path), "Profile seed missing or symlink: " + utf8(seed_path));
-    const fs::path profile_path = store.filename("browser-profile");
+    const fs::path profile_path = user_data_dir;
     fs::create_directories(profile_path);
     for (const auto& entry : fs::directory_iterator(seed_path)) {
-      if (entry.path().filename().wstring().rfind(L"Singleton", 0) == 0) continue;
+      if (utf8(entry.path().filename()).rfind("Singleton", 0) == 0) continue;
       require(!fs::is_symlink(entry.symlink_status()), "Profile seed symlink rejected: " + utf8(entry.path()));
       if (entry.is_directory()) {
         for (const auto& child : fs::recursive_directory_iterator(entry.path())) {
@@ -512,7 +1018,20 @@ Json launch_config(const Json& o, Store& store) {
     }
     profile_seed = Json{{"configured", true}, {"source", utf8(seed_path)}, {"files", seed_files}, {"bytes", seed_bytes}};
   }
-  std::vector<std::string> args{"--user-data-dir=" + utf8(store.filename("browser-profile")), "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-component-update", "--window-size=1280,900", "--window-position=60,40", "--lang=en-US"};
+  std::string win_size = "1280,900";
+  if (o.contains("viewport") && o["viewport"].is_object()) {
+    win_size = text(o["viewport"].at("width")) + "," + text(o["viewport"].at("height"));
+  }
+  std::vector<std::string> args{"--user-data-dir=" + utf8(user_data_dir), "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-component-update", "--window-size=" + win_size, "--window-position=60,40", "--lang=" + str(o, "language", "en-US")};
+  if (o.contains("viewport") && o["viewport"].is_object() && o["viewport"].contains("deviceScaleFactor") && o["viewport"]["deviceScaleFactor"].is_number()) {
+    args.push_back("--force-device-scale-factor=" + text(o["viewport"].at("deviceScaleFactor")));
+  }
+  if (!str(o, "acceptLanguage").empty()) {
+    args.push_back("--v8-trace-accept-language=" + str(o, "acceptLanguage"));
+  }
+  if (!str(o, "timezone").empty()) {
+    args.push_back("--v8-trace-timezone=" + str(o, "timezone"));
+  }
   std::vector<std::string> features;
   std::vector<std::string> disabled_features{"NetworkTimeServiceQuerying", "CalculateNativeWinOcclusion", "IntensiveWakeUpThrottling", "Vulkan", "OptimizationGuideOnDeviceModel", "SpareRendererForSitePerProcess"};
   // The native producer routinely writes gigabytes through this renderer while
@@ -552,24 +1071,153 @@ Json launch_config(const Json& o, Store& store) {
   const bool gpu_software_composite = enabled(o, "gpuSoftwareComposite") || gpu_software_forced;
   if (enabled(o, "gpuInProcess")) args.push_back("--in-process-gpu");
   if (gpu_software_composite) args.push_back("--disable-gpu-compositing");
-  if (enabled(o, "disableExtensions")) args.push_back("--disable-extensions");
-  // Measured 2026-11-30 on the wizzair flight-search page: the network service
-  // process died with
-  //   net\third_party\quiche\src\quiche\quic\core\quic_connection.cc:3117
-  //   DCHECK failed: perspective_ != Perspective::IS_CLIENT (IS_CLIENT vs. IS_CLIENT).
-  //   Fails to find on path connection IDs
-  // The browser then logged "Network service crashed or was terminated, restarting
-  // service", the search POST response body stopped mid-JSON (97561 of an
-  // unterminated document), and six seconds later the renderer aborted with
-  // "script_promise_resolver.cc:68 DCHECK failed: false. ScriptPromiseResolverBase
-  // was not properly detached" because the page's fetch never settled. The whole
-  // capture was lost even though the trace itself stayed intact. Chromium ships
-  // the disable-quic switch for exactly this class of transport, so the capture
-  // negotiates HTTP/2 instead and the transport can no longer take the process
-  // down mid-response.
-  args.push_back("--disable-quic");
-  const bool high_volume = enabled(o,"httpRootTrace") || enabled(o,"opcode") || !details(o).empty() || enabled(o,"vmpProbe") || enabled(o,"hooks") || enabled(o,"wasmModules") || enabled(o,"domTrace") || enabled(o,"cryptoTrace") || state_selected(o);
+  if (enabled(o, "disableExtensions")) {
+    args.push_back("--disable-extensions");
+  } else if (o.contains("extensions") && o["extensions"].is_array() && !o["extensions"].empty()) {
+    std::string ext_joined;
+    for (size_t i = 0; i < o["extensions"].size(); ++i) {
+      const auto ext_str = text(o["extensions"][i]);
+      grant_lpac_readonly(path(ext_str));
+      if (i) ext_joined += ",";
+      ext_joined += ext_str;
+    }
+    args.push_back("--load-extension=" + ext_joined);
+  }
+  if (field(o, "disableQuic", true) == true) {
+    args.push_back("--disable-quic");
+  } else {
+    args.push_back("--enable-quic");
+    if (o.contains("forceQuicOrigins") && o["forceQuicOrigins"].is_array() && !o["forceQuicOrigins"].empty()) {
+      std::string joined;
+      for (size_t i = 0; i < o["forceQuicOrigins"].size(); ++i) {
+        if (i) joined += ",";
+        joined += text(o["forceQuicOrigins"][i]);
+      }
+      args.push_back("--origin-to-force-quic-on=" + joined);
+    }
+  }
+  if (!str(o, "proxyServer").empty()) args.push_back("--proxy-server=" + str(o, "proxyServer"));
+  if (!str(o, "proxyBypassList").empty()) args.push_back("--proxy-bypass-list=" + str(o, "proxyBypassList"));
+  if (!str(o, "userAgent").empty()) args.push_back("--user-agent=" + str(o, "userAgent"));
+  if (!str(o, "webrtcPolicy").empty()) args.push_back("--force-webrtc-ip-handling-policy=" + str(o, "webrtcPolicy"));
+  if (enabled(o, "ignoreCertErrors")) args.push_back("--ignore-certificate-errors");
   const auto identity = field(o,"browserIdentity");
+  const bool ua_consistency_supported = !identity.is_object() || str(identity, "uaNormalizationProtocol") == "v8trace/ua-consistency/1";
+  if (enabled(o, "normalizeHeadlessUa") && ua_consistency_supported) {
+    args.push_back("--v8-trace-normalize-headless-ua");
+  }
+  if (!str(o, "uaBrandProfile").empty() && ua_consistency_supported) {
+    args.push_back("--v8-trace-ua-brand=" + str(o, "uaBrandProfile"));
+  }
+  if (o.contains("deterministicSeed") && o["deterministicSeed"].is_object() && field(o["deterministicSeed"], "enabled", true) == true) {
+    const auto& ds = o["deterministicSeed"];
+    const bool native_seed_supported = str(identity, "deterministicSeedProtocol") == "v8trace/deterministic-seed/1";
+    require(native_seed_supported, "Native deterministicSeed requires Chromium deterministicSeedProtocol=v8trace/deterministic-seed/1; rebuild custom Chromium or use transport=cdp");
+    const bool freeze_perf = field(ds, "freezePerformanceNow", true) == true;
+    args.push_back("--v8-trace-deterministic-seed=" + text(ds.at("seed")) + ":" + text(ds.at("baseEpochMs")) + ":" + text(ds.at("stepMs")) + ":" + (freeze_perf ? "1" : "0"));
+  }
+  const bool has_script_overrides = o.contains("scriptOverrides") && o["scriptOverrides"].is_array() && !o["scriptOverrides"].empty();
+  const bool has_wasm_overrides = o.contains("wasmOverrides") && o["wasmOverrides"].is_array() && !o["wasmOverrides"].empty();
+  if (has_script_overrides || has_wasm_overrides) {
+    if (has_script_overrides) {
+      const bool native_override_supported = str(identity, "scriptOverrideProtocol") == "v8trace/script-override/1";
+      require(native_override_supported, "Native scriptOverrides requires Chromium scriptOverrideProtocol=v8trace/script-override/1; rebuild custom Chromium or use transport=cdp");
+    }
+    if (has_wasm_overrides) {
+      const bool native_wasm_override_supported = str(identity, "wasmOverrideProtocol") == "v8trace/wasm-override/1";
+      require(native_wasm_override_supported, "Native wasmOverrides requires Chromium wasmOverrideProtocol=v8trace/wasm-override/1; rebuild custom Chromium");
+    }
+    Json materialized = Json::array();
+    bool global_strip = false;
+    if (has_script_overrides) {
+      for (const auto& rule : o.at("scriptOverrides")) {
+        Json out_rule{{"urlPattern", str(rule, "urlPattern")}, {"stripDebugger", field(rule, "stripDebugger", false) == true}};
+        if (!str(rule, "sourceSha256").empty()) out_rule["sourceSha256"] = str(rule, "sourceSha256");
+        if (!str(rule, "evalPattern").empty()) out_rule["evalPattern"] = str(rule, "evalPattern");
+        if (out_rule["stripDebugger"] == true && str(out_rule, "urlPattern") == "*") global_strip = true;
+        if (rule.contains("replacementSource") && rule["replacementSource"].is_string()) {
+          out_rule["replacementSource"] = str(rule, "replacementSource");
+        } else if (rule.contains("replacementFile") && rule["replacementFile"].is_string()) {
+          out_rule["replacementSource"] = read_file(fs::absolute(path(str(rule, "replacementFile"))), 4194304ULL);
+        }
+        materialized.push_back(std::move(out_rule));
+      }
+    }
+    Json materialized_wasm = Json::array();
+    if (has_wasm_overrides) {
+      for (const auto& rule : o.at("wasmOverrides")) {
+        Json out_rule = Json::object();
+        if (!str(rule, "urlPattern").empty()) out_rule["urlPattern"] = str(rule, "urlPattern");
+        if (!str(rule, "moduleSha256").empty()) out_rule["moduleSha256"] = str(rule, "moduleSha256");
+        if (rule.contains("replacementBytesBase64") && rule["replacementBytesBase64"].is_string()) {
+          out_rule["replacementBytesBase64"] = str(rule, "replacementBytesBase64");
+        } else if (rule.contains("replacementFile") && rule["replacementFile"].is_string()) {
+          auto bytes = read_file(fs::absolute(path(str(rule, "replacementFile"))), 16777216ULL);
+          out_rule["replacementBytesBase64"] = base64(bytes);
+        }
+        materialized_wasm.push_back(std::move(out_rule));
+      }
+    }
+    auto override_file = store.filename("native-control/script-overrides.json");
+    Json override_doc{{"protocol", "v8trace/script-override/1"}, {"rules", materialized}};
+    if (!materialized_wasm.empty()) override_doc["wasmOverrides"] = materialized_wasm;
+    store.json("native-control/script-overrides.json", override_doc);
+    grant_lpac_readonly(override_file);
+    args.push_back("--v8-trace-script-overrides=" + utf8(override_file));
+    if (global_strip) args.push_back("--v8-trace-strip-debugger");
+  }
+  if (o.contains("networkOverrides") && o["networkOverrides"].is_array() && !o["networkOverrides"].empty()) {
+    const auto net_proto = str(identity, "networkOverrideProtocol");
+    const bool has_v2_features = std::any_of(o["networkOverrides"].begin(), o["networkOverrides"].end(), network_rule_requires_v2);
+    const bool has_v3_features = std::any_of(o["networkOverrides"].begin(), o["networkOverrides"].end(), network_rule_requires_v3) || o["networkOverrides"].size() > 32;
+    const bool native_net_override_supported = !identity.is_object() ||
+        net_proto == "v8trace/network-override/3" ||
+        (!has_v3_features && net_proto == "v8trace/network-override/2") ||
+        (!has_v2_features && !has_v3_features && net_proto == "v8trace/network-override/1");
+    require(native_net_override_supported,
+            has_v3_features
+                ? "Native networkOverrides v3 requires Chromium networkOverrideProtocol=v8trace/network-override/3; rebuild custom Chromium"
+                : has_v2_features
+                    ? "Native networkOverrides v2 requires Chromium networkOverrideProtocol=v8trace/network-override/2 or /3; rebuild custom Chromium"
+                    : "Native networkOverrides requires Chromium networkOverrideProtocol=v8trace/network-override/1, /2 or /3; rebuild custom Chromium");
+    Json net_rules = Json::array();
+    for (const auto& rule : o.at("networkOverrides")) {
+      Json out_rule{{"urlPattern", str(rule, "urlPattern")}, {"stripCsp", field(rule, "stripCsp", false) == true}};
+      if (field(rule, "mockResponse", false) == true) out_rule["mockResponse"] = true;
+      if (rule.contains("autoCors") && rule["autoCors"].is_boolean()) out_rule["autoCors"] = rule["autoCors"];
+      if (rule.contains("delayMs") && safe_uint(rule["delayMs"], true)) out_rule["delayMs"] = rule["delayMs"];
+      if (!str(rule, "method").empty()) out_rule["method"] = str(rule, "method");
+      for (const char* k : {"removeResponseHeaders", "removeRequestHeaders", "setResponseHeaders", "setRequestHeaders", "overrideStatusCode", "overrideContentType", "wsDirection", "matchPayload", "matchPayloadHex", "dropFrame", "replacementPayload", "replacementPayloadBase64"}) {
+        if (rule.contains(k) && !rule[k].is_null()) out_rule[k] = rule[k];
+      }
+      if (rule.contains("replacementBodyBase64") && rule["replacementBodyBase64"].is_string()) {
+        out_rule["replacementBodyBase64"] = str(rule, "replacementBodyBase64");
+      } else if (rule.contains("replacementFile") && rule["replacementFile"].is_string()) {
+        auto bytes = read_file(fs::absolute(path(str(rule, "replacementFile"))), 16777216ULL);
+        out_rule["replacementBodyBase64"] = base64(bytes);
+      } else if (rule.contains("replacementBody") && rule["replacementBody"].is_string()) {
+        out_rule["replacementBody"] = str(rule, "replacementBody");
+      }
+      if (rule.contains("replacementRequestBodyBase64") && rule["replacementRequestBodyBase64"].is_string()) {
+        out_rule["replacementRequestBodyBase64"] = str(rule, "replacementRequestBodyBase64");
+      } else if (rule.contains("replacementRequestFile") && rule["replacementRequestFile"].is_string()) {
+        auto bytes = read_file(fs::absolute(path(str(rule, "replacementRequestFile"))), 16777216ULL);
+        out_rule["replacementRequestBodyBase64"] = base64(bytes);
+      } else if (rule.contains("replacementRequestBody") && rule["replacementRequestBody"].is_string()) {
+        out_rule["replacementRequestBody"] = str(rule, "replacementRequestBody");
+      }
+      net_rules.push_back(std::move(out_rule));
+    }
+    auto net_override_file = store.filename("native-control/network-overrides.json");
+    const char* wire_proto = (net_proto == "v8trace/network-override/3" || has_v3_features) ? "v8trace/network-override/3" : "v8trace/network-override/2";
+    store.json("native-control/network-overrides.json", {{"protocol", wire_proto}, {"rules", std::move(net_rules)}});
+    grant_lpac_readonly(net_override_file);
+    args.push_back("--v8-trace-network-overrides=" + utf8(net_override_file));
+  }
+  if (o.contains("maxTrackedObjects") && safe_uint(o["maxTrackedObjects"], true)) {
+    args.push_back("--v8-trace-max-tracked-objects=" + text(o.at("maxTrackedObjects")));
+  }
+  const bool high_volume = enabled(o,"httpRootTrace") || enabled(o,"opcode") || !details(o).empty() || enabled(o,"vmpProbe") || enabled(o,"hooks") || enabled(o,"wasmModules") || enabled(o,"domTrace") || enabled(o,"cryptoTrace") || state_selected(o);
   const bool native_flush_timeout = str(o, "transport") == "native" && !categories.empty()
       && str(identity, "nativeFlushTimeoutProtocol") == "v8trace/native-flush-timeout/1";
   if (native_flush_timeout) {
@@ -644,12 +1292,30 @@ Json launch_config(const Json& o, Store& store) {
       control_config["traceExportProtocol"] = export_protocol;
       control_config["maxTraceFileBytes"] = std::to_string(o.at("maxBytes").get<uint64_t>());
     }
+    if (native_triggers) {
+      control_config["nativeTriggerProtocol"] = "v8trace/trigger/2";
+      if (has_start_trigger) control_config["startTrigger"] = o.at("startTrigger");
+      if (has_stop_trigger) control_config["stopTrigger"] = o.contains("stopTrigger") && o["stopTrigger"].is_object() ? o.at("stopTrigger") : o.at("trigger");
+      args.push_back("--v8-trace-native-triggers");
+    }
     store.json("native-control/config.json", control_config);
     args.push_back("--v8-trace-recording-control=" + utf8(control_file));
     if (enabled(o, "hooks")) args.push_back("--v8-trace-env-hooks");
   }
   std::string flags; for (auto [name, flag] : std::vector<std::pair<std::string, std::string>>{{"opcode", "--trace-opcode"}, {"jsCallDetail", "--trace-jscall-detail"}, {"nativeDetail", "--trace-native-detail"}, {"wasm", "--trace-wasm-detail"}}) if (enabled(o, name)) { if (!flags.empty()) flags += ' '; flags += flag; }
-  if (enabled(o, "interpretOnly")) flags += " --no-sparkplug --no-maglev --no-turbofan --no-enable-lazy-source-positions";
+  const bool detail_or_opcode = enabled(o, "opcode") || enabled(o, "jsCallDetail") || enabled(o, "nativeDetail");
+  const bool selective_jit_req = o.contains("selectiveJit") && o["selectiveJit"].is_boolean() && o["selectiveJit"].get<bool>();
+  const bool selective_jit_on = selective_jit_req && !enabled(o, "interpretOnly") && detail_or_opcode &&
+      str(identity, "selectiveJitProtocol") == "v8trace/selective-jit/1";
+  if (enabled(o, "interpretOnly")) {
+    flags += " --no-sparkplug --no-maglev --no-turbofan --no-enable-lazy-source-positions";
+  } else if (selective_jit_on) {
+    if (!flags.empty()) flags += ' ';
+    flags += "--trace-selective-jit";
+  } else if (detail_or_opcode) {
+    if (!flags.empty()) flags += ' ';
+    flags += "--no-sparkplug --no-maglev --no-turbofan";
+  }
   if (enabled(o, "httpRootTrace") && field(field(o, "causalityBackend"), "nativeCollector", false) == true) { if (!flags.empty()) flags += ' '; flags += "--trace-causality"; }
   if (enabled(o, "wasmModules")) flags += " --trace-wasm-modules";
   if (enabled(o, "vmpProbe")) {
@@ -658,6 +1324,13 @@ Json launch_config(const Json& o, Store& store) {
     for (auto [key, flag] : std::vector<std::pair<std::string, std::string>>{{"vmpDepth","depth"},{"vmpNodes","nodes"},{"vmpProperties","properties"},{"vmpTypedArrayBytes","typed-bytes"},{"vmpMaxActive","max-active"}}) flags += " --trace-vmp-" + flag + '=' + text(o.at(key));
   }
   if (enabled(field(o, "detailFilter"), "active")) { if (!flags.empty()) flags += ' '; flags += "--trace-detail-filter=" + str(o["detailFilter"], "token"); }
+  if (enabled(o, "opcode") && str(field(o, "opcodeBackend"), "opcodeFilterProtocol") == "v8trace/opcode-filter/1") {
+    if (enabled(field(o, "opcodeFilter"), "active")) {
+      flags += " --trace-opcode-filter=" + str(o["opcodeFilter"], "token");
+    } else if (enabled(field(o, "detailFilter"), "active")) {
+      flags += " --trace-opcode-filter=" + str(o["detailFilter"], "token");
+    }
+  }
   if (enabled(o, "jsCallDetail") && !enabled(o, "jsCallValues")) flags += " --no-trace-jscall-values";
   if (enabled(o, "closureBindings")) {
     flags += " --trace-jscall-closure";
@@ -677,7 +1350,7 @@ Json launch_config(const Json& o, Store& store) {
   if (enabled(o, "objectSnapshots")) for (auto [key, flag] : std::vector<std::pair<std::string, std::string>>{{"objectDepth", "depth"}, {"objectNodes", "nodes"}, {"objectProperties", "properties"}}) args.push_back("--v8-trace-object-" + flag + '=' + text(o.at(key)));
   if (enabled(o, "netLog") && !controlled) { args.push_back("--log-net-log=" + utf8(store.filename("native-output/netlog.json"))); args.push_back("--net-log-capture-mode=Everything"); args.push_back("--net-log-duration=" + text(o.at("durationSeconds"))); }
   args.push_back(controlled ? "about:blank" : str(o, "url"));
-  Json launch{{"args", args}, {"config", config}, {"tracing", !categories.empty()}, {"controlled", controlled}, {"httpDrain", http_drain}, {"startupTraceHandoff", startup_handoff}, {"pointerInjection", enabled(o, "pointerInjection")}, {"gpuInProcess", enabled(o, "gpuInProcess")}, {"gpuSoftwareComposite", gpu_software_composite}, {"gpuSoftwareCompositeForced", gpu_software_forced}, {"pointerClickX", o.value("pointerClickX", 0.5)}, {"pointerClickY", o.value("pointerClickY", 0.5)}, {"pointerClickDelayMs", o.value("pointerClickDelayMs", 4000ULL)}, {"pointerScreenshotIntervalMs", o.value("pointerScreenshotIntervalMs", 3000ULL)}, {"pointerClickAttempts", o.value("pointerClickAttempts", uint64_t(1))}, {"pointerClickIntervalMs", o.value("pointerClickIntervalMs", uint64_t(6000))}, {"pointerClickAuto", str(o, "pointerClickAuto")}, {"pointerInterstitialReload", enabled(o, "pointerInterstitialReload")}, {"pointerReleaseGraceSeconds", o.value("pointerReleaseGraceSeconds", uint64_t(60))}, {"profileSeed", profile_seed}};
+  Json launch{{"args", args}, {"config", config}, {"tracing", !categories.empty()}, {"controlled", controlled}, {"httpDrain", http_drain}, {"startupTraceHandoff", startup_handoff}, {"pointerInjection", enabled(o, "pointerInjection")}, {"pointerHumanTrajectory", field(o, "pointerHumanTrajectory", true) == true}, {"pointerHoldMs", o.value("pointerHoldMs", uint64_t(0))}, {"gpuInProcess", enabled(o, "gpuInProcess")}, {"gpuSoftwareComposite", gpu_software_composite}, {"gpuSoftwareCompositeForced", gpu_software_forced}, {"pointerClickX", o.value("pointerClickX", 0.5)}, {"pointerClickY", o.value("pointerClickY", 0.5)}, {"pointerClickDelayMs", o.value("pointerClickDelayMs", 4000ULL)}, {"pointerScreenshotIntervalMs", o.value("pointerScreenshotIntervalMs", 3000ULL)}, {"pointerClickAttempts", o.value("pointerClickAttempts", uint64_t(1))}, {"pointerClickIntervalMs", o.value("pointerClickIntervalMs", uint64_t(6000))}, {"pointerClickAuto", str(o, "pointerClickAuto")}, {"pointerInterstitialReload", enabled(o, "pointerInterstitialReload")}, {"pointerReleaseGraceSeconds", o.value("pointerReleaseGraceSeconds", uint64_t(60))}, {"profileSeed", profile_seed}};
   if (o.contains("pointerClickClientX")) { launch["pointerClickClientX"] = o.at("pointerClickClientX"); launch["pointerClickClientY"] = o.at("pointerClickClientY"); }
   return launch;
 }

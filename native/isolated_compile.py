@@ -87,6 +87,7 @@ def run_build(supervisor, checkout, output, evidence, command, inputs, required_
     inputs = list(inputs)
     defaults = dict(build_defaults or {})
     recovered = []
+    oom_throttle_count = 0
     while True:
         try:
             return supervisor.run_build(checkout, output, evidence, command, inputs, required_outputs, build_defaults=defaults)
@@ -95,9 +96,19 @@ def run_build(supervisor, checkout, output, evidence, command, inputs, required_
             if not receipt_file.is_file():
                 raise
             previous = json.loads(receipt_file.read_text('utf-8'))
+            log_text = Path(previous['log']).read_text('utf-8', errors='replace')
             try:
-                edge = extract_edge(Path(previous['log']).read_text('utf-8'))
+                edge = extract_edge(log_text)
             except ValueError:
+                is_oom = ('LLVM ERROR: out of memory' in log_text or '(0x5AF)' in log_text)
+                if is_oom and oom_throttle_count < 3 and '-j' in command:
+                    j_idx = command.index('-j') + 1
+                    if j_idx < len(command) and int(command[j_idx]) > 1:
+                        next_jobs = max(1, int(command[j_idx]) // 2)
+                        command[j_idx] = str(next_jobs)
+                        oom_throttle_count += 1
+                        defaults.update(ninjaJobs=next_jobs, parallelismReducedAfterAllocationFailure=True)
+                        continue
                 raise original_error
             if len(recovered) >= 3 or edge['target'] in [row['target'] for row in recovered]:
                 raise RuntimeError('Isolated CXX recovery boundary reached; original evidence preserved')
@@ -134,8 +145,9 @@ def run_build(supervisor, checkout, output, evidence, command, inputs, required_
             defaults['isolatedTranslationUnits'] = list(recovered)
             if '-j' in command:
                 index = command.index('-j') + 1
-                if int(command[index]) > 1:
-                    command[index] = '1'
-                    defaults.update(ninjaJobs=1, parallelismReducedAfterAllocationFailure=True)
+                if index < len(command) and int(command[index]) > 1:
+                    next_jobs = max(1, int(command[index]) // 2)
+                    command[index] = str(next_jobs)
+                    defaults.update(ninjaJobs=next_jobs, parallelismReducedAfterAllocationFailure=True)
             supervisor.atomic_json(folder / 'recovery.json', dict(conclusion='PASS', **row,
                 unrelatedCommandEntriesRetained=True, dependencyJournalAppendOnly=True))

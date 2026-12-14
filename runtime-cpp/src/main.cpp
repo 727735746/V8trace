@@ -8,6 +8,9 @@
 #include "v8trace/causality.h"
 #include "v8trace/causal_queries.h"
 #include "v8trace/share.h"
+#include "v8trace/pftrace_reader.h"
+#include "v8trace/arsenal.h"
+#include "v8trace/taint.h"
 #include <csignal>
 #include <fstream>
 #include <iostream>
@@ -62,10 +65,17 @@ int worker(const fs::path& assets) {
   send_identity({{"type", "ready"}, {"protocol", 1}, {"runtime", "cpp"}, {"runtimeVersion", V8TRACE_VERSION}, {"backend", "dual-mode"}, {"transports", Json::array({"native", "cdp"})}, {"presets", presets(assets)}, {"casePromptTemplates", choices}, {"detailFilterKinds", native_kinds()}, {"studioProtocol", "v8trace/studio/1"}, {"sharingCopyProtocol", "v8trace/sharing-copy/1"}, {"supportedOptions", supported_options()}, {"recordingControl", {{"protocol", "v8trace/recording/1"}, {"transports", Json::array({"native", "cdp"})}}}, {"tcp", {{"protocol", "v8trace/tcp/1"}, {"compression", "zstd"}, {"resume", true}, {"phase", "host-sealed-chunks-and-finalized-capture"}}}});
   std::string line;
   while (std::getline(std::cin, line)) {
+    if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+        static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) {
+      line.erase(0, 3);
+    }
+    if (line.find_first_not_of(" \r\n\t") == std::string::npos) continue;
     Json id; std::string command;
     try {
       if (line.size() > 4194304) throw std::runtime_error("GUI command exceeds 4 MiB"); auto message = parse(line); id = field(message, "id"); if (!id.is_string() || text(id).empty() || text(id).size() > 64) throw std::runtime_error("Command ID required"); command = str(message, "command");
       if (command.starts_with("causality-") && command != "causality-close") require_professional("HTTP-root causal analysis");
+      if (command == "arsenal-vmp-analyze") require_professional("JSVMP multi-dispatcher/IR analysis");
+      if (command == "arsenal-taint-slice") require_professional("Backward taint / VMP dataflow slicing");
       if (command == "stop" || command == "shutdown") { cancel = true; send({{"type", "stopping"}, {"id", id}, {"active", active.load()}}); if (command == "shutdown") break; continue; }
       if (command == "case-prompt") { auto result = render_prompt(assets, message); result["type"] = "case-prompt"; result["id"] = id; send(result); continue; }
       if (command == "pause-recording" || command == "resume-recording") { if (!active || !recording) throw std::runtime_error("No controllable capture is active"); recording->request(command == "pause-recording", text(id)); auto status = recording->status(); status.update({{"type", "recording-pending"}, {"id", id}}); send(status); continue; }
@@ -73,12 +83,92 @@ int worker(const fs::path& assets) {
       if (command == "config-preview") { auto result=configuration_preview(field(message,"current",Json::object()),field(message,"incoming",Json::object()),str(message,"mode","replace")); result["structuralPreflight"]=preflight_capture(result.at("document"),assets,false);result.update({{"type","config-preview"},{"id",id}});send(result); }
       else if (command == "viewer-close") { viewer.reset();send({{"type","viewer-closed"},{"id",id}}); }
       else if (command == "causality-close") { causal.reset();causal_viewer.reset();send({{"type","causality-closed"},{"id",id}}); }
-      else if (command == "preflight" || command == "events" || command == "share-preview" || command == "share-copy" || command.starts_with("viewer-") || command.starts_with("causality-")) {
+      else if (command == "preflight" || command == "events" || command == "share-preview" || command == "share-copy" || command.starts_with("viewer-") || command.starts_with("causality-") || command.starts_with("arsenal-")) {
         auto request=message;cancel=false;active=true;
         task=std::thread([&,request,id,command]{
           try {
             Json result;
-            if(command.starts_with("causality-")) {
+            if (command.starts_with("arsenal-")) {
+              auto options = field(request, "options", Json::object());
+              if (command == "arsenal-deobfuscate") {
+                result = deobfuscate_capture(path(str(request, "capture")), options, &cancel);
+              } else if (command == "arsenal-diff-env") {
+                if (request.contains("target") && !str(request, "target").empty()) options["targetCapture"] = request.at("target");
+                result = diff_environment(path(str(request, "capture")), options, &cancel);
+              } else if (command == "arsenal-diff-captures") {
+                result = diff_captures(path(str(request, "left")), path(str(request, "right")), options, &cancel);
+              } else if (command == "arsenal-export-replay") {
+                result = export_http_replay(path(str(request, "capture")), options, &cancel);
+              } else if (command == "arsenal-slice-root") {
+                result = slice_http_root(path(str(request, "capture")), options, &cancel);
+              } else if (command == "arsenal-fingerprint-radar") {
+                result = fingerprint_radar(path(str(request, "capture")), options, &cancel);
+              } else if (command == "arsenal-export-report") {
+                if (request.contains("other") && !str(request, "other").empty()) options["otherCapture"] = request.at("other");
+                result = export_html_report(path(str(request, "capture")), options, &cancel);
+              } else if (command == "arsenal-search-scripts") {
+                result = search_capture_scripts(path(str(request, "capture")), options, &cancel);
+              } else if (command == "arsenal-extract-crypto") {
+                result = extract_crypto_vectors(path(str(request, "capture")), options, &cancel);
+              } else if (command == "arsenal-triage") {
+                result = triage_capture(path(str(request, "capture")), options, &cancel);
+              } else if (command == "arsenal-stealth-selfcheck") {
+                result = run_stealth_selfcheck(options, assets, &cancel);
+              } else if (command == "arsenal-decode-payload") {
+                if (request.contains("capture") && !str(request, "capture").empty() && !options.contains("capture")) options["capture"] = request.at("capture");
+                result = decode_binary_payload(options, &cancel);
+              } else if (command == "arsenal-export-env-bundle") {
+                result = export_env_bundle(path(str(request, "capture")), options, &cancel);
+              } else if (command == "arsenal-verify-purecalc") {
+                result = verify_purecalc(path(str(request, "capture")), options, &cancel);
+              } else if (command == "arsenal-verify-replay") {
+                const auto left_cap = path(str(request, "capture"));
+                const auto right_cap = path(str(request, "other"));
+                const auto url_f = str(options, "url");
+                const int64_t expected_status = options.contains("expectedStatus") && options["expectedStatus"].is_number_integer() ? options["expectedStatus"].get<int64_t>() : 0;
+                Json diff_opts = Json::object();
+                if (!url_f.empty()) diff_opts["url"] = url_f;
+                auto diff_res = diff_captures(left_cap, right_cap, diff_opts, &cancel);
+                auto other_radar = fingerprint_radar(right_cap, Json::object(), &cancel);
+                bool status_parity = true, expected_ok = true;
+                uint64_t diff_endpoints = 0;
+                for (const auto& d : field(diff_res, "httpDiffs", Json::array())) {
+                  ++diff_endpoints;
+                  const int64_t ls = field(d, "leftStatus", 0).get<int64_t>();
+                  const int64_t rs = field(d, "rightStatus", 0).get<int64_t>();
+                  if (ls != rs) status_parity = false;
+                  if (expected_status > 0 && rs != expected_status) expected_ok = false;
+                }
+                const bool right_no_exc = !diff_res.contains("rightExceptions")
+                    || (diff_res["rightExceptions"].is_array() ? diff_res["rightExceptions"].empty()
+                        : (diff_res["rightExceptions"].is_number() && diff_res["rightExceptions"].get<uint64_t>() == 0));
+                result = {
+                    {"protocol", "v8trace/verify-replay/1"},
+                    {"baselineCapture", utf8(left_cap)},
+                    {"replayCapture", utf8(right_cap)},
+                    {"urlFilter", url_f},
+                    {"expectedStatus", expected_status > 0 ? Json(expected_status) : Json(nullptr)},
+                    {"statusParity", status_parity},
+                    {"expectedStatusMatched", expected_ok},
+                    {"replayVerified", status_parity && expected_ok && right_no_exc},
+                    {"httpDiffCount", diff_endpoints},
+                    {"httpDiffs", field(diff_res, "httpDiffs", Json::array())},
+                    {"envMissingCount", field(diff_res, "envMissingCount", 0)},
+                    {"envFirstDivergence", field(diff_res, "envFirstDivergence")},
+                    {"replayAntiBotFamilies", field(other_radar, "detectedAntiBotFamilies", Json::array())},
+                };
+              } else if (command == "arsenal-vmp-analyze") {
+                result = analyze_vmp(path(str(request, "capture")), options, &cancel);
+              } else if (command == "arsenal-taint-slice") {
+                result = analyze_backward_taint(path(str(request, "capture")), options, &cancel);
+              } else if (command == "arsenal-convert-pftrace") {
+                const uint64_t max_bytes = field(options, "maxBytes", 2147483648ULL).get<uint64_t>();
+                result = convert_pftrace_native(path(str(request, "input")), path(str(request, "output")), max_bytes, &cancel);
+              } else {
+                throw std::runtime_error("Unknown arsenal command: " + command);
+              }
+            }
+            else if(command.starts_with("causality-")) {
               if(command=="causality-index") {
                 causal.reset();causal_viewer.reset();causal=std::make_unique<CausalityEngine>(path(str(request,"capture")),fs::temp_directory_path(),[&](const Json& item){auto progress=item;progress.update({{"id",id},{"type","causality-progress"}});send(progress);},&cancel);result=causal->stats();
               } else {
@@ -146,7 +236,7 @@ int worker(const fs::path& assets) {
         });
       }
       else throw std::runtime_error("Unknown GUI command: " + command);
-    } catch (const std::exception& e) { send({{"type", command == "case-prompt" ? "case-prompt-error" : (command == "pause-recording" || command == "resume-recording") ? "recording-control-error" : (command == "config-preview" || command == "preflight" || command.starts_with("viewer-") || command.starts_with("causality-")) ? "studio-error" : "error"}, {"id", id}, {"error", sanitize_utf8(e.what())}}); }
+    } catch (const std::exception& e) { send({{"type", command == "case-prompt" ? "case-prompt-error" : (command == "pause-recording" || command == "resume-recording") ? "recording-control-error" : (command == "config-preview" || command == "preflight" || command.starts_with("viewer-") || command.starts_with("causality-") || command.starts_with("arsenal-")) ? "studio-error" : "error"}, {"id", id}, {"error", sanitize_utf8(e.what())}}); }
   }
   cancel = true; join(); return 0;
 }
@@ -180,14 +270,170 @@ int runtime_main(int argc, char** argv) {
     // of aborting with "Chunk spool must be a new separate directory".
     const bool import_spool_ignored = command == "import" && field(options, "chunkSpool", false) == true;
     if (import_spool_ignored) { options["chunkSpool"] = false; options.erase("streamSpoolPath"); }
-    auto o = validate_options(options, assets, false); auto source = fs::canonical(path(str(flags, "trace"))); if(!fs::is_regular_file(source))throw std::runtime_error("Import trace must be a regular file"); auto output = path(str(o, "output")); fs::create_directories(output.parent_path()); Store store(output, o); auto raw = store.filename("native-output/trace.json"); fs::copy_file(source, raw);
+    auto o = validate_options(options, assets, false); auto source = fs::canonical(path(str(flags, "trace"))); if(!fs::is_regular_file(source))throw std::runtime_error("Import trace must be a regular file"); auto output = path(str(o, "output")); fs::create_directories(output.parent_path()); Store store(output, o); auto raw = store.filename("native-output/trace.json");
+    Json pftrace_receipt = nullptr;
+    if (lower(utf8(source.extension())) == ".pftrace") {
+      pftrace_receipt = convert_pftrace_native(source, raw, o.at("maxBytes").get<uint64_t>(), &interrupted);
+      store.json("native-pftrace-decode.json", pftrace_receipt);
+    } else {
+      fs::copy_file(source, raw);
+    }
     store.json("capture-options.json", {{"schemaVersion",1},{"protocol","v8trace/capture-options/1"},{"options",o},{"importSpoolIgnored",import_spool_ignored},{"importSpoolPolicy","import rebuilds events from the native trace and never duplicates the capture chunk spool"}});
-    const char* progress_env = std::getenv("V8TRACE_DECODE_PROGRESS"); const bool progress_enabled = progress_env != nullptr && *progress_env != '\0' && std::string(progress_env) != "0"; auto decode_progress = [progress_enabled](uint64_t decoded_events, uint64_t consumed_bytes, uint64_t elapsed_ms) { if (progress_enabled) { std::cerr << "{\"type\":\"decode-progress\",\"events\":" << decoded_events << ",\"bytes\":" << consumed_bytes << ",\"elapsedMs\":" << elapsed_ms << "}\n"; } }; Trace trace(raw, "traceEvents", detail_decode_budget_bytes(o), o.value("decodeTimeout", 0ULL), decode_progress, o.value("maxDetailEvents", 0ULL), &interrupted); if (!trace.has_array) throw std::runtime_error("Trace has no traceEvents"); auto stats = diagnostics(trace.properties);
+    std::string progress_env_str;
+#ifdef _WIN32
+    char* progress_buf = nullptr;
+    size_t progress_len = 0;
+    if (_dupenv_s(&progress_buf, &progress_len, "V8TRACE_DECODE_PROGRESS") == 0 && progress_buf) {
+      progress_env_str = progress_buf;
+      std::free(progress_buf);
+    }
+#else
+    if (const char* progress_env = std::getenv("V8TRACE_DECODE_PROGRESS")) progress_env_str = progress_env;
+#endif
+    const bool progress_enabled = !progress_env_str.empty() && progress_env_str != "0"; auto decode_progress = [progress_enabled](uint64_t decoded_events, uint64_t consumed_bytes, uint64_t elapsed_ms) { if (progress_enabled) { std::cerr << "{\"type\":\"decode-progress\",\"events\":" << decoded_events << ",\"bytes\":" << consumed_bytes << ",\"elapsedMs\":" << elapsed_ms << "}\n"; } }; Trace trace(raw, "traceEvents", detail_decode_budget_bytes(o), o.value("decodeTimeout", 0ULL), decode_progress, o.value("maxDetailEvents", 0ULL), &interrupted); if (!trace.has_array) throw std::runtime_error("Trace has no traceEvents"); auto stats = diagnostics(trace.properties);
     if (field(stats, "finalFlushSucceeded") != true) store.gap("native-trace-flush-not-verified", stats);
     for (auto& loss : stats.at("losses")) store.gap("native-trace-data-loss", loss);
     record_global_counters(store, stats, o);
-    store.json("native-decoder.json", {{"runtime", "cpp"}, {"eventCount", trace.event_count}, {"ordering", trace.sort_statistics}, {"streaming", true}, {"externalSortMemoryBytes", 67108864}, {"sortRunBytes", 67108864}, {"mergeFanIn", 16}, {"rawLinePassthrough", true}});
+    store.json("native-decoder.json", {{"runtime", "cpp"}, {"eventCount", trace.event_count}, {"ordering", trace.sort_statistics}, {"streaming", true}, {"externalSortMemoryBytes", 67108864}, {"sortRunBytes", 67108864}, {"mergeFanIn", 32}, {"rawLinePassthrough", true}});
     import_trace(trace, store, o); if (o.at("correlations") == true) correlate(store); auto summary = store.finalize({{"backend", "chromium-native"}, {"transport", "native"}, {"runtime", "cpp"}, {"captureConclusion", "imported"}, {"sourceTraceSha256", file_sha256(raw)}, {"selectedCategories", o.at("categories")}, {"importSpoolIgnored", import_spool_ignored}}); send(summary); summary_line(summary); return 0;
+  }
+  if (command == "convert-pftrace") {
+    uint64_t max_bytes = flags.contains("maxBytes") ? decimal(str(flags, "maxBytes")) : 2147483648ULL;
+    send(convert_pftrace_native(path(str(flags, "input")), path(str(flags, "output")), max_bytes, &interrupted));
+    return 0;
+  }
+  if (command == "deobfuscate") {
+    Json options = Json::object();
+    for (auto key : {"script", "scriptId", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
+    send(deobfuscate_capture(path(str(flags, "capture")), options, &interrupted));
+    return 0;
+  }
+  if (command == "diff-env") {
+    Json options = Json::object();
+    if (flags.contains("target")) options["targetCapture"] = flags.at("target");
+    for (auto key : {"script", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
+    if (flags.contains("limit")) options["limit"] = decimal(str(flags, "limit"));
+    send(diff_environment(path(str(flags, "baseline")), options, &interrupted));
+    return 0;
+  }
+  if (command == "diff-captures") {
+    Json options = Json::object();
+    for (auto key : {"url", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
+    send(diff_captures(path(str(flags, "left")), path(str(flags, "right")), options, &interrupted));
+    return 0;
+  }
+  if (command == "export-replay") {
+    Json options = Json::object();
+    for (auto key : {"requestId", "url", "format", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
+    if (flags.contains("client")) options["pythonClient"] = flags.at("client");
+    if (flags.contains("limit")) options["limit"] = decimal(str(flags, "limit"));
+    send(export_http_replay(path(str(flags, "capture")), options, &interrupted));
+    return 0;
+  }
+  if (command == "slice-root") {
+    Json options = Json::object();
+    for (auto key : {"rootId", "url", "requestId", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
+    send(slice_http_root(path(str(flags, "capture")), options, &interrupted));
+    return 0;
+  }
+  if (command == "fingerprint-radar") {
+    Json options = Json::object();
+    for (auto key : {"script", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
+    if (flags.contains("limit")) options["limit"] = decimal(str(flags, "limit"));
+    send(fingerprint_radar(path(str(flags, "capture")), options, &interrupted));
+    return 0;
+  }
+  if (command == "export-report") {
+    Json options = Json::object();
+    if (flags.contains("other")) options["otherCapture"] = flags.at("other");
+    for (auto key : {"script", "url", "sinkValue", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
+    send(export_html_report(path(str(flags, "capture")), options, &interrupted));
+    return 0;
+  }
+  if (command == "search-scripts") {
+    Json options = Json::object();
+    for (auto key : {"pattern", "script", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
+    for (auto key : {"regex", "caseSensitive"}) {
+      if (flags.contains(key)) { auto v = lower(str(flags, key)); options[key] = (v == "1" || v == "true" || v == "yes"); }
+    }
+    for (auto key : {"maxMatches", "maxMatchesPerScript"}) if (flags.contains(key)) options[key] = decimal(str(flags, key));
+    send(search_capture_scripts(path(str(flags, "capture")), options, &interrupted));
+    return 0;
+  }
+  if (command == "extract-crypto") {
+    Json options = Json::object();
+    for (auto key : {"script", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
+    if (flags.contains("limit")) options["limit"] = decimal(str(flags, "limit"));
+    send(extract_crypto_vectors(path(str(flags, "capture")), options, &interrupted));
+    return 0;
+  }
+  if (command == "triage") {
+    Json options = Json::object();
+    if (flags.contains("output")) options["output"] = flags.at("output");
+    send(triage_capture(path(str(flags, "capture")), options, &interrupted));
+    return 0;
+  }
+  if (command == "stealth-selfcheck") {
+    Json options = Json::object();
+    for (auto key : {"chromePath", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
+    for (auto key : {"headless", "keepCapture"}) {
+      if (flags.contains(key)) { auto v = lower(str(flags, key)); options[key] = (v == "1" || v == "true" || v == "yes"); }
+    }
+    send(run_stealth_selfcheck(options, assets, &interrupted));
+    return 0;
+  }
+  if (command == "decode-payload") {
+    Json options = Json::object();
+    for (auto key : {"capture", "requestId", "url", "bodyKind", "format", "base64", "hex", "output"}) {
+      if (flags.contains(key)) options[key] = flags.at(key);
+    }
+    send(decode_binary_payload(options, &interrupted));
+    return 0;
+  }
+  if (command == "export-env-bundle") {
+    Json options = Json::object();
+    for (auto key : {"script", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
+    if (flags.contains("limit")) options["limit"] = decimal(str(flags, "limit"));
+    send(export_env_bundle(path(str(flags, "capture")), options, &interrupted));
+    return 0;
+  }
+  if (command == "verify-purecalc") {
+    Json options = Json::object();
+    for (auto key : {"scriptFile", "code", "language", "engine", "enginePath", "functionName", "url", "sinkHeader", "sinkQueryParam", "sinkBodyField", "sinkCookie", "output"}) {
+      if (flags.contains(key)) options[key] = flags.at(key);
+    }
+    if (flags.contains("maxSamples")) options["maxSamples"] = decimal(str(flags, "maxSamples"));
+    if (flags.contains("timeoutMs")) options["timeoutMs"] = decimal(str(flags, "timeoutMs"));
+    if (flags.contains("samples")) options["samples"] = parse(str(flags, "samples"));
+    send(verify_purecalc(path(str(flags, "capture")), options, &interrupted));
+    return 0;
+  }
+  if (command == "vmp-analyze") {
+    require_professional("JSVMP multi-dispatcher/IR analysis");
+    Json options = Json::object();
+    for (auto key : {"script", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
+    if (flags.contains("maxIrSteps")) options["maxIrSteps"] = decimal(str(flags, "maxIrSteps"));
+    if (flags.contains("maxRecords")) options["maxRecords"] = decimal(str(flags, "maxRecords"));
+    send(analyze_vmp(path(str(flags, "input")), options, &interrupted));
+    return 0;
+  }
+  if (command == "taint-slice") {
+    require_professional("Backward taint / VMP dataflow slicing");
+    Json options = Json::object();
+    for (auto key : {"script", "compareCapture", "sinkKind", "sinkUrl", "sinkRequestId", "sinkHeader", "sinkValue", "sinkFunction", "sinkCallId", "sinkSlot", "vmpProbeFile", "emitCode", "output"}) {
+      if (flags.contains(key)) options[key] = flags.at(key);
+    }
+    for (auto key : {"sinkSeq", "sinkOffset", "sinkByteOffset", "sinkByteLength", "maxSliceSteps", "maxRecords"}) {
+      if (flags.contains(key)) options[key] = decimal(str(flags, key));
+    }
+    for (auto key : {"taintIndexOnLookup", "taintControlOnBranch", "maskVmpDispatcher"}) {
+      if (flags.contains(key)) {
+        auto v = lower(str(flags, key));
+        options[key] = (v == "1" || v == "true" || v == "yes");
+      }
+    }
+    send(analyze_backward_taint(path(str(flags, "input")), options, &interrupted));
+    return 0;
   }
   if (command == "inspect") { send(inspect_capture(path(str(flags, "capture")))); return 0; }
   if (command == "share-preview" || command == "share-copy") { auto settings=load_json(path(str(flags,"settings")),65536);auto source=path(str(flags,"source"));send(command=="share-preview"?preview_share_copy(source,settings,{},&interrupted):create_share_copy(source,path(str(flags,"output")),settings,str(flags,"binding"),{},&interrupted));return 0; }
@@ -204,6 +450,23 @@ int runtime_main(int argc, char** argv) {
     "v8trace-runtime config-preview --current FILE --incoming FILE --mode merge|replace [--output NEW_JSON]\n"
     "v8trace-runtime query --capture DIR [--script URL_OR_ID] [--function NAME_OR_ID] [--request ID] [--window ID] [--after ID] [--limit 100]\n"
     "v8trace-runtime vmp-discover --trace FILE --output NEW_DIR [--site CANDIDATE_SHA256]\n"
+    "v8trace-runtime vmp-analyze --input DIR_OR_TRACE [--script URL] [--maxIrSteps 500] [--output NEW_JSON]\n"
+    "v8trace-runtime taint-slice --input DIR_OR_TRACE [--compareCapture DIR] [--sinkKind auto|http|crypto|jscall|opcode|wasm|value] [--sinkValue VAL] [--sinkHeader NAME] [--sinkUrl SUBSTR] [--emitCode both|js|python|none] [--vmpProbeFile FILE] [--output NEW_JSON]\n"
+    "v8trace-runtime convert-pftrace --input FILE.pftrace --output NEW_JSON [--maxBytes N]\n"
+    "v8trace-runtime deobfuscate --capture DIR [--script URL_OR_ID] [--output NEW_JS]\n"
+    "v8trace-runtime diff-env --baseline DIR [--target DIR] [--script URL] [--output NEW_JS]\n"
+    "v8trace-runtime diff-captures --left DIR --right DIR [--url SUBSTR] [--output NEW_JSON]\n"
+    "v8trace-runtime export-replay --capture DIR [--requestId ID] [--url SUBSTR] [--format har|python|both] [--client chrome_tls|curl_cffi|requests] [--output NEW_FILE]\n"
+    "v8trace-runtime slice-root --capture DIR [--rootId ID] [--url SUBSTR] [--requestId ID] [--output NEW_JSON]\n"
+    "v8trace-runtime fingerprint-radar --capture DIR [--script URL] [--output NEW_JSON]\n"
+    "v8trace-runtime export-report --capture DIR [--other DIR] [--script URL] [--url SUBSTR] [--sinkValue VAL] [--output NEW_HTML]\n"
+    "v8trace-runtime search-scripts --capture DIR --pattern STR [--regex 1] [--caseSensitive 1] [--script SUBSTR] [--maxMatches 200] [--output NEW_JSON]\n"
+    "v8trace-runtime extract-crypto --capture DIR [--script URL] [--limit 500] [--output NEW_JSON]\n"
+    "v8trace-runtime triage --capture DIR [--output NEW_JSON]\n"
+    "v8trace-runtime stealth-selfcheck --chromePath CHROME_EXE [--headless 1] [--keepCapture 0] [--output NEW_JSON]\n"
+    "v8trace-runtime decode-payload [--capture DIR --url SUBSTR|--requestId ID --bodyKind auto|post|response | --base64 B64 | --hex HEX] [--format auto|protobuf|grpc|msgpack|cbor]\n"
+    "v8trace-runtime export-env-bundle --capture DIR [--script URL] [--limit 100000] [--output NEW_JSON]\n"
+    "v8trace-runtime verify-purecalc --capture DIR --scriptFile FILE [--engine auto|python|node|d8] [--url SUBSTR] [--sinkHeader HDR|--sinkQueryParam KEY|--sinkBodyField KEY] [--output NEW_JSON]\n"
     "v8trace-runtime vmp-spec --source FILE --url SCRIPT_URL --output NEW_JSON\n"
     "v8trace-runtime import --config FILE --trace FILE --output DIR\n"
     "v8trace-runtime inspect|export --capture DIR [--output DIR]\n"

@@ -26,6 +26,14 @@ void RecordingControl::confirm(const Request& request) {
   if (!pending_ || pending_->generation != request.generation || pending_->id != request.id || pending_->paused != request.paused || finished_) throw std::runtime_error("Stale recording acknowledgment");
   paused_ = request.paused; last_id_ = request.id; pending_.reset();
 }
+void RecordingControl::adopt_paused(bool paused, std::string id) {
+  std::lock_guard lock(mutex_);
+  if (finished_) return;
+  paused_ = paused;
+  if (!id.empty()) last_id_ = std::move(id);
+  ++generation_;
+  pending_.reset();
+}
 void RecordingControl::finish(bool failed) { std::lock_guard lock(mutex_); finished_ = true; failed_ = failed; pending_.reset(); }
 bool RecordingControl::paused() const { std::lock_guard lock(mutex_); return paused_; }
 Json RecordingControl::status() const {
@@ -56,16 +64,93 @@ Json merge_recording_traces(const std::vector<fs::path>& files, const fs::path& 
   }
   std::ofstream merged(output, std::ios::binary | std::ios::trunc);
   if (!merged) throw std::runtime_error("Merged recording trace open failed");
+  std::string out_buf;
+  out_buf.reserve(262144);
+  auto flush_buf = [&] {
+    if (out_buf.empty()) return;
+    merged.write(out_buf.data(), std::streamsize(out_buf.size()));
+    if (!merged) throw std::runtime_error("Merged recording trace write failed");
+    out_buf.clear();
+  };
   auto emit = [&](std::string_view data) {
     if (data.size() > maximum_bytes - output_bytes) throw std::runtime_error("Merged recording trace exceeds byte budget");
-    merged.write(data.data(), std::streamsize(data.size())); if (!merged) throw std::runtime_error("Merged recording trace write failed"); output_bytes += data.size();
+    output_bytes += data.size();
+    if (out_buf.size() + data.size() >= 262144) {
+      flush_buf();
+      if (data.size() >= 262144) {
+        merged.write(data.data(), std::streamsize(data.size()));
+        if (!merged) throw std::runtime_error("Merged recording trace write failed");
+        return;
+      }
+    }
+    out_buf.append(data.data(), data.size());
+  };
+  // Zero-DOM streaming object copier that validates balanced JSON object syntax and rejects top-level v8traceWindow
+  auto read_raw_event_object = [](JsonReader& reader, std::string& raw, bool& is_empty_obj) {
+    raw.clear();
+    reader.white();
+    if (reader.peek() != '{') throw std::runtime_error("Recording trace event must be an object");
+    raw.push_back(char(reader.get()));
+    int depth = 1;
+    bool in_string = false;
+    bool escape = false;
+    bool expect_top_key = true;
+    std::string cur_key;
+    bool capturing_top_key = false;
+    is_empty_obj = true;
+    while (depth > 0) {
+      int ch = reader.get();
+      if (ch == EOF) throw std::runtime_error("Truncated recording trace event object");
+      char c = char(ch);
+      raw.push_back(c);
+      if (in_string) {
+        if (escape) {
+          escape = false;
+          if (capturing_top_key && cur_key.size() < 32) cur_key.push_back(c);
+        } else if (c == '\\') {
+          escape = true;
+        } else if (c == '"') {
+          in_string = false;
+          if (capturing_top_key) {
+            capturing_top_key = false;
+            if (cur_key == "v8traceWindow") throw std::runtime_error("Input trace contains reserved recording window field");
+          }
+        } else if (capturing_top_key && cur_key.size() < 32) {
+          cur_key.push_back(c);
+        }
+        continue;
+      }
+      if (c == '"') {
+        in_string = true;
+        is_empty_obj = false;
+        if (depth == 1 && expect_top_key) {
+          capturing_top_key = true;
+          cur_key.clear();
+          expect_top_key = false;
+        }
+      } else if (c == '{' || c == '[') {
+        is_empty_obj = false;
+        ++depth;
+      } else if (c == '}' || c == ']') {
+        --depth;
+        if (depth == 0 && c != '}') throw std::runtime_error("Mismatched brace in recording trace event");
+      } else if (depth == 1 && c == ',') {
+        expect_top_key = true;
+      } else if (depth == 1 && c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+        is_empty_obj = false;
+      }
+    }
   };
   emit("{\"" + array_key + "\":[");
   Json windows = Json::array(), all_stats = Json::object(), constants;
   bool complete = true;
+  std::string raw_event;
+  raw_event.reserve(4096);
   for (size_t window = 0; window < files.size(); ++window) {
     std::ifstream input(files[window], std::ios::binary); JsonReader reader(input); reader.expect('{'); reader.white();
     Json properties = Json::object(); std::set<std::string> keys; bool found = false;
+    const std::string window_suffix = ",\"v8traceWindow\":" + std::to_string(window + 1) + "}";
+    const std::string empty_window_obj = "{\"v8traceWindow\":" + std::to_string(window + 1) + "}";
     while (reader.peek() != '}') {
       if (!keys.empty()) reader.expect(','); auto key = reader.value();
       if (!key.is_string() || !keys.insert(text(key)).second) throw std::runtime_error("Duplicate or invalid recording trace key");
@@ -73,11 +158,16 @@ Json merge_recording_traces(const std::vector<fs::path>& files, const fs::path& 
       if (text(key) == array_key) {
         found = true; reader.expect('['); reader.white(); bool first = true;
         while (reader.peek() != ']') {
-          if (!first) reader.expect(','); first = false; auto event = reader.value();
-          if (!event.is_object()) throw std::runtime_error("Recording trace event must be an object");
-          if (event.contains("v8traceWindow")) throw std::runtime_error("Input trace contains reserved recording window field");
-          event["v8traceWindow"] = window + 1;
-          if (records++) emit(","); emit(dump(event));
+          if (!first) reader.expect(','); first = false;
+          bool empty_obj = false;
+          read_raw_event_object(reader, raw_event, empty_obj);
+          if (records++) emit(",");
+          if (empty_obj) {
+            emit(empty_window_obj);
+          } else {
+            emit(std::string_view(raw_event).substr(0, raw_event.size() - 1));
+            emit(window_suffix);
+          }
           reader.white();
         }
         reader.expect(']');
@@ -98,8 +188,8 @@ Json merge_recording_traces(const std::vector<fs::path>& files, const fs::path& 
   emit("]");
   if (array_key == "traceEvents") emit(",\"metadata\":" + dump(Json{{"v8traceRecordingWindows", windows}, {"trace_processor_stats", {{"traced_final_flush_succeeded", complete ? 1 : 0}, {"recording_windows", all_stats}}}}));
   else emit(",\"constants\":" + dump(constants.is_null() ? Json::object() : constants));
-  emit("}"); merged.flush(); if (!merged) throw std::runtime_error("Merged recording trace flush failed");
-  return {{"windows", windows}, {"eventCount", records}, {"inputBytes", input_bytes}, {"outputBytes", output_bytes}, {"streaming", true}, {"originalWindowFilesRetained", true}};
+  emit("}"); flush_buf(); merged.flush(); if (!merged) throw std::runtime_error("Merged recording trace flush failed");
+  return {{"windows", windows}, {"eventCount", records}, {"inputBytes", input_bytes}, {"outputBytes", output_bytes}, {"streaming", true}, {"rawPassthrough", true}, {"originalWindowFilesRetained", true}};
 }
 
 namespace {
@@ -109,14 +199,18 @@ bool trace_tail_finalized(const fs::path& file) {
   if (ec || size == 0) return false;
   std::ifstream input(file, std::ios::binary);
   if (!input) return false;
-  constexpr uint64_t tail_window = 65536;
-  input.seekg(std::streamoff(size > tail_window ? size - tail_window : 0));
-  std::string tail((std::istreambuf_iterator<char>(input)), {});
+  constexpr uint64_t tail_window = 2ULL * 1024ULL * 1024ULL;
+  const uint64_t read_len = std::min<uint64_t>(size, tail_window);
+  input.seekg(std::streamoff(size - read_len));
+  std::string tail(static_cast<size_t>(read_len), '\0');
+  input.read(tail.data(), static_cast<std::streamsize>(read_len));
+  tail.resize(static_cast<size_t>(input.gcount()));
   const auto at = tail.find_last_not_of(" \r\n\t");
   if (at == std::string::npos || tail[at] != '}' || at == 0) return false;
   const auto prev = tail.find_last_not_of(" \r\n\t", at - 1);
   if (prev != std::string::npos && tail[prev] == ']') return true;
   return tail.find("\"metadata\"") != std::string::npos
+      || tail.find("\"trace_processor_stats\"") != std::string::npos
       || tail.find("],\"constants\"") != std::string::npos
       || tail.find("],\n\"constants\"") != std::string::npos;
 }
@@ -167,6 +261,8 @@ PointerInjectionSession::PointerInjectionSession(const Json& options, Store& sto
       auto_click_(str(options, "pointerClickAuto") == "turnstile-checkbox"),
       absolute_(options.contains("pointerClickClientX") && options.contains("pointerClickClientY")),
       interstitial_reload_enabled_(field(options, "pointerInterstitialReload", false) == true),
+      human_trajectory_(field(options, "pointerHumanTrajectory", true) == true),
+      hold_ms_(field(options, "pointerHoldMs", 0ULL).get<uint64_t>()),
       attempt_limit_(field(options, "pointerClickAttempts", 1ULL).get<uint64_t>()),
       attempt_interval_(field(options, "pointerClickIntervalMs", 6000ULL).get<uint64_t>()),
       click_delay_ms_(field(options, "pointerClickDelayMs", 4000ULL).get<uint64_t>()),
@@ -195,7 +291,8 @@ void PointerInjectionSession::note_title(const std::string& title) {
 Json PointerInjectionSession::action(std::string_view kind, int x, int y) {
   const auto at_ms = elapsed_ms();
   auto response = pointer_control(process_.id(), kind, x, y,
-      store_.filename("native-output/pointer/" + std::to_string(actions_) + "-" + std::string(kind) + ".bmp"));
+      store_.filename("native-output/pointer/" + std::to_string(actions_) + "-" + std::string(kind) + ".bmp"),
+      human_trajectory_, hold_ms_);
   response["elapsedMs"] = at_ms;
   ++actions_;
   if (field(response, "foreground") == true) foreground_ = true;
@@ -494,7 +591,7 @@ std::string PointerInjectionSession::finish(std::atomic_bool& stop, const std::f
   return stop_reason;
 }
 Json PointerInjectionSession::summary() const {
-  return {{"requested", true}, {"actions", actions_}, {"clicks", clicks_}, {"clicked", clicked_}, {"resolved", resolved_}, {"attempts", attempts_}, {"attemptLimit", attempt_limit_}, {"probeFailures", probe_failures_}, {"autoWaits", auto_waits_}, {"interstitialReloads", interstitial_reloads_}, {"interstitialReloadEnabled", interstitial_reload_enabled_}, {"interstitialKind", interstitial_kind_}, {"widgetAbsentReported", widget_absent_gap_}, {"baselineTitle", baseline_title_}, {"baselinePlaceholder", pointer_title_is_placeholder(baseline_title_)}, {"challengeSeen", challenge_seen_}, {"clickIntervalMs", attempt_interval_}, {"lastClickAtMs", last_click_ms_}, {"screenshots", screenshots_}, {"clickDelayMs", click_delay_ms_}, {"clickRatio", {{"x", ratio_x_}, {"y", ratio_y_}}}, {"clickMode", auto_click_ ? "auto-turnstile-checkbox" : (absolute_ ? "absolute-client" : "ratio")}, {"screenshotMethod", last_method_}, {"screenshotMethodEffective", last_effective_}, {"screenshotsStale", stale_shots_}, {"lastFrameHash", last_frame_hash_}, {"lastStaleStreak", last_stale_streak_}, {"lastCaptureAttempts", last_capture_attempts_}, {"lastNonWhiteRatio", last_nonwhite_}, {"frameBlank", last_blank_}, {"frameBlankShots", blank_shots_}, {"frameFlat", last_flat_}, {"frameFlatShots", flat_shots_}, {"dominantBucketRatio", last_dominant_}, {"lastNonBlankRatio", last_nonblank_}, {"captureRounds", last_rounds_}, {"foregroundObserved", foreground_}, {"lastScreenshotFile", last_file_}, {"lastTitle", last_title_}, {"resolvedSource", resolved_source_}, {"resolvedWitness", resolved_witness_}, {"successProbeUnwitnessed", success_probe_unwitnessed_}, {"successProbeRejected", success_probe_rejected_}, {"lastSuccessProbe", last_success_}, {"probes", probes_}, {"lastProbeAtMs", last_probe_ms_}, {"lastProbeTitle", last_probe_title_}, {"graceSeconds", release_grace_seconds_}, {"graceProbes", grace_probes_}, {"graceWaitMs", grace_wait_ms_}, {"pointerSchedule", {{"delayMs", click_delay_ms_}, {"attempts", attempt_limit_}, {"intervalMs", attempt_interval_}, {"durationMs", options_.at("durationSeconds").get<uint64_t>() * 1000}, {"lastDueMs", click_delay_ms_ + (attempt_limit_ - 1) * attempt_interval_}, {"graceSeconds", release_grace_seconds_}}}};
+  return {{"requested", true}, {"actions", actions_}, {"clicks", clicks_}, {"clicked", clicked_}, {"resolved", resolved_}, {"attempts", attempts_}, {"attemptLimit", attempt_limit_}, {"humanTrajectory", human_trajectory_}, {"holdMs", hold_ms_}, {"probeFailures", probe_failures_}, {"autoWaits", auto_waits_}, {"interstitialReloads", interstitial_reloads_}, {"interstitialReloadEnabled", interstitial_reload_enabled_}, {"interstitialKind", interstitial_kind_}, {"widgetAbsentReported", widget_absent_gap_}, {"baselineTitle", baseline_title_}, {"baselinePlaceholder", pointer_title_is_placeholder(baseline_title_)}, {"challengeSeen", challenge_seen_}, {"clickIntervalMs", attempt_interval_}, {"lastClickAtMs", last_click_ms_}, {"screenshots", screenshots_}, {"clickDelayMs", click_delay_ms_}, {"clickRatio", {{"x", ratio_x_}, {"y", ratio_y_}}}, {"clickMode", auto_click_ ? "auto-turnstile-checkbox" : (absolute_ ? "absolute-client" : "ratio")}, {"screenshotMethod", last_method_}, {"screenshotMethodEffective", last_effective_}, {"screenshotsStale", stale_shots_}, {"lastFrameHash", last_frame_hash_}, {"lastStaleStreak", last_stale_streak_}, {"lastCaptureAttempts", last_capture_attempts_}, {"lastNonWhiteRatio", last_nonwhite_}, {"frameBlank", last_blank_}, {"frameBlankShots", blank_shots_}, {"frameFlat", last_flat_}, {"frameFlatShots", flat_shots_}, {"dominantBucketRatio", last_dominant_}, {"lastNonBlankRatio", last_nonblank_}, {"captureRounds", last_rounds_}, {"foregroundObserved", foreground_}, {"lastScreenshotFile", last_file_}, {"lastTitle", last_title_}, {"resolvedSource", resolved_source_}, {"resolvedWitness", resolved_witness_}, {"successProbeUnwitnessed", success_probe_unwitnessed_}, {"successProbeRejected", success_probe_rejected_}, {"lastSuccessProbe", last_success_}, {"probes", probes_}, {"lastProbeAtMs", last_probe_ms_}, {"lastProbeTitle", last_probe_title_}, {"graceSeconds", release_grace_seconds_}, {"graceProbes", grace_probes_}, {"graceWaitMs", grace_wait_ms_}, {"pointerSchedule", {{"delayMs", click_delay_ms_}, {"attempts", attempt_limit_}, {"intervalMs", attempt_interval_}, {"durationMs", options_.at("durationSeconds").get<uint64_t>() * 1000}, {"lastDueMs", click_delay_ms_ + (attempt_limit_ - 1) * attempt_interval_}, {"graceSeconds", release_grace_seconds_}}}};
 }
 
 namespace {

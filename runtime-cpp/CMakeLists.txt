@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(v8trace_runtime VERSION 2.0.0 LANGUAGES C CXX)
+project(v8trace_runtime VERSION 2.10.0 LANGUAGES C CXX)
 set(v8trace_default_edition community)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../professional/runtime/sources.cmake")
   set(v8trace_default_edition professional)
@@ -69,7 +69,7 @@ FetchContent_Declare(re2 URL https://codeload.github.com/google/re2/tar.gz/refs/
 FetchContent_MakeAvailable(re2)
 add_library(v8trace_sqlite STATIC ${sqlite_SOURCE_DIR}/sqlite3.c)
 target_include_directories(v8trace_sqlite PUBLIC ${sqlite_SOURCE_DIR})
-target_compile_definitions(v8trace_sqlite PRIVATE SQLITE_ENABLE_RTREE=1 SQLITE_THREADSAFE=1 SQLITE_OMIT_LOAD_EXTENSION=1 SQLITE_DQS=0 SQLITE_DEFAULT_MEMSTATUS=0)
+target_compile_definitions(v8trace_sqlite PRIVATE SQLITE_ENABLE_RTREE=1 SQLITE_ENABLE_FTS5=1 SQLITE_THREADSAFE=1 SQLITE_OMIT_LOAD_EXTENSION=1 SQLITE_DQS=0 SQLITE_DEFAULT_MEMSTATUS=0)
 if(MSVC)
   target_compile_options(v8trace_sqlite PRIVATE /utf-8)
 endif()
@@ -87,8 +87,9 @@ add_library(v8trace_core
   src/mcp.cpp src/mcp_http.cpp
   src/configuration.cpp src/scenario_contract.cpp src/viewer.cpp src/share.cpp
   src/stream.cpp
-  src/json.cpp src/platform.cpp src/store.cpp src/options.cpp src/trace.cpp
-  src/causality_import.cpp src/http_drain.cpp src/trace_conversion.cpp
+  src/json.cpp src/platform.cpp src/auth_proxy.cpp src/store.cpp src/options.cpp src/trace.cpp
+  src/causality_import.cpp src/http_drain.cpp src/trace_conversion.cpp src/pftrace_reader.cpp src/js_ast.cpp
+  src/arsenal_deobf_env.cpp src/arsenal_replay_proto.cpp src/arsenal_radar_crypto.cpp src/arsenal_report_stealth.cpp
   src/import.cpp src/browser_import.cpp src/env_options.cpp src/env_import.cpp src/closure.cpp src/state_options.cpp src/state_import.cpp src/state_correlate.cpp src/export.cpp src/correlate.cpp src/index.cpp src/capture.cpp src/cdp.cpp src/tcp.cpp src/journal.cpp src/recording.cpp src/recording_native.cpp
   ${v8trace_edition_sources})
 target_include_directories(v8trace_core PUBLIC include PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated ${zlib_SOURCE_DIR} ${zlib_BINARY_DIR} ${brotli_SOURCE_DIR}/c/include)
@@ -305,8 +306,7 @@ add_custom_command(
 add_custom_target(v8trace_diagnostic_hooks ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/diagnostic-hooks.js")
 add_dependencies(v8trace-runtime v8trace_diagnostic_hooks)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/diagnostic-hooks.js" DESTINATION app/v8-trace COMPONENT Runtime)
-install(FILES README.md DESTINATION . COMPONENT Runtime)
-install(FILES JSVMP与缓冲说明.md DESTINATION . COMPONENT Runtime)
+install(FILES ../README.md ../操作手册.md ../README-cheatsheet.md ../逆向武器库与反向污点使用说明.md ../UI主题与日志管理说明.md ../编译指令.txt ../editions/版本拆分说明.md DESTINATION . COMPONENT Runtime)
 install(FILES "${json_SOURCE_DIR}/LICENSE.MIT" DESTINATION licenses RENAME json.txt COMPONENT Runtime)
 install(FILES "${ixwebsocket_SOURCE_DIR}/LICENSE.txt" DESTINATION licenses RENAME ixwebsocket.txt COMPONENT Runtime)
 install(FILES "${zlib_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME zlib.txt COMPONENT Runtime)
@@ -315,16 +315,8 @@ install(FILES "${zstd_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME zstd.txt 
 install(FILES licenses/sqlite.txt licenses/perfetto.txt DESTINATION licenses COMPONENT Runtime)
 install(FILES "${re2_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME re2.txt COMPONENT Runtime)
 install(FILES "${abseil_SOURCE_DIR}/LICENSE" DESTINATION licenses RENAME abseil.txt COMPONENT Runtime)
-install(FILES MCP搜索分析说明.md trace-search来源与适配.md mcp-client.example.json DESTINATION . COMPONENT Runtime)
-install(FILES 大日志索引说明.md DESTINATION . COMPONENT Runtime)
-install(FILES 原生环境取证说明.md DESTINATION . COMPONENT Runtime)
-install(FILES 闭包快照说明.md DESTINATION . COMPONENT Runtime)
-install(FILES 网络状态专项说明.md DESTINATION . COMPONENT Runtime)
-install(FILES 持续分块说明.md DESTINATION . COMPONENT Runtime)
-install(FILES VM探针与WASM模块说明.md DESTINATION . COMPONENT Runtime)
-install(FILES 配置与证据索引说明.md DESTINATION . COMPONENT Runtime)
-install(FILES HTTP首栈与参数DOM插桩说明.md DESTINATION . COMPONENT Runtime)
-install(FILES 后台HTTP与常驻Job完整性说明.md DESTINATION . COMPONENT Runtime)
+install(FILES MCP搜索分析说明.md mcp-client.example.json DESTINATION . COMPONENT Runtime)
+install(FILES ../docs/高级采集通道与过滤指南.md ../docs/HTTP因果根链与完整性边界.md ../docs/配置索引与分享副本.md ../docs/构建绑定与发行规范.md DESTINATION docs COMPONENT Runtime)
 
 add_executable(v8trace-studio-tests tests/studio_tests.cpp)
 target_link_libraries(v8trace-studio-tests PRIVATE v8trace_core)
@@ -431,3 +423,29 @@ else()
   target_compile_options(v8trace-script-cache-tests PRIVATE -UNDEBUG)
 endif()
 add_test(NAME script-source-cache COMMAND v8trace-script-cache-tests ${CMAKE_CURRENT_BINARY_DIR}/script-cache-all-code-units.json-source)
+
+add_executable(v8trace-pftrace-reader-tests tests/pftrace_reader_tests.cpp)
+target_include_directories(v8trace-pftrace-reader-tests PRIVATE ${zlib_SOURCE_DIR} ${zlib_BINARY_DIR})
+target_link_libraries(v8trace-pftrace-reader-tests PRIVATE v8trace_core zlibstatic)
+if(MSVC)
+  target_compile_options(v8trace-pftrace-reader-tests PRIVATE /utf-8 /EHsc)
+endif()
+add_test(NAME pftrace-reader COMMAND v8trace-pftrace-reader-tests)
+set_tests_properties(pftrace-reader PROPERTIES TIMEOUT 60)
+
+add_executable(v8trace-arsenal-tests tests/arsenal_tests.cpp)
+target_link_libraries(v8trace-arsenal-tests PRIVATE v8trace_core)
+target_compile_definitions(v8trace-arsenal-tests PRIVATE V8TRACE_ARSENAL_ASSETS="${CMAKE_CURRENT_SOURCE_DIR}/..")
+if(MSVC)
+  target_compile_options(v8trace-arsenal-tests PRIVATE /utf-8 /EHsc)
+endif()
+add_test(NAME arsenal COMMAND v8trace-arsenal-tests)
+set_tests_properties(arsenal PROPERTIES TIMEOUT 60)
+
+add_executable(v8trace-taint-tests tests/taint_tests.cpp)
+target_link_libraries(v8trace-taint-tests PRIVATE v8trace_core)
+if(MSVC)
+  target_compile_options(v8trace-taint-tests PRIVATE /utf-8 /EHsc)
+endif()
+add_test(NAME taint COMMAND v8trace-taint-tests)
+set_tests_properties(taint PROPERTIES TIMEOUT 60)

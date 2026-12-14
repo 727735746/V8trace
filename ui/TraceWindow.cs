@@ -28,6 +28,7 @@ namespace V8Trace {
         readonly CheckBox gpuInProcessOption = new CheckBox { Name = "GpuInProcessOption", Text = "强制 GPU 同进程软件合成（仅桌面截图探针需要，默认关闭保隐蔽）", AutoSize = true };
         readonly NumericUpDown nativeFlushMs = Number("NativeFlushPeriodInput", 0, 0, 60000);
         readonly NumericUpDown maxDetailEvents = Number("MaxDetailEventsInput", 0, 0, 10000000);
+        readonly NumericUpDown maxTrackedObjects = Number("MaxTrackedObjectsInput", 65536, 1024, 524288);
         readonly TextBox url = new TextBox { Name = "UrlInput", Text = "https://example.test/" };
         readonly TextBox chrome = new TextBox { Name = "ChromeInput" };
         readonly TextBox output = new TextBox { Name = "OutputInput" };
@@ -110,7 +111,7 @@ namespace V8Trace {
         readonly Button copyCasePrompt = new Button { Name = "CopyCasePromptButton", Text = "复制全文", Width = 96, Enabled = false };
         readonly Button saveCasePrompt = new Button { Name = "SaveCasePromptButton", Text = "保存提示词…", Width = 122, Enabled = false };
         readonly Dictionary<string, Dictionary<string, bool>> modeSelections = new Dictionary<string, Dictionary<string, bool>>();
-        readonly string[] cdpOnly = { "cpuProfile", "contextEvents" };
+        readonly string[] cdpOnly = { "cpuProfile" };
         string activeTransport = "cdp";
         bool changingTransport, savedRaw;
         bool applyingPreset;
@@ -242,7 +243,7 @@ namespace V8Trace {
             ShowPreset();
             transport.Items.AddRange(new object[] { "CDP 采集（现有完整通道）", "原生采集（无 CDP）" }); transport.SelectedIndex = 0;
             Field(settings, "采集方式", transport);
-            Row(settings, transportHint, 66);
+            Row(settings, transportHint, 76);
             Field(settings, "目标网址", url);
             Field(settings, "Chrome 可执行文件", chrome, () => { using (var dialog = new OpenFileDialog { Filter = "Chrome 程序|*.exe", FileName = String.IsNullOrWhiteSpace(chrome.Text) ? "" : ResolveLocalPath(chrome.Text) }) if (dialog.ShowDialog(this) == DialogResult.OK) chrome.Text = DisplayLocalPath(dialog.FileName); });
             Field(settings, "日志输出（新目录）", output, () => { using (var dialog = new FolderBrowserDialog { Description = "选择日志根目录，将自动创建新的采集目录" }) if (dialog.ShowDialog(this) == DialogResult.OK) output.Text = DisplayLocalPath(Path.Combine(dialog.SelectedPath, "capture-" + DateTime.Now.ToString("yyyyMMdd-HHmmss-fff"))); });
@@ -305,7 +306,7 @@ namespace V8Trace {
             };
             foreach (string key in new[] { "http", "scripts", "hooks", "consoleEvents", "exceptionEvents" }) channels[key].CheckedChanged += (sender, args) => { if (!applyingPreset && activeTransport == "native" && channels[key].Checked && String.IsNullOrWhiteSpace(chrome.Text)) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; } };
             Channel(settings, "opcode", "Opcode / 原生 Ignition 指令与寄存器", false);
-            channels["opcode"].CheckedChanged += (sender, args) => { if (!applyingPreset && channels["opcode"].Checked && String.IsNullOrWhiteSpace(chrome.Text)) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; } };
+            channels["opcode"].CheckedChanged += (sender, args) => { if (!applyingPreset && channels["opcode"].Checked && String.IsNullOrWhiteSpace(chrome.Text)) { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; } UpdateDetailFilters(); };
             Row(settings, new Label { Text = "Opcode、逐次 JSCall、Native 参数及 WASM 指令需对应定制 Chromium。原生诊断关闭 JS 优化；WASM 使用 DrumBrake。采样与性能事件为独立选项。", ForeColor = Color.FromArgb(114, 80, 38) }, 64);
             var options = SettingsPanel(advanced);
             Row(options, headless, 34); Row(options, raw, 34);
@@ -326,16 +327,19 @@ namespace V8Trace {
             Field(options, "预热 Profile 种子目录（可留空，复制 Cookie / 过盾态至新采集目录）", profileSeedInput, () => { using (var dialog = new FolderBrowserDialog { Description = "选择预热浏览器 Profile 目录" }) if (dialog.ShowDialog(this) == DialogResult.OK) profileSeedInput.Text = DisplayLocalPath(dialog.SelectedPath); });
             Field(options, "Perfetto 周期刷盘毫秒（0=默认，建议高流量设为 250 防尾包丢失）", nativeFlushMs);
             Field(options, "详情通道独立事件上限（0=跟随总事件预算）", maxDetailEvents);
+            Field(options, "稳定对象 ID 追踪表上限（1024..524288，默认 65536）", maxTrackedObjects);
             pointerInjectionOption.CheckedChanged += (sender, args) => { if (!applyingPreset && pointerInjectionOption.Checked) gpuInProcessOption.Checked = true; CustomizePreset(); };
             foreach (var box in new[] { interpretOnlyOption, gpuInProcessOption }) box.CheckedChanged += (sender, args) => CustomizePreset();
             pointerClickAutoInput.SelectedIndexChanged += (sender, args) => CustomizePreset();
             profileSeedInput.TextChanged += (sender, args) => CustomizePreset();
             nativeFlushMs.ValueChanged += (sender, args) => CustomizePreset();
             maxDetailEvents.ValueChanged += (sender, args) => CustomizePreset();
+            maxTrackedObjects.ValueChanged += (sender, args) => CustomizePreset();
             Row(options, new Label { Text = "表达式轮询返回 true 后停止。Header、Cookie 和字符串原样记录。预算耗尽会明确保存缺口；界面预览截断不影响完整磁盘记录。", ForeColor = Color.FromArgb(100, 112, 125) }, 80);
             transport.SelectedIndexChanged += (sender, args) => ChangeTransport();
             BuildEnvironmentProbes();
             BuildVmpProbes();
+            BuildStealthTriggerTab();
             foreach (var box in channels.Values) box.CheckedChanged += (sender, args) => CustomizePreset();
             raw.CheckedChanged += (sender, args) => CustomizePreset();
             foreach (var number in PresetNumbers().Values) number.ValueChanged += (sender, args) => CustomizePreset();
@@ -356,8 +360,8 @@ namespace V8Trace {
             Row(panel, new Label { Text = "关闭详情后仍逐次记录入口、退出和函数来源，不读取调用参数值。保持勾选且详情范围留空时，仍按原设置完整采集。分层模式需要新版定制 Chromium；旧版会明确提示版本不匹配。", ForeColor = ink }, 85);
             Row(panel, detailFiltering, 32);
             Row(panel, new Label { Text = "在 V8 构造参数日志 / 对象快照之前过滤，不是右侧的显示筛选。匹配调用保留完整实参、返回与异常；需要新版定制 Chromium。", ForeColor = ink }, 68);
-            string[] keys = { "detailScriptInclude", "detailScriptExclude", "jsFunctionInclude", "jsFunctionExclude", "nativeNameInclude", "nativeNameExclude", "jsValueScriptInclude", "jsValueScriptExclude", "jsValueFunctionInclude", "jsValueFunctionExclude" };
-            string[] labels = { "调用范围：脚本 URL / 文件名白名单（每行一条 glob）", "调用范围：脚本黑名单（优先于白名单）", "调用范围：JS 函数名白名单（留空全部）", "调用范围：JS 函数名黑名单", "Native 名称白名单（留空全部）", "Native 名称黑名单", "仅 JS 详情：脚本白名单（其余调用仍记录结构）", "仅 JS 详情：脚本黑名单", "仅 JS 详情：函数名白名单（留空全部）", "仅 JS 详情：函数名黑名单" };
+            string[] keys = { "detailScriptInclude", "detailScriptExclude", "jsFunctionInclude", "jsFunctionExclude", "nativeNameInclude", "nativeNameExclude", "jsValueScriptInclude", "jsValueScriptExclude", "jsValueFunctionInclude", "jsValueFunctionExclude", "opcodeScriptInclude", "opcodeScriptExclude", "opcodeFunctionInclude", "opcodeFunctionExclude" };
+            string[] labels = { "调用范围：脚本 URL / 文件名白名单（每行一条 glob）", "调用范围：脚本黑名单（优先于白名单）", "调用范围：JS 函数名白名单（留空全部）", "调用范围：JS 函数名黑名单", "Native 名称白名单（留空全部）", "Native 名称黑名单", "仅 JS 详情：脚本白名单（其余调用仍记录结构）", "仅 JS 详情：脚本黑名单", "仅 JS 详情：函数名白名单（留空全部）", "仅 JS 详情：函数名黑名单", "Opcode 独立过滤：脚本 URL / 文件名白名单（每行一条 glob）", "Opcode 独立过滤：脚本黑名单（优先于白名单）", "Opcode 独立过滤：函数名白名单（留空全部）", "Opcode 独立过滤：函数名黑名单" };
             for (int index = 0; index < keys.Length; index++) {
                 var input = new TextBox { Name = keys[index] + "Input", Multiline = true, ScrollBars = ScrollBars.Vertical, MaxLength = 8192 };
                 detailRules.Add(keys[index], input);
@@ -410,7 +414,13 @@ namespace V8Trace {
         void UpdateDetailFilters() {
             detailFiltering.Enabled = !busy;
             jsCallValues.Enabled = channels["jsCallDetail"].Checked && !busy;
-            foreach (var item in detailRules) item.Value.Enabled = detailFiltering.Checked && !busy && (!item.Key.StartsWith("jsValue", StringComparison.Ordinal) || (channels["jsCallDetail"].Checked && jsCallValues.Checked));
+            foreach (var item in detailRules) {
+                if (item.Key.StartsWith("opcode", StringComparison.Ordinal)) {
+                    item.Value.Enabled = !busy && channels["opcode"].Checked;
+                } else {
+                    item.Value.Enabled = detailFiltering.Checked && !busy && (!item.Key.StartsWith("jsValue", StringComparison.Ordinal) || (channels["jsCallDetail"].Checked && jsCallValues.Checked));
+                }
+            }
             foreach (Control input in new Control[] { nativeKinds, detailExcludeInternal, detailUnknownSource }) input.Enabled = detailFiltering.Checked && !busy;
         }
 
@@ -472,6 +482,8 @@ namespace V8Trace {
                 pointerClickAutoInput.SelectedIndex = Value(options, "pointerClickAuto") == "none" ? 1 : 0;
                 nativeFlushMs.Value = options.ContainsKey("nativeFlushPeriodMs") ? Math.Max(nativeFlushMs.Minimum, Math.Min(nativeFlushMs.Maximum, Convert.ToDecimal(options["nativeFlushPeriodMs"]))) : 0;
                 maxDetailEvents.Value = options.ContainsKey("maxDetailEvents") ? Math.Max(maxDetailEvents.Minimum, Math.Min(maxDetailEvents.Maximum, Convert.ToDecimal(options["maxDetailEvents"]))) : 0;
+                maxTrackedObjects.Value = options.ContainsKey("maxTrackedObjects") ? Math.Max(maxTrackedObjects.Minimum, Math.Min(maxTrackedObjects.Maximum, Convert.ToDecimal(options["maxTrackedObjects"]))) : 65536;
+                ApplyStealthTriggerControls(options);
                 jsCallValues.Checked = Convert.ToBoolean(options["jsCallValues"]);
                 foreach (var item in detailRules) item.Value.Text = Value(options, item.Key);
                 if (RequiresScriptScope(choice)) detailRules["detailScriptInclude"].Text = presetScriptScope.Text.Trim();
@@ -479,7 +491,7 @@ namespace V8Trace {
                 detailUnknownSource.SelectedIndex = Value(options, "detailUnknownSource") == "exclude" ? 0 : 1;
                 var kinds = Value(options, "nativeKinds").Split(',');
                 for (int index = 0; index < nativeKinds.Items.Count; index++) nativeKinds.SetItemChecked(index, kinds.Contains("all") || kinds.Contains(Value(((ScenarioChoice)nativeKinds.Items[index]).Record, "id")));
-                detailFiltering.Checked = detailRules.Values.Any(input => !String.IsNullOrWhiteSpace(input.Text)) || detailExcludeInternal.Checked || detailUnknownSource.SelectedIndex == 0 || !kinds.Contains("all");
+                detailFiltering.Checked = detailRules.Where(kv => !kv.Key.StartsWith("opcode", StringComparison.Ordinal)).Any(kv => !String.IsNullOrWhiteSpace(kv.Value.Text)) || detailExcludeInternal.Checked || detailUnknownSource.SelectedIndex == 0 || !kinds.Contains("all");
                 if (activeTransport == "native") { var native = FindOpcodeChrome(); if (native != null) chrome.Text = native; }
                 activePreset = Value(choice.Record, "id");
                 ApplyTransportAvailability();
@@ -527,19 +539,22 @@ namespace V8Trace {
             }
             raw.Enabled = !busy && !native; until.Enabled = !busy && !native;
             transportHint.Text = native
-                ? "无调试端口、无 CDP 连接。定制 Chromium 支持 HTTP 正文、源码、Env Hook、Console 和异常；Hook 会改变函数身份。CPU 采样 / 生命周期仍使用 CDP。未确认刷盘标为部分完成。"
+                ? "无调试端口、无 CDP 连接。定制 Chromium 支持 HTTP 正文、源码、Env Hook、Console/异常、上下文生命周期、脚本/WASM 原生热替换、统一确定性时钟与双门控触发；仅 CPU 采样仍使用 CDP。未确认刷盘标为部分完成。"
                 : "使用 CDP 控制导航与读取日志；定制 Chromium 另支持完整 Opcode、逐次 JSCall、Native 参数和 WASM。";
             if (!advancedAnalysis) transportHint.Text = native
-                ? "Community 无 CDP；完整补环境及目标 JSCall/Native。需配套社区 Chromium；Hook 改变函数身份。[专业版] 项未编译。"
+                ? "Community 无 CDP；支持补环境、定向 JSCall/Native、生命周期、脚本/WASM 热替换与确定性复现。需配套社区 Chromium；[专业版] 项未编译。"
                 : "Community CDP 模式；目标 JSCall/Native 完整值保留。原生专项需社区 Chromium；[专业版] 为未编译采集项。";
             ApplyEditionAvailability();
         }
 
         Control BuildCaptureActions() {
-            var actions = new TableLayoutPanel { ColumnCount = 3, Dock = DockStyle.Fill, Margin = new Padding(0), Padding = new Padding(0, 8, 0, 0) };
+            var actions = new TableLayoutPanel { ColumnCount = 3, Dock = DockStyle.Fill, Margin = new Padding(0), Padding = new Padding(0, 8, 0, 2) };
             for (int index = 0; index < 3; index++) actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F / 3));
-            start.Dock = DockStyle.Fill; stop.Dock = DockStyle.Fill; start.BackColor = accent; start.ForeColor = Color.White; start.FlatStyle = FlatStyle.Flat; start.FlatAppearance.BorderSize = 0;
-            pauseRecording.Dock = DockStyle.Fill; actions.Controls.Add(start, 0, 0); actions.Controls.Add(pauseRecording, 1, 0); actions.Controls.Add(stop, 2, 0);
+            start.Dock = DockStyle.Fill; start.Margin = new Padding(0, 0, 6, 0);
+            pauseRecording.Dock = DockStyle.Fill; pauseRecording.Margin = new Padding(3, 0, 3, 0);
+            stop.Dock = DockStyle.Fill; stop.Margin = new Padding(6, 0, 0, 0);
+            start.BackColor = accent; start.ForeColor = Color.White; start.FlatStyle = FlatStyle.Flat; start.FlatAppearance.BorderSize = 0;
+            actions.Controls.Add(start, 0, 0); actions.Controls.Add(pauseRecording, 1, 0); actions.Controls.Add(stop, 2, 0);
             start.Click += (sender, args) => StartCapture(); stop.Click += (sender, args) => Send("stop");
             pauseRecording.Click += (sender, args) => ToggleRecording();
             return actions;
@@ -547,31 +562,37 @@ namespace V8Trace {
 
         Control BuildEvidence() {
             var right = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 5, ColumnCount = 1, Padding = new Padding(12, 0, 0, 0) };
-            right.RowStyles.Add(new RowStyle(SizeType.Absolute, 88)); right.RowStyles.Add(new RowStyle(SizeType.Absolute, 42)); right.RowStyles.Add(new RowStyle(SizeType.Absolute, 36)); right.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); right.RowStyles.Add(new RowStyle(SizeType.Absolute, 45));
-            var metrics = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, BackColor = Color.White, Padding = new Padding(12, 7, 12, 7) };
+            right.RowStyles.Add(new RowStyle(SizeType.Absolute, 88)); right.RowStyles.Add(new RowStyle(SizeType.Absolute, 42)); right.RowStyles.Add(new RowStyle(SizeType.Absolute, 38)); right.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); right.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
+            var metrics = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 1, Padding = new Padding(0, 2, 0, 6), Margin = new Padding(0) };
+            metrics.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             string[] names = { "规范化事件", "已记录数据", "关键缺口", "运行时间" }; Label[] labels = { eventCount, byteCount, gapCount, elapsed };
             for (int i = 0; i < 4; i++) {
                 metrics.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25));
-                var cell = new TableLayoutPanel { Dock = DockStyle.Fill, RowCount = 2, Margin = new Padding(6, 0, 6, 0) }; cell.RowStyles.Add(new RowStyle(SizeType.Absolute, 24)); cell.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-                cell.Controls.Add(new Label { Text = names[i], Dock = DockStyle.Fill, ForeColor = Color.FromArgb(97, 111, 126) }, 0, 0); labels[i].ForeColor = ink; cell.Controls.Add(labels[i], 0, 1); metrics.Controls.Add(cell, i, 0);
+                var cell = new KpiCardPanel { StripeKind = i, Dock = DockStyle.Fill, RowCount = 2, Margin = new Padding(i == 0 ? 0 : 5, 0, i == 3 ? 0 : 5, 0), Padding = new Padding(12, 8, 10, 6) };
+                cell.RowStyles.Add(new RowStyle(SizeType.Absolute, 22)); cell.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+                var caption = new Label { Text = names[i], Dock = DockStyle.Fill, Font = new Font("Microsoft YaHei UI", 8.5F), TextAlign = ContentAlignment.MiddleLeft, Margin = new Padding(0) };
+                labels[i].ForeColor = ink; labels[i].Margin = new Padding(0);
+                cell.Controls.Add(caption, 0, 0); cell.Controls.Add(labels[i], 0, 1); metrics.Controls.Add(cell, i, 0);
             }
             right.Controls.Add(metrics, 0, 0);
-            var tools = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(0, 7, 0, 0), WrapContents = false };
+            var tools = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(0, 6, 0, 0), WrapContents = false };
             category.Items.AddRange(new object[] { "全部", "http", "script", "env", "jscall", "native", "opcode", "wasm", "lifecycle", "console", "exception", "websocket", "indexeddb", "cookie", "storage", "wasm-module", "vmp" }); category.SelectedIndex = 0;
-            tools.Controls.Add(category); tools.Controls.Add(new Label { Text = "筛选", AutoSize = true, Margin = new Padding(8, 7, 3, 0) }); tools.Controls.Add(filter); tools.Controls.Add(refresh);
+            tools.Controls.Add(category); tools.Controls.Add(new Label { Text = "筛选", AutoSize = true, Margin = new Padding(10, 6, 4, 0) }); tools.Controls.Add(filter); refresh.Height = 28; refresh.Margin = new Padding(8, 0, 0, 0); tools.Controls.Add(refresh);
             category.SelectedIndexChanged += (sender, args) => RenderEvents(); filter.TextChanged += (sender, args) => { filterDebounce.Stop(); filterDebounce.Start(); }; refresh.Click += (sender, args) => ReadEvents(); right.Controls.Add(tools, 0, 1);
             var tabs = new CyberWorkspaceTabs { Dock = DockStyle.Fill, Name = "EvidenceTabs" }; var logTab = new TabPage("实时事件 / 详情"); var summaryTab = new TabPage("采集摘要 / 缺口");
-            var evidenceNavigation = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0), Name = "EvidenceNavigation" };
-            foreach (var item in new[] { new Button { Name = "EvidenceLiveTab", Text = "实时事件 / 详情", Width = 142, Height = 30, Tag = 0 }, new Button { Name = "EvidenceSummaryTab", Text = "采集摘要 / 缺口", Width = 142, Height = 30, Tag = 1 } }) { var button = item; button.Click += delegate { tabs.SelectedIndex = (int)button.Tag; }; evidenceNavigation.Controls.Add(button); }
+            var evidenceNavigation = new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, Margin = new Padding(0), Padding = new Padding(0, 2, 0, 4), Name = "EvidenceNavigation" };
+            foreach (var item in new[] { new Button { Name = "EvidenceLiveTab", Text = "实时事件 / 详情", Width = 148, Height = 30, Margin = new Padding(0, 0, 8, 0), Tag = 0 }, new Button { Name = "EvidenceSummaryTab", Text = "采集摘要 / 缺口", Width = 148, Height = 30, Margin = new Padding(0), Tag = 1 } }) { var button = item; button.Click += delegate { tabs.SelectedIndex = (int)button.Tag; }; evidenceNavigation.Controls.Add(button); }
             tabs.SelectedIndexChanged += delegate { StyleEvidenceNavigation(tabs); }; right.Controls.Add(evidenceNavigation, 0, 2);
-            var split = new SplitContainer { Dock = DockStyle.Fill, Size = new Size(700, 520), Orientation = Orientation.Horizontal, SplitterDistance = 290, Panel1MinSize = 160, Panel2MinSize = 90 };
+            var split = new SplitContainer { Dock = DockStyle.Fill };
+            CyberPalette.ConfigureSafeSplit(split, Orientation.Horizontal, 120, 80, 0.56);
             ConfigureGrid(); split.Panel1.Controls.Add(grid); details.Font = new Font("Consolas", 9F); details.BackColor = Color.FromArgb(248, 250, 252); split.Panel2.Controls.Add(details); logTab.Controls.Add(split);
-            summaryText.Font = new Font("Microsoft YaHei UI", 10F); summaryTab.Controls.Add(BuildDiagnosticsPanel()); tabs.TabPages.Add(logTab); tabs.TabPages.Add(summaryTab); tabs.TabPages.Add(BuildIndexedTab()); tabs.TabPages.Add(BuildCausalityTab()); tabs.TabPages.Add(BuildMcpTab()); tabs.TabPages.Add(BuildCasePromptTab()); tabs.SelectedIndex = 0; right.Controls.Add(tabs, 0, 3);
-            var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(0, 7, 0, 0), WrapContents = false }; actions.Controls.Add(load); actions.Controls.Add(open); actions.Controls.Add(export);
+            summaryText.Font = new Font("Microsoft YaHei UI", 10F); summaryTab.Controls.Add(BuildDiagnosticsPanel()); tabs.TabPages.Add(logTab); tabs.TabPages.Add(summaryTab); tabs.TabPages.Add(BuildIndexedTab()); tabs.TabPages.Add(BuildCausalityTab()); tabs.TabPages.Add(BuildMcpTab()); tabs.TabPages.Add(BuildCasePromptTab()); tabs.TabPages.Add(BuildArsenalTab()); tabs.SelectedIndex = 0; right.Controls.Add(tabs, 0, 3);
+            var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(0, 8, 0, 0), WrapContents = false };
+            foreach (var b in new[] { load, open, export }) { b.Height = 32; b.Margin = new Padding(0, 0, 8, 0); actions.Controls.Add(b); }
             load.Click += (sender, args) => LoadCapture(); open.Click += (sender, args) => OpenDirectory(); export.Click += (sender, args) => ExportCapture(); right.Controls.Add(actions, 0, 4);
             return right;
         }
-        void StyleEvidenceNavigation(TabControl tabs) { foreach (var name in new[] { "EvidenceLiveTab", "EvidenceSummaryTab" }) foreach (Control control in Controls.Find(name, true)) { var button = (Button)control; var selected = (int)button.Tag == tabs.SelectedIndex; button.BackColor = selected ? CyberPalette.Selection : CyberPalette.Input; button.ForeColor = selected ? CyberPalette.Readable(CyberPalette.Primary, CyberPalette.Selection) : CyberPalette.Muted; button.FlatAppearance.BorderColor = selected ? CyberPalette.Primary : CyberPalette.Border; } }
+        void StyleEvidenceNavigation(TabControl tabs) { foreach (var name in new[] { "EvidenceLiveTab", "EvidenceSummaryTab" }) foreach (Control control in Controls.Find(name, true)) { var button = (Button)control; var selected = (int)button.Tag == tabs.SelectedIndex; button.BackColor = selected ? CyberPalette.Selection : CyberPalette.Input; button.ForeColor = selected ? CyberPalette.Readable(CyberPalette.Primary, CyberPalette.Selection) : CyberPalette.Muted; button.FlatAppearance.BorderColor = selected ? CyberPalette.Primary : CyberPalette.Border; button.Invalidate(); } }
         TabPage BuildCasePromptTab() {
             var tab = new TabPage("案例提示词") { Name = "CasePromptTab", BackColor = Color.White };
             var panel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5, Padding = new Padding(9) };
@@ -669,6 +690,8 @@ namespace V8Trace {
                 if (!String.IsNullOrWhiteSpace(profileSeedInput.Text)) options["profileSeed"] = ResolveLocalPath(profileSeedInput.Text);
                 if (nativeFlushMs.Value > 0) options["nativeFlushPeriodMs"] = (int)nativeFlushMs.Value;
                 if (maxDetailEvents.Value > 0) options["maxDetailEvents"] = (int)maxDetailEvents.Value;
+                if (maxTrackedObjects.Value != 65536) options["maxTrackedObjects"] = (int)maxTrackedObjects.Value;
+                PopulateStealthTriggerOptions(options);
                 options["vmpProbeFile"] = String.IsNullOrWhiteSpace(vmpProbeFile.Text) ? "" : ResolveLocalPath(vmpProbeFile.Text);
                 options["vmpDepth"] = (int)vmpDepth.Value; options["vmpNodes"] = (int)vmpNodes.Value; options["vmpProperties"] = (int)vmpProperties.Value; options["vmpTypedArrayBytes"] = (long)vmpTypedMiB.Value * 1048576; options["vmpMaxActive"] = (int)vmpMaxActive.Value;
                 var requiredCapabilities = new List<string>();
@@ -687,11 +710,14 @@ namespace V8Trace {
                     options["envInventoryProperties"] = (int)envInventoryProperties.Value;
                 }
                 foreach (var item in detailRules) options[item.Key] = "";
+                if (channels["opcode"].Checked) {
+                    foreach (var item in detailRules) if (item.Key.StartsWith("opcode", StringComparison.Ordinal)) options[item.Key] = item.Value.Text;
+                }
                 options["detailExcludeInternal"] = false;
                 options["detailUnknownSource"] = "include";
                 options["nativeKinds"] = "all";
                 if (detailFiltering.Checked && (channels["jsCallDetail"].Checked || channels["nativeDetail"].Checked)) {
-                    foreach (var item in detailRules) if (!item.Key.StartsWith("jsValue", StringComparison.Ordinal) || (channels["jsCallDetail"].Checked && jsCallValues.Checked)) options[item.Key] = item.Value.Text;
+                    foreach (var item in detailRules) if (!item.Key.StartsWith("opcode", StringComparison.Ordinal) && (!item.Key.StartsWith("jsValue", StringComparison.Ordinal) || (channels["jsCallDetail"].Checked && jsCallValues.Checked))) options[item.Key] = item.Value.Text;
                     options["detailExcludeInternal"] = detailExcludeInternal.Checked;
                     options["detailUnknownSource"] = detailUnknownSource.SelectedIndex == 0 ? "exclude" : "include";
                     var kinds = nativeKinds.CheckedItems.Cast<ScenarioChoice>().Select(item => Value(item.Record, "id")).ToArray();
@@ -740,12 +766,13 @@ namespace V8Trace {
             foreach (Control control in new Control[] { url, chrome, output, duration, maxEvents, maxMiB, bodyMiB, writeBufferMiB, writeBatchKiB, headless, raw, until, exportOutput, transport, objectDepth, objectNodes, objectProperties, preset, presetScriptScope,
                 closureBindings, closureScopes, closureBindingsLimit, closureDepth, closureNodes, closureProperties,
                 envScriptInclude, envScriptExclude, envExcludeInternal, envUnknownSource, envInventoryProperties,
-                pointerInjectionOption, pointerClickAutoInput, profileSeedInput, interpretOnlyOption, gpuInProcessOption, nativeFlushMs, maxDetailEvents }) control.Enabled = !value;
+                pointerInjectionOption, pointerClickAutoInput, profileSeedInput, interpretOnlyOption, gpuInProcessOption, nativeFlushMs, maxDetailEvents, maxTrackedObjects }) control.Enabled = !value;
             ShowPreset();
             generateCasePrompt.Enabled = ready && !closing && casePromptRequestId == null && casePromptChoice.SelectedItem is ScenarioChoice;
             ApplyTransportAvailability();
             UpdateDetailFilters();
             StudioBusy();
+            UpdateArsenalBusy(value);
             ApplyEditionAvailability();
             UpdateLogActions();
             UpdateGuidedActions();
@@ -836,7 +863,7 @@ namespace V8Trace {
                 if (previews.Count > 1000) previews.RemoveRange(0, previews.Count - 1000); RenderEvents();
                 if (Value(message, "replace") == "True") { SetBusy(false); phase.Text = "日志尾部已读取"; }
             } else if (type == "completed" || type == "inspected") {
-                captureDirectory = Value(message, "output"); ShowSummary(ObjectValue(message, "summary")); SetBusy(false);
+                captureDirectory = Value(message, "output"); SyncArsenalPrimaryFromCapture(); ShowSummary(ObjectValue(message, "summary")); SetBusy(false);
                 ClearViewer();
                 if (type == "completed" && tcpAfterCapture.Checked && tcpAvailable) SendTcp();
             } else if (type == "transfer-progress") {

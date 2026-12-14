@@ -81,6 +81,14 @@ public static class StorageThemeTests {
             Check(storage.Scan(install, null, CancellationToken.None).Warning != null, "Installation root protected");
             Check(LogStorage.Within(Path.Combine(logs, "a"), logs) && !LogStorage.Within(logs + "-other", logs), "Canonical path segment boundary");
             Check(LogStorage.LargeBytes == 1073741824L, "One GiB threshold without allocating large fixtures");
+            // Force delete mode unlocks non-OS files/projects/binaries and strips ReadOnly
+            var forceDir = Path.Combine(logs, "force-zone");
+            var forceExe = Write(Path.Combine(forceDir, "stub.exe"), "stub");
+            File.SetAttributes(forceExe, FileAttributes.ReadOnly);
+            var forceSnap = storage.Scan(forceDir, null, CancellationToken.None, true);
+            Check(Item(forceSnap, "stub.exe").CanClean, "Force mode allows deleting binary/program files without default protection");
+            var forceRes = storage.Clean(forceSnap, new[] { forceExe }, null, false, CancellationToken.None, true);
+            Check(forceRes.Removed == 1 && !File.Exists(forceExe), "Force mode strips ReadOnly and deletes file");
             File.WriteAllText(evidence, new JavaScriptSerializer().Serialize(new { protocol = "v8trace/ui-storage-theme-tests/1", status = "passed", checks = checks, realUserLogsTouched = false, realRecycleBinTouched = false }), new UTF8Encoding(false));
             Console.WriteLine("PASS " + checks + " checks"); return 0;
         } catch (Exception error) {

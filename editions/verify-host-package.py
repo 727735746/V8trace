@@ -62,7 +62,7 @@ def main():
     version = json.loads(subprocess.check_output([str(runtime), '--version'], creationflags=flags))
     stored = json.loads((root / 'runtime/edition.json').read_text('utf-8-sig'))
     require(stored == version['edition'] and stored['id'] == args.edition, 'Host package contract failed')
-    require(manifest['mcp']['tools'] == (11 if args.edition == 'community' else 16), 'Host package contract failed')
+    require(manifest['mcp']['tools'] == (39 if args.edition == 'community' else 46), 'Host package contract failed')
     bound = None
     if manifest.get('artifactBindingProtocol') == 'v8trace/product-binding/1':
         name = manifest.get('artifactBindingFileName', '')

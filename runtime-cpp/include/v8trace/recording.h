@@ -11,6 +11,7 @@ class RecordingControl {
   std::optional<Request> pending() const;
   void ready();
   void confirm(const Request& request);
+  void adopt_paused(bool paused, std::string id);
   void finish(bool failed = false);
   bool paused() const;
   Json status() const;
@@ -77,6 +78,8 @@ class PointerInjectionSession {
   bool auto_click_ = false;
   bool absolute_ = false;
   bool interstitial_reload_enabled_ = false;
+  bool human_trajectory_ = true;
+  uint64_t hold_ms_ = 0;
   uint64_t attempt_limit_ = 1;
   uint64_t attempt_interval_ = 6000;
   uint64_t click_delay_ms_ = 4000;
@@ -113,6 +116,30 @@ class PointerInjectionSession {
   void note_title(const std::string& title);
   Json action(std::string_view kind, int x, int y);
   void verify(const char* phase, bool deep);
+};
+
+class ActionScriptRunner {
+ public:
+  ActionScriptRunner(const Json& options, Store& store, Process& process, RecordingControl* control = nullptr);
+  bool enabled() const noexcept { return enabled_; }
+  bool done() const noexcept { return !enabled_ || cursor_ >= steps_.size(); }
+  void tick();
+  Json summary() const;
+ private:
+  using Clock = std::chrono::steady_clock;
+  const Json& options_;
+  Store& store_;
+  Process& process_;
+  RecordingControl* control_ = nullptr;
+  bool enabled_ = false;
+  Json steps_ = Json::array();
+  size_t cursor_ = 0;
+  bool waiting_ = false;
+  Clock::time_point wait_until_{};
+  Clock::time_point started_at_{};
+  uint64_t executed_ = 0;
+  uint64_t failed_ = 0;
+  Json log_ = Json::array();
 };
 
 NativeTraceAwaitResult await_native_trace_file(const fs::path& file, uint64_t timeout_ms,
