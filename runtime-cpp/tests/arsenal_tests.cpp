@@ -1,6 +1,7 @@
 #include "v8trace/arsenal.h"
 #include "v8trace/edition.h"
 #include "v8trace/js_ast.h"
+#include "v8trace/mcp.h"
 #include "v8trace/studio.h"
 #include "v8trace/vmp_probe.h"
 #include <algorithm>
@@ -1417,6 +1418,208 @@ int main() {
       const auto http_txt = read_file(cap_reb / "events/http.jsonl");
       require_test(http_txt.find("request-upload-rebind") != std::string::npos && http_txt.find("new-up-2") != std::string::npos,
                    "request-upload-rebind must be recorded and rebind uploadStreamId cleanly");
+    }
+
+    // 33. Regression tests for Trace canonical group routing, export_http_replay glob filtering, and McpServer list_captures (>256 KiB summary)
+    {
+      const auto cap_reg = temp / "cap-reg-fixes";
+      fs::create_directories(cap_reg / "events");
+      fs::create_directories(cap_reg / "blobs");
+      // 33a. Trace canonical group routing when collided annotation/name labels V8TraceDetail + args.dataJson for a V8TraceFilter payload
+      const auto col_trace_path = cap_reg / "collided.json";
+      Json col_ev{
+          {"name", "V8TraceDetail"},
+          {"cat", "disabled-by-default-v8.detail"},
+          {"pid", 1},
+          {"tid", 2},
+          {"ts", 100},
+          {"args", {{"dataJson", "{\"protocol\":\"v8trace/detail-filter/1\",\"token\":\"t1\",\"valid\":true,\"jscallAccepted\":0,\"jscallFiltered\":0,\"nativeAccepted\":0,\"nativeFiltered\":0,\"unknownSource\":0}"}}}
+      };
+      write_file(col_trace_path, dump(Json{{"traceEvents", Json::array({col_ev})}}), true);
+      Trace col_tr(col_trace_path);
+      int filter_rows = 0, detail_rows = 0;
+      col_tr.each("filter", [&](const Json& row) {
+        ++filter_rows;
+        require_test(str(row.at("event"), "name") == "V8TraceFilter", "Trace must canonicalize collided event name");
+        require_test(str(row.at("record"), "protocol") == "v8trace/detail-filter/1", "Trace must recover dataJson record");
+      });
+      col_tr.each("detail", [&](const Json&) { ++detail_rows; });
+      require_test(filter_rows == 1 && detail_rows == 0, "Trace must route canonicalized V8TraceFilter to filter group only");
+
+      // 33b. export_http_replay wildcard glob url/urlPattern filtering + >256 KiB summary.json in v8trace_list_captures
+      std::string huge_pad(300000, 'x');
+      write_json(cap_reg / "summary.json", {
+          {"schemaVersion", 1},
+          {"captureId", "cap-reg-33"},
+          {"url", "https://api.example/app"},
+          {"startedAt", "2026-12-15T00:00:00Z"},
+          {"captureConclusion", "completed"},
+          {"integrityConclusion", "complete"},
+          {"transport", "native"},
+          {"eventCount", 42},
+          {"padding", huge_pad}
+      });
+      write_file(cap_reg / "events/http.jsonl",
+                 dump(Json{{"requestId", "r1"}, {"kind", "request-complete"}, {"method", "POST"}, {"url", "https://be.example/29.32/Api/search/search"}, {"status", 200}, {"request", {{"method", "POST"}, {"url", "https://be.example/29.32/Api/search/search"}, {"headers", Json::object()}}}, {"response", {{"status", 200}, {"headers", Json::object()}}}, {"postBody", "{\"ok\":1}"}}) + "\n" +
+                 dump(Json{{"requestId", "r2"}, {"kind", "request-complete"}, {"method", "GET"}, {"url", "https://be.example/static/app.js"}, {"status", 200}, {"request", {{"method", "GET"}, {"url", "https://be.example/static/app.js"}, {"headers", Json::object()}}}, {"response", {{"status", 200}, {"headers", Json::object()}}}}) + "\n",
+                 true);
+      auto rep_glob = export_http_replay(cap_reg, {{"urlPattern", "*Api/search/search*"}, {"format", "har"}});
+      require_test(rep_glob.at("matchedRequests").get<uint64_t>() == 1,
+                   "export_http_replay urlPattern glob must match only Api/search/search");
+
+      McpConfig mcfg;
+      mcfg.search.source_root = temp;
+      mcfg.search.index_dir = temp / "mcp-idx";
+      mcfg.search.export_root = temp / "mcp-exp";
+      fs::create_directories(mcfg.search.index_dir);
+      fs::create_directories(mcfg.search.export_root);
+      McpServer srv(mcfg);
+      McpContext ctx;
+      auto cancel = std::make_shared<std::atomic_bool>(false);
+      auto init_reply = srv.dispatch(
+          {{"jsonrpc", "2.0"}, {"id", 0}, {"method", "initialize"},
+           {"params", {{"protocolVersion", "2025-11-25"}, {"capabilities", Json::object()}, {"clientInfo", {{"name", "test"}, {"version", "1"}}}}}},
+          ctx, cancel);
+      require_test(init_reply.status == 200 && init_reply.body.has_value(), "McpServer initialize failed");
+      srv.dispatch({{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}, {"params", Json::object()}}, ctx, cancel);
+      auto reply = srv.dispatch({{"jsonrpc", "2.0"}, {"id", 1}, {"method", "tools/call"},
+                                 {"params", {{"name", "v8trace_list_captures"}, {"arguments", Json::object()}}}},
+                                ctx, cancel);
+      require_test(reply.status == 200 && reply.body.has_value() && reply.body->contains("result"),
+                   "McpServer list_captures failed");
+      auto res_doc = reply.body->at("result").at("structuredContent");
+      bool found_large = false;
+      for (const auto& c : res_doc.at("captures")) {
+        if (str(c, "capture") == "cap-reg-fixes") {
+          require_test(str(c, "captureConclusion") == "completed" &&
+                       c.at("totalEvents").get<uint64_t>() == 42,
+                       "v8trace_list_captures must parse >256 KiB summary.json and read eventCount");
+          found_large = true;
+        }
+      }
+      require_test(found_large, "v8trace_list_captures missed cap-reg-fixes");
+
+      // 34. Layer dedup, sticky prevResponses (>8 intervening), prerequisites, & diff_external_har
+      auto cap_b3 = temp / "cap-batch3";
+      fs::create_directories(cap_b3 / "events");
+      fs::create_directories(cap_b3 / "catalog");
+      write_json(cap_b3 / "summary.json", {{"schemaVersion", 1}, {"captureId", "b3"}, {"captureConclusion", "completed"}, {"integrityConclusion", "complete"}});
+      std::string res_lines;
+      // Prerequisite step 1: sets sid cookie + culture token
+      res_lines += dump(Json{
+          {"requestId", "r-pre"}, {"captureBoundary", {{"layer", "network"}}},
+          {"request", {{"method", "GET"}, {"url", "https://api.example/init"}, {"headers", {{"Accept", "application/json"}}}}},
+          {"response", {{"status", 200}, {"mimeType", "application/json"}, {"headers", {{"Set-Cookie", "sid=cookie_val_999; Path=/"}, {"X-Init-Token", "tok_hdr_abc"}}}}},
+          {"body", "{\"csrf\":\"csrf_json_val_123\"}"}}) + "\n";
+      // 12 intervening noisy asset requests (evicting a plain 8-entry sliding window!)
+      for (int k = 0; k < 12; ++k) {
+        res_lines += dump(Json{
+            {"requestId", "r-js-" + std::to_string(k)}, {"captureBoundary", {{"layer", "network"}}},
+            {"request", {{"method", "GET"}, {"url", "https://api.example/static/chunk_" + std::to_string(k) + ".js"}, {"headers", Json::object()}}},
+            {"response", {{"status", 200}, {"mimeType", "application/javascript"}, {"headers", Json::object()}}},
+            {"body", "console.log(" + std::to_string(k) + ");"}}) + "\n";
+      }
+      // Target request: BOTH document layer (incomplete) and network layer (complete!)
+      res_lines += dump(Json{
+          {"requestId", "r-target-doc"}, {"captureBoundary", {{"layer", "document"}}},
+          {"request", {{"method", "POST"}, {"url", "https://api.example/v2/search"}, {"headers", Json::object()}}},
+          {"response", {{"status", 200}, {"headers", Json::object()}}},
+          {"postBody", "{\"sig\":\"cookie_val_999\"}"}}) + "\n";
+      res_lines += dump(Json{
+          {"requestId", "r-target-net"}, {"captureBoundary", {{"layer", "network"}}},
+          {"request", {{"method", "POST"}, {"url", "https://api.example/v2/search"}, {"headers", {{"Cookie", "sid=cookie_val_999"}, {"x-kpsdk-ct", "dynamic_1"}, {"X-Sig", "cookie_val_999"}}}}},
+          {"response", {{"status", 200}, {"mimeType", "application/json"}, {"headers", Json::object()}}},
+          {"postBody", "{\"sig\":\"cookie_val_999\"}"}}) + "\n";
+      write_file(cap_b3 / "catalog/resources.jsonl", res_lines, true);
+
+      auto rep_b3 = export_http_replay(cap_b3, {{"urlPattern", "*/v2/search*"}, {"format", "both"}});
+      require_test(rep_b3.at("matchedRequests").get<uint64_t>() == 1 && rep_b3.at("prerequisiteCount").get<uint64_t>() == 1,
+                   "export_http_replay deduplicates document/network layers and prepends cookie prerequisite");
+      require_test(str(rep_b3, "pythonScript").find("dynamic/single-use anti-bot header") != std::string::npos,
+                   "export_http_replay annotates volatile anti-bot headers");
+
+      auto vp_b3 = verify_purecalc(cap_b3, {
+          {"url", "*/v2/search*"},
+          {"sinkHeader", "X-Sig"},
+          {"language", "python"},
+          {"engine", "python"},
+          {"code",
+           "def solve(inp):\n"
+           "    for pr in inp.get('prevResponses', []):\n"
+           "        if '/init' in pr.get('url', ''):\n"
+           "            sc = pr.get('headers', {}).get('Set-Cookie', '')\n"
+           "            if 'sid=' in sc:\n"
+           "                return sc.split('sid=', 1)[1].split(';', 1)[0]\n"
+           "    return ''\n"}});
+      require_test(vp_b3.at("totalSamples").get<uint64_t>() == 1 && vp_b3.at("matchedSamples").get<uint64_t>() == 1 && vp_b3.at("verified") == true,
+                   "verify_purecalc layer dedup avoids document-layer duplicate and sticky prevResponses retains /init past 12 assets");
+
+      Json ext_har{{"log", {{"version", "1.2"}, {"entries", Json::array({
+          Json{{"request", {{"method", "POST"}, {"url", "https://api.example/v2/search?q=1"}, {"headers", Json::array({Json{{"name", "Cookie"}, {"value", "sid=cookie_val_999; extra_ck=abc"}}})}, {"postData", {{"text", "{\"sig\":\"other\"}"}}}}},
+               {"response", {{"status", 429}, {"headers", Json::array()}}}}
+      })}}}};
+      auto dext = diff_external_har(cap_b3, {{"har", ext_har}, {"url", "*v2/search*"}});
+      require_test(dext.at("protocol") == "v8trace/external-diff/1" && dext.at("matchedEndpoints").get<uint64_t>() == 1 &&
+                   dext.at("statusMismatchCount").get<uint64_t>() == 1 &&
+                   dext.at("endpointDiffs").at(0).at("missingInCaptureCookies") == Json::array({"extra_ck"}),
+                   "diff_external_har aligns path, detects status mismatch, and reports missing cookies");
+    }
+
+    // 34. Production env-inventory schema, dynamic objectId chaining, query-exit non-null preservation, and JSON+embedded-JWT decode
+    {
+      const auto cap_prod = temp / "cap-prod-env-jwt";
+      fs::create_directories(cap_prod / "catalog");
+      fs::create_directories(cap_prod / "events");
+      write_file(cap_prod / "summary.json", "{\"captureConclusion\":\"collected\",\"integrityConclusion\":\"complete\",\"url\":\"https://target.example/\"}", true);
+      Json nav_prop{{"key", {{"type", "string"}, {"value", "userAgent"}}}, {"kind", "accessor"}, {"configurable", true}, {"enumerable", true}};
+      Json nav_iface{
+          {"name", {{"type", "string"}, {"value", "Navigator"}}},
+          {"prototype", {{"object", {{"type", "heap-reference"}, {"objectId", "p-nav"}}}, {"properties", Json::array({nav_prop})}}},
+          {"statics", {{"object", {{"type", "heap-reference"}, {"objectId", "s-nav"}}}, {"properties", Json::array()}}},
+      };
+      Json inv_row{
+          {"processId", 1},
+          {"threadId", 1},
+          {"record", {
+              {"interfaces", Json::array({nav_iface})},
+              {"global", {{"object", {{"type", "heap-reference"}, {"objectId", "win-1"}}}, {"properties", Json::array()}}},
+          }},
+      };
+      write_file(cap_prod / "catalog/env-inventory.jsonl", dump(inv_row) + "\n", true);
+      std::string env_rows;
+      auto add_env = [&](uint64_t seq, std::string kind, Json pl) {
+        env_rows += dump(Json{{"seq", seq}, {"category", "env"}, {"kind", std::move(kind)}, {"payload", std::move(pl)}}) + "\n";
+      };
+      add_env(1, "native-property-entry", {{"realmId", 2}, {"operationId", "10"}, {"operation", "global-get"}, {"receiver", {{"type", "heap-reference"}, {"instanceType", 299}}}, {"key", {{"type", "string"}, {"value", "navigator"}}}, {"scriptUrl", "https://t.example/app.js"}});
+      add_env(2, "native-property-exit", {{"realmId", 2}, {"operationId", "10"}, {"result", {{"type", "heap-reference"}, {"objectId", "1208"}, {"instanceType", 1058}}}});
+      add_env(3, "native-property-entry", {{"realmId", 2}, {"operationId", "11"}, {"operation", "get-named"}, {"receiver", {{"type", "heap-reference"}, {"objectId", "1208"}, {"instanceType", 1058}}}, {"key", {{"type", "string"}, {"value", "userAgent"}}}, {"scriptUrl", "https://t.example/app.js"}});
+      add_env(4, "native-property-exit", {{"realmId", 2}, {"operationId", "11"}, {"result", {{"type", "string"}, {"value", "Mozilla/5.0 Chrome/151"}}}});
+      add_env(5, "native-property-entry", {{"realmId", 2}, {"operationId", "12"}, {"operation", "global-get"}, {"receiver", {{"type", "heap-reference"}, {"instanceType", 299}}}, {"key", {{"type", "string"}, {"value", "fetch"}}}, {"scriptUrl", "https://t.example/app.js"}});
+      add_env(6, "native-property-exit", {{"realmId", 2}, {"operationId", "12"}, {"result", {{"type", "heap-reference"}, {"objectId", "658"}, {"instanceType", 2064}}}});
+      add_env(7, "native-query-entry", {{"realmId", 2}, {"operationId", "13"}, {"operation", "has"}, {"receiver", {{"type", "heap-reference"}, {"instanceType", 299}}}, {"key", {{"type", "string"}, {"value", "fetch"}}}, {"scriptUrl", "https://t.example/app.js"}});
+      add_env(8, "native-query-exit", {{"realmId", 2}, {"operationId", "13"}, {"outcome", "present"}});
+      write_file(cap_prod / "events/env.jsonl", env_rows, true);
+
+      auto pradar = fingerprint_radar(cap_prod);
+      const auto& nav_top = pradar.at("categories").at("Navigator_UACH").at("topApis");
+      require_test(!nav_top.empty() && str(nav_top.at(0), "api") == "Navigator.userAgent",
+                   "fingerprint_radar must resolve chained Navigator objectId instead of heap-reference");
+      auto pbundle = export_env_bundle(cap_prod);
+      require_test(str(pbundle.at("bundle").at("profile").at("navigator"), "userAgent") == "Mozilla/5.0 Chrome/151",
+                   "export_env_bundle must classify chained Navigator properties into profile.navigator");
+      require_test(str(pbundle.at("bundle").at("interfaces").at("Window").at("fetch"), "type") == "heap-reference",
+                   "native-query-exit without result must not overwrite real fetch value with null");
+      require_test(str(pbundle, "verifyScript").find("root.navigator.permissions") != std::string::npos &&
+                   str(pbundle, "verifyScript").find("root[key] ?? root[name]") != std::string::npos,
+                   "verifyEnvBundle must prefer live instance before DOM constructor");
+
+      const std::string inner_jwt = base64("{\"alg\":\"HS256\",\"typ\":\"JWT\"}") + "." + base64("{\"mode\":\"hsw\"}") + ".sig123";
+      const std::string wrapped_json = "{\"features\":{\"enc\":true},\"c\":{\"type\":\"hsw\",\"req\":\"" + inner_jwt + "\"}}";
+      auto djson = decode_binary_payload({{"base64", base64(wrapped_json)}, {"format", "auto"}});
+      require_test(djson.at("decodedSuccessfully") == true && str(djson, "detectedFormat") == "json" &&
+                   djson.at("decoded").at("embeddedJwts").size() == 1 &&
+                   str(djson.at("decoded").at("embeddedJwts").at(0), "path") == "c.req",
+                   "decode_binary_payload must auto-decode JSON payloads with embedded JWTs");
     }
 
     fs::remove_all(temp);

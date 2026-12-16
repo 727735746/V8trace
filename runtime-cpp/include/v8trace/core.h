@@ -75,6 +75,7 @@ std::string sanitize_utf8(std::string_view raw, size_t max_bytes = std::string_v
 std::vector<std::string> split(std::string_view value, char separator);
 std::string trim(std::string value);
 std::string lower(std::string value);
+bool match_pattern_or_substr(std::string_view text, std::string_view pattern);
 bool safe_uint(const Json& value, bool positive = false);
 uint64_t decimal(std::string_view value);
 
@@ -266,10 +267,12 @@ class Store {
  private:
   uint64_t maximum_bytes_, maximum_events_, maximum_detail_events_;
   uint64_t gap_records_ = 0, diagnostic_bytes_ = 0, primary_events_ = 0, detail_events_ = 0, notice_bytes_ = 0;
+  uint64_t gap_fold_threshold_ = 2000, folded_gap_total_ = 0;
   bool detail_budget_reported_ = false;
   Json diagnostic_options_;
   std::set<std::string> categories_, blobs_, gap_reasons_;
   std::vector<std::string> gap_reason_order_;
+  std::map<std::string, uint64_t> reason_gap_counts_, folded_gap_counts_;
   struct Journal;
   std::unique_ptr<ChunkSpool> stream_;
   std::unique_ptr<Journal> journal_;

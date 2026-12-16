@@ -55,6 +55,9 @@ def main():
         'professional/runtime/src/taint_ingest.cpp',
         'professional/runtime/src/taint_backward.cpp',
         'professional/runtime/src/taint_codegen.cpp',
+        'professional/runtime/src/taint_index.cpp',
+        'professional/runtime/src/taint_forward.cpp',
+        'professional/runtime/src/taint_intersect.cpp',
         'professional/runtime/src/taint.cpp',
     }
     community_stub = 'runtime-cpp/src/community_services.cpp'

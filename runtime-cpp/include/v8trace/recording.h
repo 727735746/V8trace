@@ -120,23 +120,34 @@ class PointerInjectionSession {
 
 class ActionScriptRunner {
  public:
-  ActionScriptRunner(const Json& options, Store& store, Process& process, RecordingControl* control = nullptr);
+  ActionScriptRunner(const Json& options, Store& store, Process& process, RecordingControl* control = nullptr, const uint64_t* closed_windows = nullptr);
   bool enabled() const noexcept { return enabled_; }
   bool done() const noexcept { return !enabled_ || cursor_ >= steps_.size(); }
   void tick();
   Json summary() const;
  private:
   using Clock = std::chrono::steady_clock;
+  std::vector<fs::path> netlog_scan_candidates() const;
+  uint64_t live_netlog_bytes() const;
+  uint64_t live_output_total_bytes() const;
+  bool match_netlog_condition(const std::string& kind, const Json& step, uint64_t from_offset, std::string& evidence_file) const;
+  bool match_cookie_condition(const std::string& cookie_name, uint64_t from_offset, std::string& evidence_source) const;
   const Json& options_;
   Store& store_;
   Process& process_;
   RecordingControl* control_ = nullptr;
+  const uint64_t* closed_windows_ = nullptr;
   bool enabled_ = false;
   Json steps_ = Json::array();
   size_t cursor_ = 0;
   bool waiting_ = false;
+  bool step_active_ = false;
   Clock::time_point wait_until_{};
+  Clock::time_point step_started_at_{};
+  Clock::time_point quiet_since_{};
   Clock::time_point started_at_{};
+  uint64_t quiet_last_bytes_ = UINT64_MAX;
+  uint64_t pre_action_netlog_bytes_ = 0;
   uint64_t executed_ = 0;
   uint64_t failed_ = 0;
   Json log_ = Json::array();

@@ -324,6 +324,41 @@ inline std::string read_blob_or_string(const fs::path& capture_root, const Json&
   return "";
 }
 
+inline std::string read_blob_or_string_safe(const fs::path& capture_root, const Json& value, uint64_t limit,
+                                            bool* truncated_out = nullptr, uint64_t* actual_bytes_out = nullptr) {
+  if (truncated_out) *truncated_out = false;
+  if (actual_bytes_out) *actual_bytes_out = 0;
+  if (value.is_string()) {
+    const auto& s = value.get_ref<const std::string&>();
+    if (actual_bytes_out) *actual_bytes_out = s.size();
+    if (s.size() > limit) {
+      if (truncated_out) *truncated_out = true;
+      return s.substr(0, limit);
+    }
+    return s;
+  }
+  if (value.is_object() && !str(value, "path").empty()) {
+    auto target = fs::canonical(capture_root / path(str(value, "path")));
+    require_arsenal(inside(capture_root, target), "Referenced blob leaves capture root");
+    const uint64_t fsize = fs::file_size(target);
+    if (actual_bytes_out) *actual_bytes_out = fsize;
+    if (fsize <= limit) {
+      auto bytes = read_file(target, limit);
+      if (!str(value, "sha256").empty()) {
+        require_arsenal(sha256(bytes) == str(value, "sha256"), "Referenced blob SHA-256 mismatch");
+      }
+      return bytes;
+    }
+    if (truncated_out) *truncated_out = true;
+    std::ifstream in(target, std::ios::binary);
+    std::string prefix(static_cast<size_t>(limit), '\0');
+    in.read(prefix.data(), static_cast<std::streamsize>(limit));
+    prefix.resize(static_cast<size_t>(in.gcount()));
+    return prefix;
+  }
+  return "";
+}
+
 inline void write_optional_output(const Json& options, std::string_view content, std::string& out_path) {
   const auto output = str(options, "output");
   if (output.empty()) return;
@@ -479,13 +514,96 @@ struct EnvAccess {
   bool on_prototype = false;
 };
 
-inline std::string env_receiver_name(const Json& payload) {
+inline std::string extract_env_text(const Json& val) {
+  if (val.is_string()) return val.get<std::string>();
+  if (val.is_object() && str(val, "type") == "string" && field(val, "value").is_string()) {
+    return val.at("value").get<std::string>();
+  }
+  return "";
+}
+
+inline std::string env_object_id(const Json& ref_obj) {
+  return ref_obj.is_object() ? str(ref_obj, "objectId") : std::string();
+}
+
+inline std::string env_realm_oid_key(const Json& payload, const std::string& oid) {
+  if (oid.empty()) return "";
+  const auto rid = payload.contains("realmId") && !payload.at("realmId").is_null() ? text(payload.at("realmId")) : "";
+  return rid.empty() ? oid : (rid + ":" + oid);
+}
+
+inline std::string infer_env_result_interface(const std::string& target, const std::string& prop) {
+  const auto lp = lower(prop);
+  const bool is_global = (target == "Window" || target == "window" || target == "globalThis" || target == "Window.prototype" || target == "heap-reference" || target.empty());
+  if (is_global) {
+    if (lp == "navigator") return "Navigator";
+    if (lp == "document") return "Document";
+    if (lp == "screen") return "Screen";
+    if (lp == "performance") return "Performance";
+    if (lp == "location") return "Location";
+    if (lp == "history") return "History";
+    if (lp == "crypto") return "Crypto";
+    if (lp == "console") return "Console";
+    if (lp == "localstorage" || lp == "sessionstorage") return "Storage";
+    if (lp == "chrome") return "Chrome";
+    if (lp == "caches") return "CacheStorage";
+    if (lp == "indexeddb") return "IDBFactory";
+    if (lp == "getcomputedstyle") return "CSSStyleDeclaration";
+  }
+  if (target == "Navigator" || target == "Navigator.prototype" || is_global) {
+    if (lp == "permissions") return "Permissions";
+    if (lp == "plugins") return "PluginArray";
+    if (lp == "mimetypes") return "MimeTypeArray";
+    if (lp == "useragentdata") return "NavigatorUAData";
+    if (lp == "serviceworker") return "ServiceWorkerContainer";
+    if (lp == "mediadevices") return "MediaDevices";
+    if (lp == "clipboard") return "Clipboard";
+    if (lp == "connection") return "NetworkInformation";
+    if (lp == "storage") return "StorageManager";
+    if (lp == "useractivation") return "UserActivation";
+  }
+  if (target == "Crypto" || is_global) {
+    if (lp == "subtle") return "SubtleCrypto";
+  }
+  if (target == "Document" || target == "Document.prototype" || is_global) {
+    if (lp == "location") return "Location";
+    if (lp == "fonts") return "FontFaceSet";
+    if (lp == "documentelement" || lp == "body" || lp == "head" || lp == "createelement" || lp == "getelementbyid" || lp == "queryselector") return "Element";
+  }
+  if (lp == "style") return "CSSStyleDeclaration";
+  return "";
+}
+
+inline void propagate_env_result_oid(const std::string& target, const std::string& prop, const Json& payload,
+                                     std::unordered_map<std::string, std::string>& oid_map) {
+  const auto res = payload.contains("result") ? payload.at("result") : field(payload, "accumulatorAfter");
+  const auto oid = env_object_id(res);
+  if (oid.empty()) return;
+  const auto inferred = infer_env_result_interface(target, prop);
+  if (inferred.empty()) return;
+  const auto rkey = env_realm_oid_key(payload, oid);
+  if (!rkey.empty()) oid_map[rkey] = inferred;
+  oid_map.try_emplace(oid, inferred);
+}
+
+inline std::string env_receiver_name(const Json& payload, const std::unordered_map<std::string, std::string>* oid_map = nullptr) {
   if (!str(payload, "target").empty()) return str(payload, "target");
   auto recv = field(payload, "receiver");
   if (recv.is_object()) {
     if (!str(recv, "constructorName").empty()) return str(recv, "constructorName");
     if (!str(recv, "className").empty()) return str(recv, "className");
     if (!str(recv, "name").empty()) return str(recv, "name");
+    const auto oid = env_object_id(recv);
+    if (oid_map && !oid.empty()) {
+      const auto rkey = env_realm_oid_key(payload, oid);
+      if (!rkey.empty()) {
+        if (auto it = oid_map->find(rkey); it != oid_map->end()) return it->second;
+      }
+      if (auto it = oid_map->find(oid); it != oid_map->end()) return it->second;
+    }
+    const auto op = str(payload, "operation");
+    const auto inst_type = field(recv, "instanceType", 0);
+    if (op == "global-get" || op == "global-set" || inst_type == 298 || inst_type == 299) return "Window";
     if (!str(recv, "type").empty()) return str(recv, "type");
   } else if (recv.is_string()) {
     return recv.get<std::string>();
@@ -526,22 +644,42 @@ struct EnvCollectResult {
   bool truncated = false;
 };
 
-inline EnvCollectResult collect_env_accesses(const fs::path& capture_root, const std::string& script_filter,
-                                      uint64_t limit, const std::atomic_bool* stop) {
-  EnvCollectResult res_out;
-  auto& out = res_out.accesses;
-  std::unordered_map<std::string, size_t> pending_op;
-  uint64_t seq = 0;
+struct EnvInvDesc {
+  bool configurable = true, enumerable = true, writable = true, is_accessor = false, on_proto = false;
+};
 
-  // Enrich descriptor metadata from catalog/env-inventory.jsonl if present
-  struct InvDesc { bool configurable = true, enumerable = true, writable = true, is_accessor = false, on_proto = false; };
-  std::unordered_map<std::string, InvDesc> inventory_map;
-  auto ingest_inv_props = [&](const std::string& owner, bool is_proto, const Json& props) {
+inline void load_env_inventory(const fs::path& capture_root,
+                               std::unordered_map<std::string, EnvInvDesc>& inventory_map,
+                               std::unordered_map<std::string, std::string>& object_id_map,
+                               const std::atomic_bool* stop) {
+  auto inv_prop_name = [](const Json& prop) -> std::string {
+    auto n = str(prop, "name", str(prop, "property"));
+    if (!n.empty()) return n;
+    auto key = field(prop, "key");
+    if (key.is_string()) return key.get<std::string>();
+    if (key.is_object() && field(key, "value").is_string()) return str(key, "value");
+    return "";
+  };
+  auto known_global_iface = [](const std::string& prop_name) -> std::string {
+    if (prop_name == "navigator") return "Navigator";
+    if (prop_name == "document") return "Document";
+    if (prop_name == "screen") return "Screen";
+    if (prop_name == "performance") return "Performance";
+    if (prop_name == "location") return "Location";
+    if (prop_name == "history") return "History";
+    if (prop_name == "console") return "Console";
+    if (prop_name == "crypto") return "Crypto";
+    if (prop_name == "localStorage" || prop_name == "sessionStorage") return "Storage";
+    if (prop_name == "window" || prop_name == "self" || prop_name == "top" || prop_name == "parent" ||
+        prop_name == "frames" || prop_name == "globalThis") return "Window";
+    return "";
+  };
+  auto ingest_inv_props = [&](const std::string& owner, bool is_proto, const Json& props, bool record_global_oids = false) {
     if (owner.empty() || !props.is_array()) return;
     for (const auto& prop : props) {
-      const std::string pname = str(prop, "name", str(prop, "property"));
+      const std::string pname = inv_prop_name(prop);
       if (pname.empty()) continue;
-      InvDesc d;
+      EnvInvDesc d;
       d.configurable = field(prop, "configurable", true) == true;
       d.enumerable = field(prop, "enumerable", true) == true;
       d.writable = field(prop, "writable", true) == true;
@@ -549,25 +687,57 @@ inline EnvCollectResult collect_env_accesses(const fs::path& capture_root, const
                       str(prop, "kind") == "accessor" || prop.contains("get") || prop.contains("set");
       d.on_proto = is_proto || field(prop, "onPrototype", false) == true;
       inventory_map[owner + "." + pname] = d;
+      if (record_global_oids && prop.contains("storedValue") && prop.at("storedValue").is_object()) {
+        const auto oid = env_object_id(prop.at("storedValue"));
+        const auto iface = known_global_iface(pname);
+        if (!oid.empty() && !iface.empty()) {
+          const auto rkey = env_realm_oid_key(prop, oid);
+          if (!rkey.empty()) object_id_map.try_emplace(rkey, iface);
+          object_id_map.try_emplace(oid, iface);
+        }
+      }
     }
   };
   stream_jsonl_file(capture_root / "catalog/env-inventory.jsonl", stop, [&](const Json& row) {
     const auto& p0 = row.contains("payload") && row.at("payload").is_object() ? row.at("payload") : row;
     const auto& p = p0.contains("record") && p0.at("record").is_object() ? p0.at("record") : p0;
-    // Production native env-inventory format: {"record":{"interfaces":[{"name":...,"prototypeProperties":[...],"ownProperties":[...]}],"global":{"properties":[...]}}}
+    // Production native env-inventory format: {"record":{"interfaces":[{"name":...,"statics":{"object":...,"prototype":...,"properties":[...]},"prototype":{"object":...,"properties":[...]},...}],"global":{"object":...,"properties":[...]}}}
     if (p.contains("interfaces") && p.at("interfaces").is_array()) {
       for (const auto& iface : p.at("interfaces")) {
         if (!iface.is_object()) continue;
-        const std::string iname = str(iface, "name", str(iface, "interface"));
+        std::string iname = iface.contains("name") ? extract_env_text(iface.at("name")) : std::string();
+        if (iname.empty() && iface.contains("interface")) iname = extract_env_text(iface.at("interface"));
         if (iface.contains("prototypeProperties")) ingest_inv_props(iname, true, iface.at("prototypeProperties"));
         if (iface.contains("properties")) ingest_inv_props(iname, true, iface.at("properties"));
         if (iface.contains("ownProperties")) ingest_inv_props(iname, false, iface.at("ownProperties"));
+        if (iface.contains("statics") && iface.at("statics").is_object()) {
+          const auto& st = iface.at("statics");
+          const auto oid = env_object_id(field(st, "object"));
+          if (!oid.empty() && !iname.empty()) object_id_map.try_emplace(oid, iname);
+          const auto poid = env_object_id(field(st, "prototype"));
+          if (!poid.empty() && !iname.empty()) object_id_map.try_emplace(poid, iname + ".prototype");
+          if (st.contains("properties")) ingest_inv_props(iname, false, st.at("properties"));
+        }
+        if (iface.contains("prototype") && iface.at("prototype").is_object()) {
+          const auto& pr = iface.at("prototype");
+          const auto poid = env_object_id(field(pr, "object"));
+          if (!poid.empty() && !iname.empty()) object_id_map.try_emplace(poid, iname + ".prototype");
+          if (pr.contains("properties")) ingest_inv_props(iname, true, pr.at("properties"));
+        }
       }
     }
     if (p.contains("global") && p.at("global").is_object()) {
       const auto& g = p.at("global");
-      if (g.contains("properties")) ingest_inv_props("Window", false, g.at("properties"));
-      if (g.contains("ownProperties")) ingest_inv_props("Window", false, g.at("ownProperties"));
+      if (g.contains("object") && g.at("object").is_object()) {
+        const auto oid = str(g.at("object"), "objectId");
+        if (!oid.empty()) object_id_map.try_emplace(oid, "Window");
+      }
+      if (g.contains("prototype") && g.at("prototype").is_object()) {
+        const auto oid = str(g.at("prototype"), "objectId");
+        if (!oid.empty()) object_id_map.try_emplace(oid, "Window");
+      }
+      if (g.contains("properties")) ingest_inv_props("Window", false, g.at("properties"), true);
+      if (g.contains("ownProperties")) ingest_inv_props("Window", false, g.at("ownProperties"), true);
     }
     // Flat fixture format: {"interface":..., "properties":[...]}
     const std::string owner = str(p, "interface", str(p, "target", str(p, "owner")));
@@ -577,6 +747,18 @@ inline EnvCollectResult collect_env_accesses(const fs::path& capture_root, const
     }
     return inventory_map.size() < 200000;
   });
+}
+
+inline EnvCollectResult collect_env_accesses(const fs::path& capture_root, const std::string& script_filter,
+                                      uint64_t limit, const std::atomic_bool* stop) {
+  EnvCollectResult res_out;
+  auto& out = res_out.accesses;
+  std::unordered_map<std::string, size_t> pending_op;
+  uint64_t seq = 0;
+
+  std::unordered_map<std::string, EnvInvDesc> inventory_map;
+  std::unordered_map<std::string, std::string> object_id_map;
+  load_env_inventory(capture_root, inventory_map, object_id_map, stop);
 
   auto apply_descriptor = [&](EnvAccess& acc, const Json& payload) {
     if (payload.contains("descriptor") && payload.at("descriptor").is_object()) {
@@ -608,7 +790,8 @@ inline EnvCollectResult collect_env_accesses(const fs::path& capture_root, const
     const auto payload = field(row, "payload", Json::object());
     if (!payload.is_object()) return true;
     const auto source = field(payload, "source", Json::object());
-    const auto script_url = !str(payload, "scriptUrl").empty() ? str(payload, "scriptUrl") : str(source, "scriptUrl");
+    const auto script_url = !str(payload, "scriptUrl").empty() ? str(payload, "scriptUrl")
+                          : (!str(source, "scriptUrl").empty() ? str(source, "scriptUrl") : str(source, "url"));
     if (!script_filter.empty() && script_url.find(script_filter) == std::string::npos) return true;
 
     if (kind == "native-property-entry" || kind == "native-query-entry") {
@@ -616,7 +799,7 @@ inline EnvCollectResult collect_env_accesses(const fs::path& capture_root, const
       if (prop.empty()) return true;
       if (out.size() >= limit) { res_out.truncated = true; return false; }
       EnvAccess acc;
-      acc.target = env_receiver_name(payload);
+      acc.target = env_receiver_name(payload, &object_id_map);
       acc.property = prop;
       acc.operation = str(payload, "operation", kind);
       acc.script_url = script_url;
@@ -634,10 +817,16 @@ inline EnvCollectResult collect_env_accesses(const fs::path& capture_root, const
         if (kind == "native-property-interrupted") {
           acc.error_name = str(field(payload, "exception"), "name", "Error");
         } else {
-          auto res = payload.contains("result") ? payload.at("result") : field(payload, "accumulatorAfter");
-          auto [vt, vp] = env_value_summary(res);
-          acc.value_type = std::move(vt);
-          acc.value_preview = std::move(vp);
+          if (kind == "native-query-exit" && str(payload, "outcome") == "absent") {
+            acc.confirmed_absent = true;
+          }
+          if (payload.contains("result") || payload.contains("accumulatorAfter")) {
+            auto res = payload.contains("result") ? payload.at("result") : field(payload, "accumulatorAfter");
+            auto [vt, vp] = env_value_summary(res);
+            acc.value_type = std::move(vt);
+            acc.value_preview = std::move(vp);
+            propagate_env_result_oid(acc.target, acc.property, payload, object_id_map);
+          }
         }
         pending_op.erase(it);
       }
@@ -646,7 +835,7 @@ inline EnvCollectResult collect_env_accesses(const fs::path& capture_root, const
       if (prop.empty()) return true;
       if (out.size() >= limit) { res_out.truncated = true; return false; }
       EnvAccess acc;
-      acc.target = env_receiver_name(payload);
+      acc.target = env_receiver_name(payload, &object_id_map);
       acc.property = prop;
       acc.operation = str(payload, "kind", kind);
       auto res = payload.contains("result") ? payload.at("result") : field(payload, "value");

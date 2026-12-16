@@ -24,7 +24,9 @@ double started_us(const Json& row) {
 
 void import_causality(Trace& trace,Store& store,const Json& options) {
   if(field(options,"httpRootTrace",false)!=true) return;
-  uint64_t records=0,invalid=0;
+  const std::string noise_filter=str(options,"causalNoiseFilter","none");
+  const bool filter_noise=(noise_filter=="renderer-and-http");
+  uint64_t records=0,invalid=0,filtered_noise=0;
   auto accept=[&](const Json& row) {
     const auto& record=row.at("record");const auto& event=row.at("event");
     const bool compact=str(event,"name")=="V8TraceCausalEvent";
@@ -32,16 +34,18 @@ void import_causality(Trace& trace,Store& store,const Json& options) {
     auto schema=str(record,"schema");
     bool valid=record.is_object() && (schema=="v8trace/browser/1" || schema=="v8trace/causality/1") && str(record,"protocol")=="v8trace/causality/1" && !str(record,"producerId").empty() && field(record,"epoch").is_string() && !str(record,"kind").empty() && str(event,"cat").find("disabled-by-default-v8.causality")!=std::string::npos;
     if(compact && str(record,"storageProtocol")!="v8trace/causal-event/2")valid=false;
+    if(!valid && filter_noise) {++filtered_noise;return;}
     if(!valid) {++invalid;store.gap("causality-invalid-native-record",{{"nativeIndex",row.at("index")}});}
     Json scope{{"processId",field(event,"pid")},{"threadId",field(event,"tid")},{"traceTimestampMicroseconds",field(event,"ts")},{"recordingWindow",field(event,"v8traceWindow",0)},{"nativeIndex",row.at("index")},{"fidelity","native-causal-ledger"},{"envelopeValid",valid}};
     if(store.event("causality",str(record,"kind","invalid-native-record"),record,scope)) ++records;
   };
   trace.each("browser",accept);trace.each("causality",accept);
+  if(filtered_noise>0) store.notice("causality-noise-filtered",{{"noiseFilter",noise_filter},{"filteredInvalidNativeRecords",filtered_noise}});
   // A zero-record native ledger is not an integrity failure: the shipped
   // Chromium binary carries no causality collector. The import stage then
   // derives an explicit runtime root chain from catalog/resources.jsonl.
   if(!records)store.gap("causality-native-stream-missing",{{"nativeCollector",false},{"httpRootTrace",true},{"fallback","runtime-derived-catalog-root-chain"}},false);
-  store.json("causality-summary.json",{{"protocol","v8trace/causality/1"},{"mode",records?"native":"runtime-derived-pending"},{"nativeCollector",records>0},{"records",records},{"invalid",invalid},{"completeCausality",false},{"completion",records?"per-root-collector-proof-required":"runtime-derived-root-chain; native-collector-proof-unavailable"},{"rawEnvelopesPreserved",true},{"crossThreadOrderInferred",false}});
+  store.json("causality-summary.json",{{"protocol","v8trace/causality/1"},{"mode",records?"native":"runtime-derived-pending"},{"nativeCollector",records>0},{"records",records},{"invalid",invalid},{"noiseFilter",noise_filter},{"filteredNoiseRecords",filtered_noise},{"filteredInvalidNativeRecords",filtered_noise},{"completeCausality",false},{"completion",records?"per-root-collector-proof-required":"runtime-derived-root-chain; native-collector-proof-unavailable"},{"rawEnvelopesPreserved",true},{"crossThreadOrderInferred",false}});
 }
 
 void derive_runtime_causality(Store& store,const Json& options) {

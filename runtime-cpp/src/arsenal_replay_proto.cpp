@@ -6,38 +6,187 @@
 namespace v8trace {
 using namespace v8trace::arsenal_detail;
 
+namespace {
+std::string http_row_layer(const Json& payload) {
+  auto layer = lower(str(field(payload, "captureBoundary", Json::object()), "layer"));
+  if (layer.empty()) layer = lower(str(payload, "nativeLayer"));
+  return layer;
+}
+
+std::vector<Json> select_http_layer_rows(const std::vector<Json>& raw_rows, std::string_view mode, bool deduplicate_layers) {
+  if (mode == "all" || (!deduplicate_layers && mode == "auto")) return raw_rows;
+  if (mode == "network" || mode == "document") {
+    std::vector<Json> out;
+    for (const auto& r : raw_rows) {
+      const auto& p = r.contains("payload") && r.at("payload").is_object() ? r.at("payload") : r;
+      if (http_row_layer(p) == mode) out.push_back(r);
+    }
+    return out;
+  }
+  bool has_network = false;
+  std::set<std::string> network_keys;
+  for (const auto& r : raw_rows) {
+    const auto& p = r.contains("payload") && r.at("payload").is_object() ? r.at("payload") : r;
+    if (http_row_layer(p) == "network") {
+      has_network = true;
+      const auto req = field(p, "request", Json::object());
+      const auto pb = field(p, "postBody", Json::object());
+      network_keys.insert(str(req, "method", "GET") + "|" + str(req, "url") + "|" + str(pb, "sha256"));
+    }
+  }
+  if (!has_network) return raw_rows;
+  std::vector<Json> out;
+  out.reserve(raw_rows.size());
+  for (const auto& r : raw_rows) {
+    const auto& p = r.contains("payload") && r.at("payload").is_object() ? r.at("payload") : r;
+    const auto layer = http_row_layer(p);
+    if (layer == "network") {
+      out.push_back(r);
+    } else if (layer != "document" && layer != "renderer") {
+      const auto req = field(p, "request", Json::object());
+      const auto pb = field(p, "postBody", Json::object());
+      const std::string key = str(req, "method", "GET") + "|" + str(req, "url") + "|" + str(pb, "sha256");
+      if (!network_keys.contains(key)) out.push_back(r);
+    }
+  }
+  return out;
+}
+
+bool is_volatile_antibot_header(std::string_view name_lower) {
+  return name_lower.starts_with("x-kpsdk-") || name_lower.starts_with("x-px-") ||
+         name_lower == "x-csrf-token" || name_lower == "x-xsrf-token" ||
+         name_lower == "cf-turnstile-response";
+}
+
+bool is_sticky_prev_response(const Json& req, const Json& res, std::string_view resp_bytes) {
+  const auto res_headers = field(res, "headers", Json::object());
+  if (res_headers.is_object()) {
+    for (auto it = res_headers.begin(); it != res_headers.end(); ++it) {
+      const auto lk = lower(it.key());
+      if (lk == "set-cookie" || lk.starts_with("x-kpsdk") || lk.find("token") != std::string::npos || lk == "authorization") {
+        return true;
+      }
+    }
+  }
+  const auto boundary = field(res, "captureBoundary", Json::object());
+  const auto mime = lower(str(res, "mimeType"));
+  const auto req_url = lower(str(req, "url"));
+  if (mime.find("html") != std::string::npos || req_url.ends_with("/") || str(boundary, "secFetchDest") == "document") {
+    return true;
+  }
+  if (!resp_bytes.empty() && (resp_bytes.front() == '{' || resp_bytes.front() == '[')) return true;
+  if (resp_bytes.find("<html") != std::string::npos || resp_bytes.find("csrf") != std::string::npos) return true;
+  return false;
+}
+}  // namespace
+
 Json export_http_replay(const fs::path& capture_dir, const Json& options, const std::atomic_bool* stop) {
   check_arsenal_cancel(stop);
   const auto root = fs::canonical(capture_dir);
   require_arsenal(fs::is_regular_file(root / "summary.json"), "Capture directory must contain finalized summary.json");
   const auto request_filter = str(options, "requestId");
-  const auto url_filter = str(options, "url");
+  const auto url_filter = !str(options, "url").empty() ? str(options, "url") : (!str(options, "urlPattern").empty() ? str(options, "urlPattern") : str(options, "url_pattern"));
   const auto format = str(options, "format", "both");
   require_arsenal(format == "har" || format == "python" || format == "both", "format must be har, python, or both");
   const auto client = str(options, "pythonClient", "chrome_tls");
   require_arsenal(client == "chrome_tls" || client == "curl_cffi" || client == "requests", "pythonClient must be chrome_tls, curl_cffi, or requests");
+  const auto layer_mode = lower(str(options, "layer", "auto"));
+  require_arsenal(layer_mode == "auto" || layer_mode == "network" || layer_mode == "document" || layer_mode == "all",
+                  "layer must be auto, network, document, or all");
+  const bool dedup_layers = field(options, "deduplicateLayers", true) == true;
+  const bool include_prereqs = field(options, "includePrerequisites", true) == true;
   const uint64_t limit = field(options, "limit", 500ULL).get<uint64_t>();
 
-  Json rows = Json::array();
+  std::vector<Json> all_raw_rows;
   uint64_t http_scanned = 0;
-  bool http_truncated = false;
-  auto collect_http = [&](const fs::path& file) {
+  auto scan_all_http = [&](const fs::path& file) {
     return stream_jsonl_file(file, stop, [&](Json row) {
       ++http_scanned;
       const auto& payload = row.contains("payload") && row.at("payload").is_object() ? row.at("payload") : row;
-      const auto req_id = str(payload, "requestId");
-      const auto req = field(payload, "request", Json::object());
-      const auto url = str(req, "url");
+      const auto url = str(field(payload, "request", Json::object()), "url");
       if (url.empty()) return true;
-      if (!request_filter.empty() && req_id != request_filter) return true;
-      if (!url_filter.empty() && url.find(url_filter) == std::string::npos) return true;
-      if (rows.size() >= limit) { http_truncated = true; return false; }
-      rows.push_back(std::move(row));
+      all_raw_rows.push_back(std::move(row));
       return true;
     });
   };
-  collect_http(root / "catalog/resources.jsonl");
-  if (rows.empty()) collect_http(root / "events/http.jsonl");
+  scan_all_http(root / "catalog/resources.jsonl");
+  if (all_raw_rows.empty()) scan_all_http(root / "events/http.jsonl");
+  auto layer_rows = select_http_layer_rows(all_raw_rows, layer_mode, dedup_layers);
+
+  std::vector<size_t> matched_indices;
+  bool http_truncated = false;
+  for (size_t idx = 0; idx < layer_rows.size(); ++idx) {
+    const auto& payload = layer_rows[idx].contains("payload") && layer_rows[idx].at("payload").is_object() ? layer_rows[idx].at("payload") : layer_rows[idx];
+    const auto req_id = str(payload, "requestId");
+    const auto url = str(field(payload, "request", Json::object()), "url");
+    if (!request_filter.empty() && req_id != request_filter) continue;
+    if (!url_filter.empty() && !match_pattern_or_substr(url, url_filter)) continue;
+    if (matched_indices.size() >= limit) { http_truncated = true; break; }
+    matched_indices.push_back(idx);
+  }
+
+  std::set<size_t> prereq_indices;
+  Json prerequisite_info = Json::array();
+  if (include_prereqs && (!request_filter.empty() || !url_filter.empty()) && !matched_indices.empty()) {
+    const size_t max_target_idx = matched_indices.back();
+    std::set<size_t> matched_set(matched_indices.begin(), matched_indices.end());
+    std::set<std::string> target_cookie_names;
+    std::set<std::string> target_header_vals;
+    for (size_t mi : matched_indices) {
+      const auto& p = layer_rows[mi].contains("payload") && layer_rows[mi].at("payload").is_object() ? layer_rows[mi].at("payload") : layer_rows[mi];
+      const auto req = field(p, "request", Json::object());
+      const auto hdrs = field(req, "headers", Json::object());
+      if (hdrs.is_object()) {
+        for (auto it = hdrs.begin(); it != hdrs.end(); ++it) {
+          const auto lk = lower(it.key());
+          const auto val = text(it.value());
+          if (lk == "cookie") {
+            for (const auto& part : split(val, ';')) {
+              auto eq = part.find('=');
+              if (eq != std::string::npos) {
+                auto cn = lower(trim(part.substr(0, eq)));
+                if (!cn.empty()) target_cookie_names.insert(cn);
+              }
+            }
+          } else if (val.size() >= 8) {
+            target_header_vals.insert(val);
+          }
+        }
+      }
+    }
+    for (size_t ci = 0; ci < max_target_idx && prereq_indices.size() < 20; ++ci) {
+      if (matched_set.contains(ci)) continue;
+      const auto& p = layer_rows[ci].contains("payload") && layer_rows[ci].at("payload").is_object() ? layer_rows[ci].at("payload") : layer_rows[ci];
+      const auto res = field(p, "response", Json::object());
+      const auto rhdrs = field(res, "headers", Json::object());
+      std::vector<std::string> reasons;
+      if (rhdrs.is_object()) {
+        for (auto it = rhdrs.begin(); it != rhdrs.end(); ++it) {
+          const auto lk = lower(it.key());
+          if (lk == "set-cookie") {
+            for (const auto& part : split(text(it.value()), '\n')) {
+              auto eq = part.find('=');
+              if (eq != std::string::npos) {
+                auto cn = lower(trim(part.substr(0, eq)));
+                if (target_cookie_names.contains(cn)) reasons.push_back("set-cookie:" + cn);
+              }
+            }
+          } else if (target_header_vals.contains(text(it.value()))) {
+            reasons.push_back("response-header:" + it.key());
+          }
+        }
+      }
+      if (!reasons.empty()) {
+        prereq_indices.insert(ci);
+        prerequisite_info.push_back({{"requestId", str(p, "requestId")}, {"url", str(field(p, "request", Json::object()), "url")}, {"reasons", reasons}});
+      }
+    }
+  }
+
+  Json rows = Json::array();
+  for (size_t pi : prereq_indices) rows.push_back(layer_rows[pi]);
+  for (size_t mi : matched_indices) rows.push_back(layer_rows[mi]);
+  const size_t prereq_count = prereq_indices.size();
 
   Json har_entries = Json::array();
   Json chained_deps = Json::array();
@@ -136,7 +285,9 @@ Json export_http_replay(const fs::path& capture_dir, const Json& options, const 
   };
 
   uint64_t matched = 0;
-  for (const auto& row : rows) {
+  for (size_t row_idx = 0; row_idx < rows.size(); ++row_idx) {
+    const auto& row = rows[row_idx];
+    const bool is_prereq = (row_idx < prereq_count);
     check_arsenal_cancel(stop);
     const auto& payload = row.contains("payload") && row.at("payload").is_object() ? row.at("payload") : row;
     const auto req_id = str(payload, "requestId");
@@ -144,8 +295,8 @@ Json export_http_replay(const fs::path& capture_dir, const Json& options, const 
     const auto res = field(payload, "response", Json::object());
     const auto url = str(req, "url");
     if (url.empty()) continue;
-    if (!request_filter.empty() && req_id != request_filter) continue;
-    if (!url_filter.empty() && url.find(url_filter) == std::string::npos) continue;
+    if (!is_prereq && !request_filter.empty() && req_id != request_filter) continue;
+    if (!is_prereq && !url_filter.empty() && !match_pattern_or_substr(url, url_filter)) continue;
 
     const auto method = str(req, "method", "GET");
     Json req_headers_arr = Json::array();
@@ -168,9 +319,9 @@ Json export_http_replay(const fs::path& capture_dir, const Json& options, const 
       }
     }
 
-    std::string post_bytes = read_blob_or_string(root, field(payload, "postBody"), 16777216);
-    std::string resp_bytes = read_blob_or_string(root, field(payload, "body"), 2097152);
-    if (resp_bytes.empty()) resp_bytes = read_blob_or_string(root, field(payload, "responseBody"), 2097152);
+    std::string post_bytes = read_blob_or_string_safe(root, field(payload, "postBody"), 16777216);
+    std::string resp_bytes = read_blob_or_string_safe(root, field(payload, "body"), 33554432);
+    if (resp_bytes.empty()) resp_bytes = read_blob_or_string_safe(root, field(payload, "responseBody"), 33554432);
     Json res_headers_arr = Json::array();
     std::vector<std::string> set_cookies;
     std::string resp_mime = str(res, "mimeType");
@@ -229,15 +380,25 @@ Json export_http_replay(const fs::path& capture_dir, const Json& options, const 
     });
 
     ++matched;
-    py << "# Request " << matched << " (requestId=" << req_id << ", observedStatus=" << status << ")\n";
+    py << "# Request " << matched << (is_prereq ? " [PREREQUISITE]" : "") << " (requestId=" << req_id << ", observedStatus=" << status << ")\n";
     py << "headers_" << matched << " = {\n";
     std::vector<std::string> emitted_header_order;
+    std::vector<std::string> volatile_notes;
     for (const auto& [hk, hv] : ordered_headers) {
       if (lower(hk) == "content-length" || lower(hk) == "host" || hk.starts_with(':')) continue;
+      if (is_volatile_antibot_header(lower(hk))) volatile_notes.push_back(hk);
       emitted_header_order.push_back(hk);
       py << "    " << py_quote_string(hk) << ": " << format_py_chained_string(hv, matched, "header:" + hk) << ",\n";
     }
     py << "}\n";
+    if (!volatile_notes.empty()) {
+      py << "# NOTE: dynamic/single-use anti-bot header(s) detected: ";
+      for (size_t vi = 0; vi < volatile_notes.size(); ++vi) {
+        if (vi) py << ", ";
+        py << volatile_notes[vi];
+      }
+      py << " (regenerate from pure-calc/challenge before replay)\n";
+    }
     std::string order_kw;
     if (client == "chrome_tls" && !emitted_header_order.empty()) {
       py << "headers_order_" << matched << " = [";
@@ -380,7 +541,13 @@ Json export_http_replay(const fs::path& capture_dir, const Json& options, const 
       {"protocol", "v8trace/http-replay/2"},
       {"sourceModified", false},
       {"capture", utf8(root)},
-      {"matchedRequests", matched},
+      {"layer", layer_mode},
+      {"deduplicateLayers", dedup_layers},
+      {"includePrerequisites", include_prereqs},
+      {"prerequisiteCount", prereq_count},
+      {"prerequisites", prerequisite_info},
+      {"matchedRequests", matched - prereq_count},
+      {"exportedEntries", matched},
       {"chainedDependencies", chained_deps},
       {"websocketFrameCount", ws_frames.size()},
       {"websocketFrames", ws_frames},
@@ -401,7 +568,7 @@ Json slice_http_root(const fs::path& capture_dir, const Json& options, const std
   const auto root = fs::canonical(capture_dir);
   require_arsenal(fs::is_regular_file(root / "summary.json"), "Capture directory must contain finalized summary.json");
   const auto req_root_id = str(options, "rootId");
-  const auto url_filter = str(options, "url");
+  const auto url_filter = !str(options, "url").empty() ? str(options, "url") : (!str(options, "urlPattern").empty() ? str(options, "urlPattern") : str(options, "url_pattern"));
   const auto req_id_filter = str(options, "requestId");
 
   Json slice{
@@ -415,21 +582,24 @@ Json slice_http_root(const fs::path& capture_dir, const Json& options, const std
                           (!req_root_id.empty() || !url_filter.empty());
   if (can_causal) {
     std::atomic_bool local_cancel = false;
-    CausalityEngine engine(root, fs::temp_directory_path(), Sink{}, &local_cancel);
+    const fs::path causal_idx_dir = !str(options, "indexDir").empty()
+        ? path(str(options, "indexDir"))
+        : (fs::temp_directory_path() / "v8trace-causal-cache");
+    CausalityEngine engine(root, causal_idx_dir, Sink{}, &local_cancel, true);
     auto roots_page = engine.roots({{"limit", 500}}, &local_cancel);
     const auto gen = str(roots_page, "generation");
     std::string chosen_root = req_root_id;
     if (chosen_root.empty()) {
       for (const auto& r : roots_page.at("rows")) {
         auto u = str(field(r, "request", Json::object()), "url");
-        if (u.find(url_filter) != std::string::npos) {
+        if (match_pattern_or_substr(u, url_filter)) {
           chosen_root = str(r, "rootId");
           break;
         }
       }
     }
     if (!chosen_root.empty()) {
-      EvidenceViewer viewer(root, Sink{}, stop);
+      EvidenceViewer viewer(root, Sink{}, stop, !str(options, "indexDir").empty() ? causal_idx_dir : fs::path{}, {"http", "jscall"});
       auto root_info = engine.root({{"rootId", chosen_root}, {"generation", gen}, {"limit", 50}}, &local_cancel);
       auto checkpoints = engine.checkpoints({{"rootId", chosen_root}, {"generation", gen}, {"direction", "upstream"}, {"limit", 500}}, &local_cancel);
       auto funcs = causal_functions(engine, viewer, {{"rootId", chosen_root}, {"generation", gen}, {"channel", "jscall"}, {"direction", "upstream"}, {"limit", 200}}, &local_cancel);
@@ -511,10 +681,12 @@ Json slice_http_root(const fs::path& capture_dir, const Json& options, const std
   Json calls = Json::array();
   for (const auto& row : read_jsonl_rows(root / "events/jscall.jsonl", 5000, stop)) {
     const auto p = field(row, "payload", Json::object());
-    auto su = str(p, "scriptUrl");
+    const auto src = field(p, "source", Json::object());
+    auto su = str(p, "scriptUrl", str(src, "url", str(src, "scriptUrl")));
+    auto fn = str(p, "functionName", str(field(p, "function", Json::object()), "name"));
     if (!su.empty()) scripts.insert(su);
-    if (calls.size() < 500) {
-      calls.push_back({{"functionName", str(p, "functionName")}, {"scriptUrl", su}, {"phase", str(p, "phase")}});
+    if (calls.size() < 500 && (!fn.empty() || !su.empty())) {
+      calls.push_back({{"functionName", fn}, {"scriptUrl", su}, {"phase", str(p, "phase")}});
     }
   }
   slice["mode"] = "request-window-slice";
@@ -1183,7 +1355,7 @@ Json decode_binary_payload(const Json& options, const std::atomic_bool* stop) {
   } else if (!str(options, "capture").empty()) {
     const auto root = fs::canonical(path(str(options, "capture")));
     const auto req_id = str(options, "requestId");
-    const auto url_filter = str(options, "url");
+    const auto url_filter = !str(options, "url").empty() ? str(options, "url") : (!str(options, "urlPattern").empty() ? str(options, "urlPattern") : str(options, "url_pattern"));
     const auto body_kind = lower(str(options, "bodyKind", "auto"));
     auto scan = [&](const fs::path& file) {
       return stream_jsonl_file(file, stop, [&](const Json& row) {
@@ -1191,7 +1363,7 @@ Json decode_binary_payload(const Json& options, const std::atomic_bool* stop) {
         const auto rid = str(p, "requestId");
         const auto url = str(field(p, "request", Json::object()), "url", str(p, "url"));
         if (!req_id.empty() && rid != req_id) return true;
-        if (!url_filter.empty() && url.find(url_filter) == std::string::npos) return true;
+        if (!url_filter.empty() && !match_pattern_or_substr(url, url_filter)) return true;
         auto try_blob = [&](const char* field_name) -> bool {
           if (!p.contains(field_name) || p[field_name].is_null()) return false;
           auto b = read_blob_or_string(root, p[field_name], 4194304);
@@ -1327,6 +1499,44 @@ Json decode_binary_payload(const Json& options, const std::atomic_bool* stop) {
         candidates.push_back({{"format", "msgpack"}, {"decoded", val}});
         if (detected == "raw") { detected = "msgpack"; decoded = std::move(val); }
       }
+    } else if (name == "json") {
+      auto t = trim(raw);
+      if (!t.empty() && (t.front() == '{' || t.front() == '[')) {
+        try {
+          Json parsed = parse(t);
+          Json embedded_jwts = Json::array();
+          std::function<void(const Json&, const std::string&, int)> scan_jwts = [&](const Json& v, const std::string& path_acc, int depth) {
+            if (depth > 6 || embedded_jwts.size() >= 16) return;
+            if (v.is_string()) {
+              Json jwt;
+              const auto& sv = v.get_ref<const std::string&>();
+              if (sv.size() >= 16 && sv.find('.') != std::string::npos && try_jwt(sv, jwt)) {
+                embedded_jwts.push_back({{"path", path_acc}, {"jwt", std::move(jwt)}});
+              }
+            } else if (v.is_object()) {
+              for (auto it = v.begin(); it != v.end() && embedded_jwts.size() < 16; ++it) {
+                scan_jwts(it.value(), path_acc.empty() ? it.key() : (path_acc + "." + it.key()), depth + 1);
+              }
+            } else if (v.is_array()) {
+              for (size_t idx = 0; idx < v.size() && idx < 64 && embedded_jwts.size() < 16; ++idx) {
+                scan_jwts(v[idx], path_acc + "[" + std::to_string(idx) + "]", depth + 1);
+              }
+            }
+          };
+          scan_jwts(parsed, "", 0);
+          Json cand{{"format", "json"}, {"decoded", parsed}};
+          if (!embedded_jwts.empty()) cand["embeddedJwts"] = embedded_jwts;
+          candidates.push_back(std::move(cand));
+          if (detected == "raw") {
+            detected = "json";
+            if (!embedded_jwts.empty()) {
+              decoded = {{"json", std::move(parsed)}, {"embeddedJwts", std::move(embedded_jwts)}};
+            } else {
+              decoded = std::move(parsed);
+            }
+          }
+        } catch (...) {}
+      }
     } else if (name == "cbor") {
       size_t pos = 0; Json val;
       if (decode_cbor_value(bytes, n, pos, val) && pos == n && (fmt == "cbor" || val.is_object() || val.is_array())) {
@@ -1340,6 +1550,7 @@ Json decode_binary_payload(const Json& options, const std::atomic_bool* stop) {
     try_fmt("jwt");
     try_fmt("compressed");
     try_fmt("grpc");
+    try_fmt("json");
     try_fmt("msgpack");
     try_fmt("cbor");
     try_fmt("protobuf");
@@ -1488,20 +1699,53 @@ Json verify_purecalc(const fs::path& capture_dir, const Json& options, const std
       }
       return {};
     };
-    Json prev_responses = Json::array();
+    const auto layer_mode = lower(str(options, "layer", "auto"));
+    require_arsenal(layer_mode == "auto" || layer_mode == "network" || layer_mode == "document" || layer_mode == "all",
+                    "verify_purecalc layer must be auto, network, document, or all");
+    Json sticky_prev_responses = Json::array();
+    Json recent_prev_responses = Json::array();
+    uint64_t seq_cursor = 0;
+    auto build_merged_prev = [&]() {
+      Json merged = Json::array();
+      std::vector<std::pair<uint64_t, const Json*>> combined;
+      std::unordered_set<uint64_t> seen_ids;
+      for (const auto& sp : sticky_prev_responses) {
+        const uint64_t sid = field(sp, "_seq", 0ULL).get<uint64_t>();
+        if (seen_ids.insert(sid).second) combined.emplace_back(sid, &sp);
+      }
+      for (const auto& rp : recent_prev_responses) {
+        const uint64_t sid = field(rp, "_seq", 0ULL).get<uint64_t>();
+        if (seen_ids.insert(sid).second) combined.emplace_back(sid, &rp);
+      }
+      std::sort(combined.begin(), combined.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+      for (const auto& [sid, item] : combined) {
+        (void)sid;
+        Json clean = *item;
+        clean.erase("_seq");
+        merged.push_back(std::move(clean));
+      }
+      return merged;
+    };
     auto scan_samples = [&](const fs::path& file) {
-      return stream_jsonl_file(file, stop, [&](const Json& row) {
-        if (samples.size() >= max_samples) return false;
+      std::vector<Json> file_rows;
+      stream_jsonl_file(file, stop, [&](Json row) {
+        file_rows.push_back(std::move(row));
+        return true;
+      });
+      auto filtered_rows = select_http_layer_rows(file_rows, layer_mode, true);
+      for (const auto& row : filtered_rows) {
+        if (samples.size() >= max_samples) break;
         const auto& p = row.contains("payload") && row.at("payload").is_object() ? row.at("payload") : row;
         const auto req = field(p, "request", Json::object());
         const auto res = field(p, "response", Json::object());
         const auto url = str(req, "url");
-        if (url.empty()) return true;
+        if (url.empty()) continue;
         const auto headers = field(req, "headers", Json::object());
-        std::string resp_bytes = read_blob_or_string(root, field(p, "body"), 262144);
-        if (resp_bytes.empty()) resp_bytes = read_blob_or_string(root, field(p, "responseBody"), 262144);
+        std::string resp_bytes = read_blob_or_string_safe(root, field(p, "body"), 262144);
+        if (resp_bytes.empty()) resp_bytes = read_blob_or_string_safe(root, field(p, "responseBody"), 262144);
         auto record_prev_response = [&]() {
           Json pr{
+              {"_seq", ++seq_cursor},
               {"url", url},
               {"status", field(res, "status", 0)},
               {"headers", field(res, "headers", Json::object())},
@@ -1512,12 +1756,16 @@ Json verify_purecalc(const fs::path& capture_dir, const Json& options, const std
               try { pr["bodyJson"] = parse(resp_bytes); } catch (...) {}
             }
           }
-          if (prev_responses.size() >= 8) prev_responses.erase(prev_responses.begin());
-          prev_responses.push_back(std::move(pr));
+          if (is_sticky_prev_response(req, res, resp_bytes)) {
+            if (sticky_prev_responses.size() >= 16) sticky_prev_responses.erase(sticky_prev_responses.begin());
+            sticky_prev_responses.push_back(pr);
+          }
+          if (recent_prev_responses.size() >= 8) recent_prev_responses.erase(recent_prev_responses.begin());
+          recent_prev_responses.push_back(std::move(pr));
         };
-        if (!target_url.empty() && url.find(target_url) == std::string::npos) {
+        if (!target_url.empty() && !match_pattern_or_substr(url, target_url)) {
           record_prev_response();
-          return true;
+          continue;
         }
         std::string post_bytes;
         const auto pb = p.contains("postBody") ? p.at("postBody") : field(req, "postData", Json::object());
@@ -1550,7 +1798,7 @@ Json verify_purecalc(const fs::path& capture_dir, const Json& options, const std
         }
         if (expected.empty()) {
           record_prev_response();
-          return true;
+          continue;
         }
         Json inp{
             {"url", url},
@@ -1559,11 +1807,12 @@ Json verify_purecalc(const fs::path& capture_dir, const Json& options, const std
             {"bodyText", post_bytes},
         };
         if (!body_json.is_null()) inp["bodyJson"] = body_json;
-        if (!prev_responses.empty()) inp["prevResponses"] = prev_responses;
+        auto merged_prev = build_merged_prev();
+        if (!merged_prev.empty()) inp["prevResponses"] = std::move(merged_prev);
         samples.push_back({{"label", str(p, "requestId", "req#" + std::to_string(samples.size()))}, {"input", std::move(inp)}, {"expected", expected}});
         record_prev_response();
-        return true;
-      });
+      }
+      return true;
     };
     sample_source = "catalog-resources";
     scan_samples(root / "catalog/resources.jsonl");
@@ -1771,6 +2020,208 @@ Json verify_purecalc(const fs::path& capture_dir, const Json& options, const std
       {"results", std::move(per_sample)},
   };
   if (!err_text.empty()) out["stderrPreview"] = sanitize_utf8(err_text.substr(0, 1024));
+  std::string written_path;
+  write_optional_output(options, dump(out, 2) + "\n", written_path);
+  if (!written_path.empty()) out["outputPath"] = written_path;
+  return out;
+}
+
+Json diff_external_har(const fs::path& capture_dir, const Json& options, const std::atomic_bool* stop) {
+  check_arsenal_cancel(stop);
+  const auto root = fs::canonical(capture_dir);
+  require_arsenal(fs::is_regular_file(root / "summary.json"), "Capture directory must contain finalized summary.json");
+  const auto url_filter = !str(options, "url").empty() ? str(options, "url") : str(options, "urlPattern");
+  const auto layer_mode = lower(str(options, "layer", "auto"));
+
+  Json har_doc;
+  std::string har_source = "inline";
+  if (options.contains("har") && options["har"].is_object()) {
+    har_doc = options["har"];
+  } else {
+    const auto har_raw = str(options, "harPath");
+    require_arsenal(!har_raw.empty(), "diff_external_har requires harPath or inline har object");
+    const auto hp = fs::canonical(path(har_raw));
+    require_arsenal(fs::is_regular_file(hp), "HAR file does not exist: " + har_raw);
+    har_doc = load_json(hp, 67108864ULL);
+    har_source = utf8(hp);
+  }
+  require_arsenal(har_doc.is_object() && har_doc.contains("log") && har_doc["log"].is_object() &&
+                  field(har_doc["log"], "entries").is_array(), "External HAR must be valid HAR 1.2 JSON (log.entries array)");
+
+  struct EntrySummary {
+    std::string endpoint, method, url, post_sha, post_preview;
+    int64_t status = -1;
+    uint64_t post_bytes = 0;
+    std::map<std::string, std::string> headers;
+    std::set<std::string> cookies;
+  };
+  auto parse_cookie_names = [](const std::string& raw, std::set<std::string>& out) {
+    for (const auto& part : split(raw, ';')) {
+      auto eq = part.find('=');
+      if (eq == std::string::npos) continue;
+      auto cname = trim(part.substr(0, eq));
+      if (!cname.empty()) out.insert(cname);
+    }
+  };
+
+  std::vector<Json> raw_cap_rows;
+  auto collect_cap = [&](const fs::path& file) {
+    return stream_jsonl_file(file, stop, [&](Json row) {
+      raw_cap_rows.push_back(std::move(row));
+      return true;
+    });
+  };
+  collect_cap(root / "catalog/resources.jsonl");
+  if (raw_cap_rows.empty()) collect_cap(root / "events/http.jsonl");
+  auto cap_rows = select_http_layer_rows(raw_cap_rows, layer_mode, true);
+
+  std::map<std::string, EntrySummary> cap_by_ep;
+  for (const auto& row : cap_rows) {
+    check_arsenal_cancel(stop);
+    const auto& p = row.contains("payload") && row.at("payload").is_object() ? row.at("payload") : row;
+    const auto req = field(p, "request", Json::object());
+    const auto res = field(p, "response", Json::object());
+    const auto url = str(req, "url");
+    if (url.empty() || (!url_filter.empty() && !match_pattern_or_substr(url, url_filter))) continue;
+    EntrySummary es;
+    es.method = str(req, "method", "GET");
+    es.url = url;
+    es.endpoint = es.method + " " + url_path_only(url);
+    if (field(res, "status").is_number_integer()) es.status = res.at("status").get<int64_t>();
+    if (field(req, "headerPairs").is_array() && !req.at("headerPairs").empty()) {
+      for (const auto& pair : req.at("headerPairs")) {
+        auto lk = lower(str(pair, "name"));
+        if (!lk.empty()) {
+          auto val = str(pair, "value");
+          es.headers[lk] = val;
+          if (lk == "cookie") parse_cookie_names(val, es.cookies);
+        }
+      }
+    } else if (field(req, "headers").is_object()) {
+      for (auto it = req.at("headers").begin(); it != req.at("headers").end(); ++it) {
+        auto lk = lower(it.key());
+        auto val = text(it.value());
+        es.headers[lk] = val;
+        if (lk == "cookie") parse_cookie_names(val, es.cookies);
+      }
+    }
+    const auto post_bytes = read_blob_or_string_safe(root, field(p, "postBody"), 4194304ULL);
+    if (!post_bytes.empty()) {
+      es.post_bytes = post_bytes.size();
+      es.post_sha = sha256(post_bytes);
+      es.post_preview = sanitize_utf8(post_bytes.substr(0, std::min<size_t>(post_bytes.size(), 512)));
+    }
+    auto it = cap_by_ep.find(es.endpoint);
+    if (it == cap_by_ep.end() || (it->second.status <= 0 && es.status > 0)) {
+      cap_by_ep[es.endpoint] = std::move(es);
+    }
+  }
+
+  std::map<std::string, EntrySummary> har_by_ep;
+  for (const auto& ent : har_doc["log"]["entries"]) {
+    check_arsenal_cancel(stop);
+    const auto req = field(ent, "request", Json::object());
+    const auto res = field(ent, "response", Json::object());
+    const auto url = str(req, "url");
+    if (url.empty() || (!url_filter.empty() && !match_pattern_or_substr(url, url_filter))) continue;
+    EntrySummary es;
+    es.method = str(req, "method", "GET");
+    es.url = url;
+    es.endpoint = es.method + " " + url_path_only(url);
+    if (field(res, "status").is_number_integer()) es.status = res.at("status").get<int64_t>();
+    for (const auto& h : field(req, "headers", Json::array())) {
+      auto lk = lower(str(h, "name"));
+      if (!lk.empty()) {
+        auto val = str(h, "value");
+        es.headers[lk] = val;
+        if (lk == "cookie") parse_cookie_names(val, es.cookies);
+      }
+    }
+    for (const auto& c : field(req, "cookies", Json::array())) {
+      auto cn = str(c, "name");
+      if (!cn.empty()) es.cookies.insert(cn);
+    }
+    const auto pd = field(req, "postData", Json::object());
+    auto pt = str(pd, "text");
+    if (!pt.empty()) {
+      if (str(pd, "encoding") == "base64") {
+        try { pt = unbase64(pt); } catch (...) {}
+      }
+      es.post_bytes = pt.size();
+      es.post_sha = sha256(pt);
+      es.post_preview = sanitize_utf8(pt.substr(0, std::min<size_t>(pt.size(), 512)));
+    }
+    auto it = har_by_ep.find(es.endpoint);
+    if (it == har_by_ep.end() || (it->second.status <= 0 && es.status > 0)) {
+      har_by_ep[es.endpoint] = std::move(es);
+    }
+  }
+
+  Json diffs = Json::array(), capture_only = Json::array(), har_only = Json::array();
+  uint64_t matched_endpoints = 0, status_mismatches = 0;
+  for (const auto& [ep, cv] : cap_by_ep) {
+    auto hit = har_by_ep.find(ep);
+    if (hit == har_by_ep.end()) {
+      capture_only.push_back({{"endpoint", ep}, {"status", cv.status}, {"url", cv.url}});
+      continue;
+    }
+    ++matched_endpoints;
+    const auto& hv = hit->second;
+    if (cv.status != hv.status) ++status_mismatches;
+    Json missing_in_cap = Json::array(), missing_in_har = Json::array(), changed_hdrs = Json::array();
+    std::set<std::string> all_hkeys;
+    for (const auto& [k, v] : cv.headers) all_hkeys.insert(k);
+    for (const auto& [k, v] : hv.headers) all_hkeys.insert(k);
+    for (const auto& hk : all_hkeys) {
+      if (hk.starts_with(':') || hk == "content-length" || hk == "cookie") continue;
+      auto ic = cv.headers.find(hk), ih = hv.headers.find(hk);
+      if (ic == cv.headers.end()) missing_in_cap.push_back({{"header", hk}, {"harValue", ih->second}});
+      else if (ih == hv.headers.end()) missing_in_har.push_back({{"header", hk}, {"captureValue", ic->second}});
+      else if (ic->second != ih->second) changed_hdrs.push_back({{"header", hk}, {"captureValue", ic->second}, {"harValue", ih->second}});
+    }
+    Json missing_cookies = Json::array(), extra_cookies = Json::array();
+    for (const auto& cn : hv.cookies) if (!cv.cookies.contains(cn)) missing_cookies.push_back(cn);
+    for (const auto& cn : cv.cookies) if (!hv.cookies.contains(cn)) extra_cookies.push_back(cn);
+
+    if (cv.status != hv.status || cv.post_sha != hv.post_sha || !missing_in_cap.empty() || !missing_in_har.empty() ||
+        !changed_hdrs.empty() || !missing_cookies.empty() || !extra_cookies.empty()) {
+      diffs.push_back({
+          {"endpoint", ep},
+          {"captureUrl", cv.url},
+          {"harUrl", hv.url},
+          {"captureStatus", cv.status},
+          {"harStatus", hv.status},
+          {"statusMismatch", cv.status != hv.status},
+          {"postBodyChanged", cv.post_sha != hv.post_sha},
+          {"capturePostBytes", cv.post_bytes},
+          {"harPostBytes", hv.post_bytes},
+          {"missingInCaptureHeaders", missing_in_cap},
+          {"missingInHarHeaders", missing_in_har},
+          {"changedHeaders", changed_hdrs},
+          {"missingInCaptureCookies", missing_cookies},
+          {"extraInCaptureCookies", extra_cookies},
+      });
+    }
+  }
+  for (const auto& [ep, hv] : har_by_ep) {
+    if (!cap_by_ep.contains(ep)) har_only.push_back({{"endpoint", ep}, {"status", hv.status}, {"url", hv.url}});
+  }
+
+  Json out{
+      {"protocol", "v8trace/external-diff/1"},
+      {"sourceModified", false},
+      {"capture", utf8(root)},
+      {"harSource", har_source},
+      {"urlFilter", url_filter},
+      {"captureEndpoints", cap_by_ep.size()},
+      {"harEndpoints", har_by_ep.size()},
+      {"matchedEndpoints", matched_endpoints},
+      {"statusMismatchCount", status_mismatches},
+      {"diffCount", diffs.size()},
+      {"endpointDiffs", std::move(diffs)},
+      {"captureOnlyEndpoints", std::move(capture_only)},
+      {"harOnlyEndpoints", std::move(har_only)},
+  };
   std::string written_path;
   write_optional_output(options, dump(out, 2) + "\n", written_path);
   if (!written_path.empty()) out["outputPath"] = written_path;

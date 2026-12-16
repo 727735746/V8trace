@@ -5,5 +5,5 @@ using System.Reflection;
 [assembly: AssemblyCompany("Alcohol")]
 [assembly: AssemblyProduct("V8 Trace Studio")]
 [assembly: AssemblyCopyright("© 2026 Alcohol")]
-[assembly: AssemblyVersion("2.10.0.0")]
-[assembly: AssemblyFileVersion("2.10.0.0")]
+[assembly: AssemblyVersion("2.11.0.0")]
+[assembly: AssemblyFileVersion("2.11.0.0")]

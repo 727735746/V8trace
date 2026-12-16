@@ -1,5 +1,6 @@
 #include "v8trace/core.h"
 #include "v8trace/index.h"
+#include "v8trace/studio.h"
 #include <chrono>
 #include <iostream>
 #include <stdexcept>
@@ -85,6 +86,41 @@ void index_contract(const fs::path& root) {
       check(index.one("SELECT " + std::to_string(q))->at(0) == q, "idle prepared statements evict cleanly past 64");
     }
     check(text(index.one("PRAGMA quick_check")->at(0)) == "ok", "index structurally valid");
+  }
+  no_spool(root);
+  {
+    bool reused = false;
+    {
+      DiskIndex p1(root, "unit-persist-01", &reused);
+      check(!reused && p1.is_persistent(), "first persistent DiskIndex creates persistent cache without analysis-cpp prefix");
+      p1.exec("CREATE TABLE kv(k BLOB PRIMARY KEY, v BLOB) WITHOUT ROWID;");
+      p1.run("INSERT INTO kv VALUES(?,?)", Json::array({"alpha", "beta"}));
+      p1.checkpoint();
+    }
+    no_spool(root);
+    check(fs::is_regular_file(root / "persistent-cache/unit-persist-01.sqlite"), "persistent sqlite kept on disk after close");
+    {
+      DiskIndex p2(root, "unit-persist-01", &reused);
+      check(reused && p2.is_persistent(), "second persistent DiskIndex reuses existing sqlite");
+      auto r = p2.one("SELECT v FROM kv WHERE k=?", Json::array({"alpha"}));
+      check(r.has_value() && text(r->at(0)) == "beta", "persistent DiskIndex retains committed rows across reopens");
+      p2.reset_persistent();
+      check(p2.one("SELECT count(*) FROM sqlite_master")->at(0) == 0, "reset_persistent wipes tables for rebuild");
+    }
+  }
+  {
+    auto cap = root / "viewer-skip-fts";
+    Store st(cap, {{"maxBytes", 1048576}, {"maxEvents", 1000}});
+    st.event("causality", "runtime-root", {{"url", "https://skip-fts.test/needle"}}, {{"processId", 1}});
+    st.event("http", "request", {{"url", "https://normal-fts.test/needle"}}, {{"processId", 1}});
+    st.finalize({{"backend", "chromium-native"}, {"captureConclusion", "collected"}});
+    EvidenceViewer viewer(cap, {}, nullptr, root, {}, {"causality"});
+    auto vstats = viewer.stats();
+    check(vstats.at("ftsSkippedCategories") == Json::array({"causality"}), "EvidenceViewer records ftsSkippedCategories");
+    auto q_cat = viewer.query({{"category", "causality"}, {"text", "needle"}});
+    check(q_cat.at("rows").size() == 1, "EvidenceViewer query text= falls back to SQL LIKE on skipped category");
+    auto q_all = viewer.query({{"text", "needle"}});
+    check(q_all.at("rows").size() == 2, "EvidenceViewer query text= combines FTS5 and skipped-category LIKE across all categories");
   }
   no_spool(root);
   rejected([&] { DiskIndex failed(root); failed.exec("INVALID SQL"); }, "exception destroys owned index");

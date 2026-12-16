@@ -34,6 +34,9 @@ namespace V8Trace {
         readonly CheckBox stealthIgnoreCert = new CheckBox { Name = "StealthIgnoreCertCheck", Text = "忽略 TLS 证书错误（本地代理调试用）", AutoSize = true };
         readonly CheckBox stealthNormalizeHeadlessUa = new CheckBox { Name = "StealthNormalizeHeadlessUaCheck", Text = "Headless UA 归一化（自动抹除 HeadlessChrome 特征，无 CDP 原生生效）", Checked = true, AutoSize = true };
         readonly CheckBox stealthSelectiveJit = new CheckBox { Name = "StealthSelectiveJitCheck", Text = "选择性 JIT（--trace-selective-jit，仅对命中目标脚本禁用 Tier-Up，大幅降低整页开销）", AutoSize = true };
+        readonly CheckBox stealthJitTrace = new CheckBox { Name = "StealthJitTraceCheck", Text = "零分配二进制 JIT 逐指令追踪（--trace-jit，捕获 Wasm Liftoff/Turboshaft 与 JS Sparkplug/Maglev/TurboFan 寄存器与内存值）", AutoSize = true };
+        readonly CheckBox stealthJitGuardPage = new CheckBox { Name = "StealthJitGuardPageCheck", Text = "JIT Guard-Page 零分支刷盘（默认开启；取消以退回非 VEH 显式边界检查）", Checked = true, AutoSize = true };
+        readonly TextBox stealthJitFilter = new TextBox { Name = "StealthJitFilterInput", MaxLength = 1024 };
         readonly TextBox stealthUaBrandProfile = new TextBox { Name = "StealthUaBrandInput", Text = "Google Chrome", MaxLength = 128 };
         readonly ComboBox stealthGeoProfile = new ComboBox { Name = "StealthGeoProfileInput", DropDownStyle = ComboBoxStyle.DropDownList };
         readonly TextBox stealthTimezone = new TextBox { Name = "StealthTimezoneInput", MaxLength = 128 };
@@ -185,6 +188,9 @@ namespace V8Trace {
             actions.Controls.Add(StudioButton("ArsenalTabHtmlReportButton", "交互报告 (HTML)", RunArsenalTabHtmlReport));
             actions.Controls.Add(StudioButton("ArsenalTabVmpButton", "JSVMP 多分发器 / IR", RunArsenalTabVmp));
             actions.Controls.Add(StudioButton("ArsenalTabTaintButton", "反向污点 / SSA 纯算", RunArsenalTabTaint));
+            actions.Controls.Add(StudioButton("ArsenalTabTaintForwardButton", "正向污点 (位级/多源)", RunArsenalTabTaintForward));
+            actions.Controls.Add(StudioButton("ArsenalTabTaintIntersectButton", "正反向交集 (F∩B)", RunArsenalTabTaintIntersect));
+            actions.Controls.Add(StudioButton("ArsenalTabJitDumpButton", "JIT 逐指令值打印", RunArsenalTabJitDump));
             actions.Controls.Add(StudioButton("ArsenalTabPftraceButton", "直读转换 .pftrace…", RunArsenalTabConvertPftrace));
             actions.Controls.Add(StudioButton("ArsenalManualButton", "武器库说明", OpenArsenalManual));
             panel.Controls.Add(actions, 0, 3);
@@ -496,6 +502,39 @@ namespace V8Trace {
             StudioSend("arsenal-taint-slice", new Dictionary<string, object> { { "capture", cap }, { "options", opts } }, arsenalStatus.Text);
         }
 
+        void RunArsenalTabTaintForward() {
+            var cap = RequireArsenalPrimaryCapture();
+            var opts = new Dictionary<string, object> { { "propagateCarry", true }, { "maxReportEvents", (int)arsenalVmpSteps.Value } };
+            var flt = arsenalFilterInput.Text.Trim();
+            if (!String.IsNullOrEmpty(flt)) {
+                if (flt.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || flt.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || flt.EndsWith(".js", StringComparison.OrdinalIgnoreCase)) opts["script"] = flt;
+                else opts["sources"] = new object[] { new Dictionary<string, object> { { "kind", "value" }, { "value", flt }, { "label", "input:" + flt } } };
+            }
+            arsenalStatus.Text = "正在执行全指令集声音位级 / 字节级 / 多源正向污点传播 (Wasm 657 / Ignition 212 / x64 569)…";
+            StudioSend("arsenal-taint-forward", new Dictionary<string, object> { { "capture", cap }, { "options", opts } }, arsenalStatus.Text);
+        }
+
+        void RunArsenalTabTaintIntersect() {
+            var cap = RequireArsenalPrimaryCapture();
+            var opts = new Dictionary<string, object> { { "maxReportEvents", (int)arsenalVmpSteps.Value }, { "maskVmpDispatcher", true }, { "useValueIndex", true } };
+            var flt = arsenalFilterInput.Text.Trim();
+            if (!String.IsNullOrEmpty(flt)) {
+                if (flt.StartsWith("http://", StringComparison.OrdinalIgnoreCase) || flt.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || flt.EndsWith(".js", StringComparison.OrdinalIgnoreCase)) opts["script"] = flt;
+                else opts["sinkValue"] = flt;
+            }
+            arsenalStatus.Text = "正在执行正向 ∩ 反向双向污点交集提取与纯算骨架生成…";
+            StudioSend("arsenal-taint-intersect", new Dictionary<string, object> { { "capture", cap }, { "options", opts } }, arsenalStatus.Text);
+        }
+
+        void RunArsenalTabJitDump() {
+            var cap = RequireArsenalPrimaryCapture();
+            var opts = new Dictionary<string, object> { { "limit", (int)arsenalVmpSteps.Value } };
+            var flt = arsenalFilterInput.Text.Trim();
+            if (!String.IsNullOrEmpty(flt)) opts["filter"] = flt;
+            arsenalStatus.Text = "正在 mmap 流式解析二进制 JIT Trace (jit-trace.v8jt) 并重建逐指令反汇编与寄存器值…";
+            StudioSend("arsenal-jit-dump", new Dictionary<string, object> { { "capture", cap }, { "options", opts } }, arsenalStatus.Text);
+        }
+
         void RunArsenalTabConvertPftrace() {
             string inputFile = null, outputFile = null;
             using (var openDlg = new OpenFileDialog { Filter = "Perfetto Trace|*.pftrace|所有文件|*.*", Title = "选择要纯 C++ 直读解码的 .pftrace 文件" }) {
@@ -681,6 +720,32 @@ namespace V8Trace {
                     " | 最小环境源=" + Value(me, "usedEnvAccesses") + "/" + Value(me, "totalObservedEnvAccesses");
                 bodyText = Pretty(message);
                 arsenalLastExt = "json"; arsenalLastSuggestedName = "backward-taint-slice.json";
+            } else if (type == "arsenal-taint-forward") {
+                var fSum = ObjectValue(message, "summary");
+                var fCov = ObjectValue(message, "handlerCoverage");
+                summaryLine = "正向污点完成 | 模式=" + Value(message, "mode") +
+                    " | 命中指令=" + Value(fSum, "forwardHits") + "/" + Value(fSum, "totalEvents") +
+                    " | 源数=" + Value(fSum, "sourceCount") +
+                    " | 指令表=" + Value(fCov, "total");
+                bodyText = Pretty(message);
+                arsenalLastExt = "json"; arsenalLastSuggestedName = "forward-taint.json";
+            } else if (type == "arsenal-taint-intersect") {
+                var iSum = ObjectValue(message, "summary");
+                summaryLine = "正反向交集提取完成 | 模式=" + Value(message, "mode") +
+                    " | 交集核心=" + Value(iSum, "intersectionCount") + " (正=" + Value(iSum, "forwardCount") + " 反=" + Value(iSum, "backwardCount") + ")" +
+                    " | 降噪=" + Value(iSum, "noiseReductionPercent") + "%";
+                bodyText = Pretty(message);
+                arsenalLastExt = "json"; arsenalLastSuggestedName = "intersect-taint.json";
+            } else if (type == "arsenal-jit-dump") {
+                var jSum = ObjectValue(message, "summary");
+                summaryLine = "JIT 逐指令值解析完成 | 总记录=" + Value(jSum, "totalRecords") +
+                    " | 打印条数=" + Value(message, "returned") +
+                    " | Zstd=" + Value(jSum, "zstdCompressed") +
+                    " | 丢块=" + Value(jSum, "droppedChunks");
+                var formatted = Value(message, "formattedText");
+                bodyText = !String.IsNullOrEmpty(formatted) ? formatted : Pretty(message);
+                arsenalLastExt = !String.IsNullOrEmpty(formatted) ? "txt" : "json";
+                arsenalLastSuggestedName = !String.IsNullOrEmpty(formatted) ? "jit-disasm-values.txt" : "jit-dump.json";
             } else {
                 summaryLine = "纯 C++ .pftrace 直读解码完成 | 事件=" + Value(message, "events") + " | 包数=" + Value(message, "packets") + " | 耗时=" + Value(message, "elapsedMilliseconds") + " ms";
                 bodyText = Pretty(message);
@@ -710,6 +775,9 @@ namespace V8Trace {
             Row(panel, stealthIgnoreCert, 32);
             Row(panel, stealthNormalizeHeadlessUa, 32);
             Row(panel, stealthSelectiveJit, 32);
+            Row(panel, stealthJitTrace, 34);
+            Row(panel, stealthJitGuardPage, 32);
+            Field(panel, "JIT 追踪过滤 jitTraceFilter（脚本/函数过滤，留空跟踪非内部脚本）", stealthJitFilter);
             Field(panel, "UA-CH 品牌一致性 Profile（默认 Google Chrome；留空保持原始 Chromium）", stealthUaBrandProfile);
             stealthGeoProfile.Items.AddRange(new object[] { "默认不指定", "us-ny", "us-la", "uk-ldn", "de-fra", "jp-tyo", "sg-sin", "hk", "cn-sh" });
             stealthGeoProfile.SelectedIndex = 0;
@@ -823,7 +891,7 @@ namespace V8Trace {
             Field(panel, "精确点击客户区坐标 pointerClickClientX,Y（如 420,310；留空按比例）", pointerClientXY);
             Field(panel, "首次点击延迟毫秒 pointerClickDelayMs（默认 4000）", pointerDelayMs);
 
-            foreach (var box in new[] { stealthFastDecode, stealthDisableQuic, stealthIgnoreCert, stealthNormalizeHeadlessUa, stealthSelectiveJit, detSeedEnabled, detSeedFreezePerf, scriptOverrideStripDbg, pointerHumanTrajectory }) box.CheckedChanged += (s, e) => CustomizePreset();
+            foreach (var box in new[] { stealthFastDecode, stealthDisableQuic, stealthIgnoreCert, stealthNormalizeHeadlessUa, stealthSelectiveJit, stealthJitTrace, stealthJitGuardPage, detSeedEnabled, detSeedFreezePerf, scriptOverrideStripDbg, pointerHumanTrajectory }) box.CheckedChanged += (s, e) => CustomizePreset();
             foreach (var tb in new[] { stealthUaBrandProfile, stealthTimezone, stealthLanguage, stealthAcceptLanguage, stealthViewport, stealthProfileDir, stealthExtensions, stealthForceQuicOrigins, stealthProxyServer, stealthProxyBypass, stealthUserAgent, networkOverrideJson, actionScriptJson, pointerClientXY, startTriggerUrl, startTriggerHeader, startTriggerCookie, startTriggerScript, startTriggerStatus, triggerUrlPattern, triggerHeaderName, triggerCookieName, triggerStatusCodes, detSeedValue, detSeedBaseEpochMs, scriptOverrideUrl, scriptOverrideSha256, scriptOverrideEval, scriptOverrideFile, scriptOverrideInline, wasmOverrideUrl, wasmOverrideSha256, wasmOverrideFile }) tb.TextChanged += (s, e) => CustomizePreset();
             stealthWebRtc.SelectedIndexChanged += (s, e) => CustomizePreset();
             stealthGeoProfile.SelectedIndexChanged += (s, e) => CustomizePreset();
@@ -929,6 +997,11 @@ namespace V8Trace {
             if (stealthIgnoreCert.Checked) options["ignoreCertErrors"] = true;
             if (!stealthNormalizeHeadlessUa.Checked) options["normalizeHeadlessUa"] = false;
             if (stealthSelectiveJit.Checked) options["selectiveJit"] = true;
+            if (stealthJitTrace.Checked) {
+                options["jitTrace"] = true;
+                if (!stealthJitGuardPage.Checked) options["jitTraceGuardPage"] = false;
+                if (!String.IsNullOrWhiteSpace(stealthJitFilter.Text)) options["jitTraceFilter"] = stealthJitFilter.Text.Trim();
+            }
             var brand = stealthUaBrandProfile.Text.Trim();
             if (brand != "Google Chrome") options["uaBrandProfile"] = brand;
             if (stealthGeoProfile.SelectedIndex > 0) options["geoProfile"] = Convert.ToString(stealthGeoProfile.SelectedItem);
@@ -1059,6 +1132,9 @@ namespace V8Trace {
             stealthIgnoreCert.Checked = options.ContainsKey("ignoreCertErrors") && Convert.ToBoolean(options["ignoreCertErrors"]);
             stealthNormalizeHeadlessUa.Checked = !options.ContainsKey("normalizeHeadlessUa") || Convert.ToBoolean(options["normalizeHeadlessUa"]);
             stealthSelectiveJit.Checked = options.ContainsKey("selectiveJit") && Convert.ToBoolean(options["selectiveJit"]);
+            stealthJitTrace.Checked = options.ContainsKey("jitTrace") && Convert.ToBoolean(options["jitTrace"]);
+            stealthJitGuardPage.Checked = !options.ContainsKey("jitTraceGuardPage") || Convert.ToBoolean(options["jitTraceGuardPage"]);
+            stealthJitFilter.Text = Value(options, "jitTraceFilter");
             stealthUaBrandProfile.Text = options.ContainsKey("uaBrandProfile") ? Value(options, "uaBrandProfile") : "Google Chrome";
             var gp = Value(options, "geoProfile");
             if (stealthGeoProfile.Items.Count > 0) {
@@ -1184,7 +1260,7 @@ namespace V8Trace {
         void UpdateArsenalBusy(bool isBusy) {
             foreach (Control c in new Control[] {
                 arsenalPrimaryCapture, arsenalCompareCapture, arsenalFilterInput, arsenalReplayMode, arsenalVmpSteps,
-                stealthFastDecode, stealthDisableQuic, stealthIgnoreCert, stealthNormalizeHeadlessUa, stealthSelectiveJit, stealthUaBrandProfile,
+                stealthFastDecode, stealthDisableQuic, stealthIgnoreCert, stealthNormalizeHeadlessUa, stealthSelectiveJit, stealthJitTrace, stealthJitGuardPage, stealthJitFilter, stealthUaBrandProfile,
                 stealthGeoProfile, stealthTimezone, stealthLanguage, stealthAcceptLanguage, stealthViewport, stealthProfileDir, stealthExtensions, stealthForceQuicOrigins,
                 stealthProxyServer, stealthProxyBypass, stealthUserAgent, stealthWebRtc, networkOverrideJson, actionScriptJson,
                 startTriggerUrl, startTriggerHeader, startTriggerCookie, startTriggerScript, startTriggerStatus, startTriggerTimeoutMs,

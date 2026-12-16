@@ -5,9 +5,12 @@ namespace v8trace {
 class DiskIndex {
  public:
   explicit DiskIndex(const fs::path& owner);
+  DiskIndex(const fs::path& owner, std::string persistent_key, bool* reused = nullptr);
   ~DiskIndex();
   DiskIndex(const DiskIndex&) = delete;
   DiskIndex& operator=(const DiskIndex&) = delete;
+  bool is_persistent() const noexcept;
+  void reset_persistent();
   void exec(std::string_view sql);
   void run(std::string_view sql, const Json& parameters = Json::array());
   void each(std::string_view sql, const Json& parameters, const Sink& visit);

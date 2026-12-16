@@ -8,8 +8,10 @@
 #include "v8trace/pftrace_reader.h"
 #include "v8trace/vmp_probe.h"
 #include "v8trace/taint.h"
+#include "v8trace/jit_trace.h"
 #include "trace_search_internal.h"
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <future>
 #include <iostream>
@@ -45,7 +47,7 @@ Json tools(){
   list.push_back(tool("read_lines","Read exact line span with original CRLF/LF retained; lossy_utf8 declares invalid-byte replacement. Use small spans or export raw bytes.",{{"start_line",start},{"line_count",count}},Json::array({"start_line","line_count"})));
   list.push_back(tool("search_lines","Ordered literal or bounded RE2 UTF-8 regex search. No cross-line matching. Regex is RE2, not the Rust regex dialect. Resume at next_line; all limit flags are explicit.",{{"pattern",schema("string")},{"start_line",start},{"max_scan_lines",count},{"max_matches",nullable(integer(1))},{"regex",nullable(schema("boolean"))},{"case_sensitive",nullable(schema("boolean"))}},Json::array({"pattern","start_line","max_scan_lines"})));
   list.push_back(tool("export_lines","Atomically export raw line bytes only under export-root. Parent must exist. Existing destination requires overwrite=true. Source is never overwritten.",{{"start_line",start},{"line_count",count},{"output_path",schema("string")},{"overwrite",schema("boolean")}},Json::array({"start_line","line_count","output_path"}),false));
-  list.push_back(tool("v8trace_open_capture","Index finalized V8Trace capture under source-root. Long call is cancellable; v8trace_capture_status reports progress. Does not launch a browser.",{{"capture",schema("string")}},Json::array({"capture"})));
+  list.push_back(tool("v8trace_open_capture","Index finalized V8Trace capture under source-root. Supports optional async=true (poll with v8trace_capture_status) and auto-skips FTS5 on oversized >16 MiB causality journals with LIKE fallback. Does not launch a browser.",{{"capture",schema("string")},{"async",schema("boolean")},{"onlyCategories",schema("array")},{"skipFtsCategories",schema("array")}},Json::array({"capture"})));
   list.push_back(tool("v8trace_capture_status","Current capture index state/progress and real indexing boundaries; no invented causal completion.",Json::object(),empty));
   list.push_back(tool("v8trace_close_capture","Cancel pending capture indexing and release the capture; existing queries retain their snapshot.",Json::object(),empty));
   Json filters=Json::object();for(auto key:{"category","script","function","request","window","call","operation","activation","process","isolate","producer","session","context","url","identity","causalProducer","causalEpoch","causalTask","callExact","parentCall","httpResource","text","after"})filters[key]=schema("string");filters["limit"]={{"type","integer"},{"minimum",1},{"maximum",200}};filters["direction"]={{"type","string"},{"enum",Json::array({"forward","backward"})}};
@@ -54,7 +56,8 @@ Json tools(){
   list.push_back(tool("v8trace_deobfuscate","Trace-guided + JS AST deobfuscation on the active capture (or optional capture under source-root): lexical proxy/wrapper folding, control-flow unflattening (CFF), opaque predicate & dead-branch pruning, debugger stripping, escape decode, dynamic+static runtime JSCall string substitution, constant fold, and bracket simplification. Optional output_path is confined under export-root.",{{"capture",schema("string")},{"script",schema("string")},{"scriptId",schema("string")},{"inlineComments",schema("boolean")},{"runtimeAssisted",schema("boolean")},{"output_path",schema("string")}},empty,false));
   list.push_back(tool("v8trace_diff_env","WebIDL-aware environment diff (v8trace/env-diff/2) comparing active capture (or optional capture) against an optional target_capture under source-root to pinpoint first divergence, confirmed absent properties, exact prototype descriptors, and synthesize env-patch-skeleton.js. Optional output_path is confined under export-root.",{{"capture",schema("string")},{"target_capture",schema("string")},{"script",schema("string")},{"limit",{{"type","integer"},{"minimum",1},{"maximum",1000000}}},{"output_path",schema("string")}},empty,false));
   list.push_back(tool("v8trace_diff_captures","Compare active capture (or optional capture) against another capture under source-root across HTTP status/headers/postBody SHA-256, exceptions, and environment divergence. Optional output_path is confined under export-root.",{{"capture",schema("string")},{"other_capture",schema("string")},{"url",schema("string")},{"output_path",schema("string")}},Json::array({"other_capture"}),false));
-  list.push_back(tool("v8trace_export_replay","Export filtered HTTP requests and binary postBody/response blobs from the active capture (or optional capture) as HAR 1.2 JSON and/or runnable Python (chrome_tls, curl_cffi, requests) replay script. Optional output_path is confined under export-root.",{{"capture",schema("string")},{"requestId",schema("string")},{"url",schema("string")},{"format",{{"type","string"},{"enum",Json::array({"har","python","both"})}}},{"pythonClient",{{"type","string"},{"enum",Json::array({"chrome_tls","curl_cffi","requests"})}}},{"limit",{{"type","integer"},{"minimum",1},{"maximum",2000}}},{"output_path",schema("string")}},empty,false));
+  list.push_back(tool("v8trace_diff_external","Compare active capture (or optional capture) against an external HAR 1.2 file (under source-root or export-root) or inline har object across HTTP statuses, request headers, cookies, and postBody SHA-256. Optional output_path is confined under export-root.",{{"capture",schema("string")},{"har_path",schema("string")},{"har",schema("object")},{"url",schema("string")},{"layer",{{"type","string"},{"enum",Json::array({"auto","network","document","all"})}}},{"output_path",schema("string")}},empty,false));
+  list.push_back(tool("v8trace_export_replay","Export filtered HTTP requests and binary postBody/response blobs from the active capture (or optional capture) as HAR 1.2 JSON and/or runnable Python (chrome_tls, curl_cffi, requests) replay script, deduplicating document/network layers and auto-prepending cookie/token prerequisites by default. Optional output_path is confined under export-root.",{{"capture",schema("string")},{"requestId",schema("string")},{"url",schema("string")},{"format",{{"type","string"},{"enum",Json::array({"har","python","both"})}}},{"pythonClient",{{"type","string"},{"enum",Json::array({"chrome_tls","curl_cffi","requests"})}}},{"layer",{{"type","string"},{"enum",Json::array({"auto","network","document","all"})}}},{"deduplicateLayers",schema("boolean")},{"includePrerequisites",schema("boolean")},{"limit",{{"type","integer"},{"minimum",1},{"maximum",2000}}},{"output_path",schema("string")}},empty,false));
   list.push_back(tool("v8trace_slice_root","Extract minimal pure-calc slice for a target HTTP request: proven causal call DAG, referenced scripts, HTTP target & paired WebCrypto test vectors (Professional) or explicit request-window slice (Community). Optional capture overrides active capture; output_path is confined under export-root.",{{"capture",schema("string")},{"rootId",schema("string")},{"url",schema("string")},{"requestId",schema("string")},{"output_path",schema("string")}},empty,false));
   list.push_back(tool("v8trace_fingerprint_radar","Scan the active capture (or optional capture) across 12 anti-bot probe categories and detect 12 commercial anti-bot families with recommended preset. Optional output_path is confined under export-root.",{{"capture",schema("string")},{"script",schema("string")},{"limit",{{"type","integer"},{"minimum",1},{"maximum",1000000}}},{"output_path",schema("string")}},empty,false));
   list.push_back(tool("v8trace_export_html_report","Generate a zero-CDN offline single-file interactive HTML arsenal report v2 bundling Fingerprint Radar, HTTP Waterfall Timeline, 200 vs 403 Diff, AST Original-vs-Deobfuscated Diff, SVG Taint DAG + JS/Python code (Professional), WebIDL EnvDiff + Truth Bundle, and Hex/Binary Protocol Inspector. Optional capture overrides active capture; output_path is confined under export-root.",{{"capture",schema("string")},{"other_capture",schema("string")},{"script",schema("string")},{"url",schema("string")},{"sinkValue",schema("string")},{"output_path",schema("string")}},empty,false));
@@ -64,18 +67,19 @@ Json tools(){
   list.push_back(tool("v8trace_preflight","Validate a V8Trace capture configuration JSON without launching a browser or writing files. Reports normalized plan, capabilities, budget plan, warnings, and validation errors.",{{"options",schema("object")}},Json::array({"options"}),true));
   list.push_back(tool("v8trace_decode_payload","Zero-schema binary protocol decoder (Protobuf, gRPC/gRPC-Web/grpc-web-text, MessagePack+Ext, CBOR+float16, JWT/JWE, standalone gzip/zstd/deflate/br). Pass inline base64/hex OR inspect a requestId/url body from the active capture (or optional capture). Optional output_path is confined under export-root.",{{"capture",schema("string")},{"format",{{"type","string"},{"enum",Json::array({"auto","protobuf","grpc","msgpack","cbor","jwt","compressed"})}}},{"base64",schema("string")},{"hex",schema("string")},{"requestId",schema("string")},{"url",schema("string")},{"bodyKind",{{"type","string"},{"enum",Json::array({"auto","post","response"})}}},{"output_path",schema("string")}},empty,false));
   list.push_back(tool("v8trace_export_env_bundle","Export observed browser truth from the active capture (or optional capture) as standardized env-bundle.json plus runnable verify-env-bundle.js assertions for d8/chrome-v8-env/Node. Optional output_path is confined under export-root.",{{"capture",schema("string")},{"script",schema("string")},{"limit",{{"type","integer"},{"minimum",1},{"maximum",1000000}}},{"output_path",schema("string")}},empty,false));
-  Json capture_props{{"url",schema("string")},{"output_name",schema("string")},{"chromePath",schema("string")},{"preset",schema("string")},{"durationSeconds",{{"type","integer"},{"minimum",1},{"maximum",300}}},{"headless",schema("boolean")},{"normalizeHeadlessUa",schema("boolean")},{"uaBrandProfile",schema("string")},{"userAgent",schema("string")},{"language",schema("string")},{"acceptLanguage",schema("string")},{"timezone",schema("string")},{"geoProfile",schema("string")},{"viewport",schema("object")},{"proxyServer",schema("string")},{"proxyBypassList",schema("string")},{"webrtcPolicy",schema("string")},{"ignoreCertErrors",schema("boolean")},{"profileDir",schema("string")},{"profileSeed",schema("string")},{"disableQuic",schema("boolean")},{"forceQuicOrigins",schema("array")},{"extensions",schema("array")},{"http",schema("boolean")},{"scripts",schema("boolean")},{"consoleEvents",schema("boolean")},{"exceptionEvents",schema("boolean")},{"contextEvents",schema("boolean")},{"hooks",schema("boolean")},{"envAbsentProbe",schema("boolean")},{"envInterfaceProbe",schema("boolean")},{"envHostMutation",schema("boolean")},{"envInventory",schema("boolean")},{"envScriptInclude",schema("string")},{"envScriptExclude",schema("string")},{"jsCallDetail",schema("boolean")},{"nativeDetail",schema("boolean")},{"detailScriptInclude",schema("string")},{"detailScriptExclude",schema("string")},{"jsFunctionInclude",schema("string")},{"jsFunctionExclude",schema("string")},{"opcode",schema("boolean")},{"opcodeScriptInclude",schema("string")},{"opcodeScriptExclude",schema("string")},{"opcodeFunctionInclude",schema("string")},{"opcodeFunctionExclude",schema("string")},{"selectiveJit",schema("boolean")},{"wasm",schema("boolean")},{"wasmModules",schema("boolean")},{"closureBindings",schema("boolean")},{"webSocket",schema("boolean")},{"cookies",schema("boolean")},{"storage",schema("boolean")},{"indexedDB",schema("boolean")},{"vmpProbe",schema("boolean")},{"httpRootTrace",schema("boolean")},{"domTrace",schema("boolean")},{"cryptoTrace",schema("boolean")},{"recordingControl",schema("boolean")},{"startPaused",schema("boolean")},{"startTrigger",schema("object")},{"stopTrigger",schema("object")},{"deterministicSeed",schema("object")},{"scriptOverrides",schema("array")},{"wasmOverrides",schema("array")},{"networkOverrides",schema("array")},{"actions",schema("array")},{"pointerInjection",schema("boolean")},{"pointerClickAuto",schema("string")},{"pointerClickX",schema("number")},{"pointerClickY",schema("number")},{"pointerClickClientX",integer()},{"pointerClickClientY",integer()},{"pointerClickDelayMs",integer()},{"pointerHumanTrajectory",schema("boolean")},{"pointerHoldMs",integer()},{"maxEvents",integer(1)},{"maxBytes",integer(1)},{"nativeRecordMode",schema("string")},{"nativeTraceBufferKb",integer(4096)},{"extraOptions",schema("object")}};
+  Json capture_props{{"url",schema("string")},{"output_name",schema("string")},{"chromePath",schema("string")},{"preset",schema("string")},{"durationSeconds",{{"type","integer"},{"minimum",1},{"maximum",300}}},{"headless",schema("boolean")},{"normalizeHeadlessUa",schema("boolean")},{"uaBrandProfile",schema("string")},{"userAgent",schema("string")},{"language",schema("string")},{"acceptLanguage",schema("string")},{"timezone",schema("string")},{"geoProfile",schema("string")},{"viewport",schema("object")},{"proxyServer",schema("string")},{"proxyBypassList",schema("string")},{"webrtcPolicy",schema("string")},{"ignoreCertErrors",schema("boolean")},{"profileDir",schema("string")},{"profileSeed",schema("string")},{"disableQuic",schema("boolean")},{"forceQuicOrigins",schema("array")},{"extensions",schema("array")},{"http",schema("boolean")},{"netLog",schema("boolean")},{"scripts",schema("boolean")},{"consoleEvents",schema("boolean")},{"exceptionEvents",schema("boolean")},{"contextEvents",schema("boolean")},{"hooks",schema("boolean")},{"envAbsentProbe",schema("boolean")},{"envInterfaceProbe",schema("boolean")},{"envHostMutation",schema("boolean")},{"envInventory",schema("boolean")},{"envScriptInclude",schema("string")},{"envScriptExclude",schema("string")},{"jsCallDetail",schema("boolean")},{"jsCallValues",schema("boolean")},{"nativeDetail",schema("boolean")},{"detailScriptInclude",schema("string")},{"detailScriptExclude",schema("string")},{"jsFunctionInclude",schema("string")},{"jsFunctionExclude",schema("string")},{"opcode",schema("boolean")},{"opcodeScriptInclude",schema("string")},{"opcodeScriptExclude",schema("string")},{"opcodeFunctionInclude",schema("string")},{"opcodeFunctionExclude",schema("string")},{"selectiveJit",schema("boolean")},{"wasm",schema("boolean")},{"wasmModules",schema("boolean")},{"closureBindings",schema("boolean")},{"webSocket",schema("boolean")},{"cookies",schema("boolean")},{"storage",schema("boolean")},{"indexedDB",schema("boolean")},{"vmpProbe",schema("boolean")},{"httpRootTrace",schema("boolean")},{"domTrace",schema("boolean")},{"cryptoTrace",schema("boolean")},{"recordingControl",schema("boolean")},{"startPaused",schema("boolean")},{"startTrigger",schema("object")},{"stopTrigger",schema("object")},{"deterministicSeed",schema("object")},{"scriptOverrides",schema("array")},{"wasmOverrides",schema("array")},{"networkOverrides",schema("array")},{"actions",schema("array")},{"pointerInjection",schema("boolean")},{"pointerClickAuto",schema("string")},{"pointerClickX",schema("number")},{"pointerClickY",schema("number")},{"pointerClickClientX",integer()},{"pointerClickClientY",integer()},{"pointerClickDelayMs",integer()},{"pointerHumanTrajectory",schema("boolean")},{"pointerHoldMs",integer()},{"gpuInProcess",schema("boolean")},{"gpuSoftwareComposite",schema("boolean")},{"gpuFallback",{{"type","string"},{"enum",Json::array({"none","in-process","software"})}}},{"causalNoiseFilter",{{"type","string"},{"enum",Json::array({"none","renderer-and-http"})}}},{"diagnosticGapFoldThreshold",{{"type","integer"},{"minimum",0},{"maximum",100000}}},{"traceFlushStallMs",{{"type","integer"},{"minimum",0},{"maximum",600000}}},{"maxEvents",integer(1)},{"maxBytes",integer(1)},{"nativeRecordMode",schema("string")},{"nativeTraceBufferKb",integer(4096)},{"extraOptions",schema("object")}};
   list.push_back(tool("v8trace_run_capture","Execute a bounded native zero-CDP capture directly from MCP and write the new capture folder under source-root (immediately inspectable via v8trace_open_capture or direct capture= parameter). Supports authenticated HTTP/SOCKS5 proxy bridge, geo/timezone/viewport consistency, persistent profileDir, declarative zero-CDP actions[], selectiveJit, state channels, script/WASM/network-v3/WS overrides, deterministic seed, UA/UA-CH normalization, HTTP/3 QUIC, unpacked extensions, dual-gate triggers, and extraOptions passthrough.",capture_props,Json::array({"url","output_name"}),false));
   list.push_back(tool("v8trace_stealth_selfcheck","Run the built-in 16-check loopback zero-CDP anti-detection & native override v3 self-check suite (webdriver, CDP stack trap, Headless UA normalization, UA-CH brand consistency, native ICU timezone alignment, script/WASM/network-v3 preflight mock & POST body rewrite, deterministic clocks). Optional output_path is confined under export-root.",{{"chromePath",schema("string")},{"headless",schema("boolean")},{"output_path",schema("string")}},empty,false));
   list.push_back(tool("v8trace_verify_replay","Verify replay parity between the active baseline capture (or optional capture) and another capture under source-root on target endpoint HTTP status, headers, body SHA-256, and anti-bot signals. Optional output_path is confined under export-root.",{{"capture",schema("string")},{"other_capture",schema("string")},{"url",schema("string")},{"expectedStatus",{{"type","integer"},{"minimum",100},{"maximum",599}}},{"output_path",schema("string")}},Json::array({"other_capture"}),false));
-  list.push_back(tool("v8trace_verify_purecalc","Automatically execute a local Python/JS/d8 pure-calc script against multi-sample real inputs and observed env truth extracted from the active capture (or optional capture), comparing byte-for-byte against captured outputs and pinpointing first divergence offset. Supports sinkHeader, sinkQueryParam, sinkBodyField (nested JSON/form), sinkCookie, and prevResponses. Optional output_path is confined under export-root.",{{"capture",schema("string")},{"scriptFile",schema("string")},{"code",schema("string")},{"language",{{"type","string"},{"enum",Json::array({"python","js"})}}},{"engine",{{"type","string"},{"enum",Json::array({"auto","python","node","d8"})}}},{"enginePath",schema("string")},{"functionName",schema("string")},{"url",schema("string")},{"sinkHeader",schema("string")},{"sinkQueryParam",schema("string")},{"sinkBodyField",schema("string")},{"sinkCookie",schema("string")},{"samples",schema("array")},{"maxSamples",{{"type","integer"},{"minimum",1},{"maximum",200}}},{"timeoutMs",{{"type","integer"},{"minimum",1000},{"maximum",60000}}},{"output_path",schema("string")}},empty,false));
+  list.push_back(tool("v8trace_verify_purecalc","Automatically execute a local Python/JS/d8 pure-calc script against multi-sample real inputs and observed env truth extracted from the active capture (or optional capture), comparing byte-for-byte against captured outputs and pinpointing first divergence offset. Supports sinkHeader, sinkQueryParam, sinkBodyField (nested JSON/form), sinkCookie, layer deduplication, and sticky prevResponses. Optional output_path is confined under export-root.",{{"capture",schema("string")},{"scriptFile",schema("string")},{"code",schema("string")},{"language",{{"type","string"},{"enum",Json::array({"python","js"})}}},{"engine",{{"type","string"},{"enum",Json::array({"auto","python","node","d8"})}}},{"enginePath",schema("string")},{"functionName",schema("string")},{"url",schema("string")},{"layer",{{"type","string"},{"enum",Json::array({"auto","network","document","all"})}}},{"sinkHeader",schema("string")},{"sinkQueryParam",schema("string")},{"sinkBodyField",schema("string")},{"sinkCookie",schema("string")},{"samples",schema("array")},{"maxSamples",{{"type","integer"},{"minimum",1},{"maximum",200}}},{"timeoutMs",{{"type","integer"},{"minimum",1000},{"maximum",60000}}},{"output_path",schema("string")}},empty,false));
   // v2.10.0 Discovery, Pftrace & Async Capture Workflow tools (11 tools)
   list.push_back(tool("v8trace_list_captures","List finalized capture directories under source-root with summary.json metadata (url, conclusion, integrity, startedAt, totalBytes).",{{"limit",{{"type","integer"},{"minimum",1},{"maximum",500}}}},empty,true));
   list.push_back(tool("v8trace_list_scripts","List captured scripts from catalog/scripts.jsonl (deduplicated by SHA-256) without building a SQLite index. Uses optional capture or active capture.",{{"capture",schema("string")},{"filter",schema("string")},{"limit",{{"type","integer"},{"minimum",1},{"maximum",2000}}}},empty,true));
   list.push_back(tool("v8trace_get_script","Retrieve bounded UTF-8 source slice of a captured script by scriptId, url substring, or sha256 without building a SQLite index. Uses optional capture or active capture.",{{"capture",schema("string")},{"scriptId",schema("string")},{"url",schema("string")},{"sha256",schema("string")},{"offset",integer()},{"limit",{{"type","integer"},{"minimum",1},{"maximum",262144}}}},empty,true));
-  list.push_back(tool("v8trace_list_requests","List captured HTTP requests from events/http.jsonl (or catalog/resources.jsonl fallback) with requestId, method, url, status, and body sizes without building a SQLite index.",{{"capture",schema("string")},{"url",schema("string")},{"method",schema("string")},{"status",{{"type","integer"},{"minimum",100},{"maximum",599}}},{"limit",{{"type","integer"},{"minimum",1},{"maximum",2000}}}},empty,true));
+  list.push_back(tool("v8trace_list_requests","List captured HTTP requests from events/http.jsonl (or catalog/resources.jsonl fallback) with requestId, method, url, status, layer, and body sizes without building a SQLite index. Supports * / ? glob url patterns.",{{"capture",schema("string")},{"url",schema("string")},{"method",schema("string")},{"layer",{{"type","string"},{"enum",Json::array({"auto","network","document","all"})}}},{"status",{{"type","integer"},{"minimum",100},{"maximum",599}}},{"limit",{{"type","integer"},{"minimum",1},{"maximum",2000}}}},empty,true));
   list.push_back(tool("v8trace_list_presets","List built-in scenario presets from scenario_presets.json with description and configured options.",Json::object(),empty,true));
   list.push_back(tool("v8trace_convert_pftrace","Convert a raw Perfetto .pftrace file under source-root to Chrome Trace JSON under export-root using the built-in pure C++ streaming protobuf decoder.",{{"input_path",schema("string")},{"output_path",schema("string")},{"maxBytes",integer(1024)}},Json::array({"input_path","output_path"}),false));
+  list.push_back(tool("v8trace_jit_dump","Stream-decode binary zero-alloc JIT trace (events/jit-trace.v8jt + jit-meta.v8jm + jit-objects.v8jo) via mmap and format per-instruction disassembly with reconstructed concrete GPR/XMM/memory/Smi/HeapObject values. Uses optional capture or active capture.",{{"capture",schema("string")},{"limit",{{"type","integer"},{"minimum",1},{"maximum",50000}}},{"offset",integer()},{"filter",schema("string")},{"tier",schema("string")},{"output_path",schema("string")}},empty,true));
   list.push_back(tool("v8trace_start_capture","Start a non-blocking background native zero-CDP capture job under source-root. Returns jobId immediately; poll with v8trace_job_status, pause/resume via v8trace_pause_recording/v8trace_resume_recording, or abort with v8trace_cancel_job.",capture_props,Json::array({"url","output_name"}),false));
   list.push_back(tool("v8trace_job_status","Inspect status, progress, recordingState, and final summary of a background capture job by jobId (or list all jobs if jobId is omitted).",{{"jobId",schema("string")}},empty,true));
   list.push_back(tool("v8trace_cancel_job","Request cancellation of a running background capture job by jobId.",{{"jobId",schema("string")}},Json::array({"jobId"}),false));
@@ -84,7 +88,9 @@ Json tools(){
   if (!professional_edition()) return list;
   list.push_back(tool("v8trace_vmp_analyze","Multi-dispatcher JSVMP cluster discovery, isolated virtual opcode fetch histogram, CFG + structured pseudo-JS lifting (v8trace/vmp/1, vmp-decompiler/4) on the active capture (or optional capture). Professional edition only. Optional output_path is confined under export-root.",{{"capture",schema("string")},{"script",schema("string")},{"maxIrSteps",{{"type","integer"},{"minimum",1},{"maximum",5000}}},{"maxRecords",{{"type","integer"},{"minimum",1},{"maximum",2000000}}},{"output_path",schema("string")}},empty,false));
   list.push_back(tool("v8trace_taint_slice","Offline semantic backward taint & VMP dataflow slicing (v8trace/taint/1) over Ignition Opcode, DrumBrake WASM (including JS<->WASM memory bridging, i64/BigInt, and memory.grow/global/table state), JSCall/Native, and Env catalogs on the active capture (or optional capture). Professional edition only. Optional output_path is confined under export-root.",{{"capture",schema("string")},{"script",schema("string")},{"compare_capture",schema("string")},{"sinkKind",{{"type","string"},{"enum",Json::array({"auto","http","crypto","jscall","opcode","wasm","value"})}}},{"sinkUrl",schema("string")},{"sinkRequestId",schema("string")},{"sinkHeader",schema("string")},{"sinkValue",schema("string")},{"sinkFunction",schema("string")},{"sinkCallId",schema("string")},{"sinkSlot",schema("string")},{"sinkSeq",integer()},{"sinkOffset",integer()},{"sinkByteOffset",integer()},{"sinkByteLength",integer(1)},{"taintIndexOnLookup",schema("boolean")},{"taintControlOnBranch",schema("boolean")},{"maskVmpDispatcher",schema("boolean")},{"emitCode",{{"type","string"},{"enum",Json::array({"both","js","python","none"})}}},{"maxSliceSteps",{{"type","integer"},{"minimum",1},{"maximum",20000}}},{"maxRecords",{{"type","integer"},{"minimum",1},{"maximum",4000000}}},{"output_path",schema("string")}},empty,false));
-  Json causal_page{{"limit",{{"type","integer"},{"minimum",1},{"maximum",500}}},{"cursor",schema("string")},{"offset",integer()},{"generation",schema("string")}};
+  list.push_back(tool("v8trace_taint_forward","Sound bit-level / byte-level / multi-source forward taint propagation (v8trace/taint-forward/1) across all 657 V8 Wasm opcodes, 212 Ignition bytecodes, and 569 x64/Maglev ops over binary JIT traces (.v8jt) or JSONL timelines. Professional edition only. Optional output_path is confined under export-root.",{{"capture",schema("string")},{"mode",{{"type","string"},{"enum",Json::array({"auto","jit","timeline"})}}},{"script",schema("string")},{"sources",schema("array")},{"propagateCarry",schema("boolean")},{"taintIndexOnLookup",schema("boolean")},{"maxRecords",{{"type","integer"},{"minimum",1},{"maximum",4000000}}},{"maxReportEvents",{{"type","integer"},{"minimum",1},{"maximum",10000}}},{"output_path",schema("string")}},empty,false));
+  list.push_back(tool("v8trace_taint_intersect","Forward ∩ Backward bidirectional taint intersection algorithm extractor (v8trace/taint-intersect/1) stripping both input-independent constants/VMP-dispatchers and output-independent dead code, emitting compact core steps, multi-source influence matrix, and JS/Python pure-calc skeletons. Professional edition only. Optional output_path is confined under export-root.",{{"capture",schema("string")},{"mode",{{"type","string"},{"enum",Json::array({"auto","jit","timeline"})}}},{"script",schema("string")},{"sources",schema("array")},{"sinkReg",schema("string")},{"sinkMemAddr",schema("string")},{"sinkMemSize",integer(1)},{"sinkIdx",integer()},{"sinkValue",schema("string")},{"sinkUrl",schema("string")},{"sinkHeader",schema("string")},{"propagateCarry",schema("boolean")},{"maskVmpDispatcher",schema("boolean")},{"useValueIndex",schema("boolean")},{"maxRecords",{{"type","integer"},{"minimum",1},{"maximum",4000000}}},{"maxReportEvents",{{"type","integer"},{"minimum",1},{"maximum",10000}}},{"output_path",schema("string")}},empty,false));
+  Json causal_page{{"capture",schema("string")},{"limit",{{"type","integer"},{"minimum",1},{"maximum",500}}},{"cursor",schema("string")},{"offset",integer()},{"generation",schema("string")}};
   list.push_back(tool("v8trace_causal_roots","Index native HTTP-root causal evidence and page observed roots with real completion boundaries. Read-only source; no idle-based completion or algorithm restoration claim.",causal_page,empty));
   auto causal_root=causal_page;causal_root["rootId"]=schema("string");
   causal_root["direction"]={{"type","string"},{"enum",Json::array({"upstream","downstream"})}};
@@ -147,6 +153,7 @@ struct McpServer::Impl {
     std::string url;
     std::string started_at;
     std::atomic_bool stop{false};
+    std::atomic_bool cancel_requested{false};
     std::unique_ptr<RecordingControl> recording;
     std::mutex mutex;
     std::string status = "running"; // running | completed | failed | cancelled
@@ -155,11 +162,27 @@ struct McpServer::Impl {
     std::string error;
     std::thread worker;
   };
-  mutable std::mutex mutex;std::shared_ptr<Viewer> viewer;std::shared_ptr<std::atomic_bool> build_cancel;Json capture_status{{"state","no_capture"}};uint64_t generation=0;bool building=false;
+  struct DirectCausalEntry {
+    std::shared_ptr<CausalityEngine> engine;
+    std::shared_ptr<EvidenceViewer> viewer;
+    std::mutex mutex;
+  };
+  mutable std::mutex mutex;std::shared_ptr<Viewer> viewer;std::shared_ptr<std::atomic_bool> build_cancel;Json capture_status{{"state","no_capture"}};uint64_t generation=0;bool building=false;std::thread open_worker;
+  mutable std::mutex causal_cache_mutex; std::map<std::string, std::shared_ptr<DirectCausalEntry>> direct_causal_cache;
   mutable std::mutex jobs_mutex; std::map<std::string, std::shared_ptr<CaptureJob>> capture_jobs;
   std::atomic<uint64_t> active{0},completed{0},cancelled{0};
   explicit Impl(McpConfig value):config(index_io_config(std::move(value))),engine(config.search){config.search.source_root=fs::canonical(config.search.source_root);config.search.index_dir=io_path(fs::canonical(config.search.index_dir));config.search.export_root=fs::canonical(config.search.export_root);}
   ~Impl() {
+    {
+      std::lock_guard lock(mutex);
+      ++generation;
+      if (build_cancel) *build_cancel = true;
+    }
+    if (open_worker.joinable()) open_worker.join();
+    {
+      std::lock_guard c_lock(causal_cache_mutex);
+      direct_causal_cache.clear();
+    }
     std::vector<std::shared_ptr<CaptureJob>> all_jobs;
     {
       std::lock_guard lock(jobs_mutex);
@@ -171,18 +194,72 @@ struct McpServer::Impl {
   Json status() const {std::lock_guard lock(mutex);return capture_status;}
   Json capture_open(const Json& arguments,const std::shared_ptr<std::atomic_bool>& stop){
     require(str(arguments,"capture").find('\0')==std::string::npos,"Capture path contains NUL");auto requested=path(str(arguments,"capture"));if(!requested.is_absolute())requested=config.search.source_root/requested;auto root=fs::canonical(requested);
-    require((fs::equivalent(root,config.search.source_root)||inside(config.search.source_root,root))&&fs::is_directory(root),"Capture leaves source root or is not a directory");uint64_t id;
-    {std::lock_guard lock(mutex);require(!building,"A capture index is already building or stopping");require(!viewer,"Close the active capture before opening another");building=true;build_cancel=stop;id=++generation;capture_status={{"state","indexing"},{"root",utf8(root)},{"records",0}};}
-    try{
-      auto slot=std::make_shared<Viewer>();slot->value=std::make_unique<EvidenceViewer>(root,[&](const Json& progress){std::lock_guard lock(mutex);if(generation==id)capture_status.update(progress);},stop.get(),config.search.index_dir);trace_search::cancelled(stop.get());auto stats=slot->value->stats();stats["indexOwner"]=utf8(logical_path(config.search.index_dir));stats["completeCausality"]=false;stats["algorithmRestored"]=false;
-      {std::lock_guard lock(mutex);require(generation==id,"Capture index was closed before publication");building=false;build_cancel.reset();viewer=slot;capture_status=stats;capture_status["state"]="ready";}
-      return stats;
-    }catch(const std::exception& error){std::lock_guard lock(mutex);if(build_cancel==stop){building=false;build_cancel.reset();}if(generation==id)capture_status={{"state","failed"},{"root",utf8(root)},{"error",trace_search::lossy_utf8(error.what()).first}};throw;}
+    require((fs::equivalent(root,config.search.source_root)||inside(config.search.source_root,root))&&fs::is_directory(root),"Capture leaves source root or is not a directory");
+    const bool async_mode = field(arguments, "async", false) == true;
+    std::vector<std::string> only_cats, skip_fts;
+    if (arguments.contains("onlyCategories") && arguments["onlyCategories"].is_array()) {
+      for (const auto& c : arguments["onlyCategories"]) if (c.is_string() && !text(c).empty()) only_cats.push_back(text(c));
+    }
+    if (arguments.contains("skipFtsCategories") && arguments["skipFtsCategories"].is_array()) {
+      for (const auto& c : arguments["skipFtsCategories"]) if (c.is_string() && !text(c).empty()) skip_fts.push_back(text(c));
+    }
+    std::thread stale_worker;
+    uint64_t id;
+    std::shared_ptr<std::atomic_bool> active_stop = async_mode ? std::make_shared<std::atomic_bool>(false) : stop;
+    {
+      std::lock_guard lock(mutex);
+      require(!building,"A capture index is already building or stopping");
+      require(!viewer,"Close the active capture before opening another");
+      if (open_worker.joinable()) stale_worker = std::move(open_worker);
+      building=true;build_cancel=active_stop;id=++generation;capture_status={{"state","indexing"},{"async",async_mode},{"root",utf8(root)},{"records",0}};
+    }
+    if (stale_worker.joinable()) stale_worker.join();
+    auto run_open = [this, id, root, active_stop, only_cats, skip_fts]() -> Json {
+      try{
+        auto slot=std::make_shared<Viewer>();
+        slot->value=std::make_unique<EvidenceViewer>(root,[&](const Json& progress){std::lock_guard lock(mutex);if(generation==id)capture_status.update(progress);},active_stop.get(),config.search.index_dir,only_cats,skip_fts);
+        trace_search::cancelled(active_stop.get());
+        auto stats=slot->value->stats();stats["indexOwner"]=utf8(logical_path(config.search.index_dir));stats["completeCausality"]=false;stats["algorithmRestored"]=false;
+        {std::lock_guard lock(mutex);require(generation==id,"Capture index was closed before publication");building=false;build_cancel.reset();viewer=slot;capture_status=stats;capture_status["state"]="ready";}
+        return stats;
+      }catch(const std::exception& error){
+        std::lock_guard lock(mutex);
+        if(build_cancel==active_stop){building=false;build_cancel.reset();}
+        if(generation==id)capture_status={{"state","failed"},{"root",utf8(root)},{"error",trace_search::lossy_utf8(error.what()).first}};
+        throw;
+      }
+    };
+    if (async_mode) {
+      std::lock_guard lock(mutex);
+      open_worker = std::thread([run_open]() mutable {
+        try { (void)run_open(); } catch (...) {}
+      });
+      return {{"protocol","v8trace/capture-open/1"},{"state","indexing"},{"async",true},{"root",utf8(root)},{"generation",id},{"message","Poll v8trace_capture_status until state is ready or failed"}};
+    }
+    return run_open();
   }
   Json call(const std::string& name,const Json& arguments,const std::shared_ptr<std::atomic_bool>& stop){
     if(name=="open_file")return engine.open(arguments);if(name=="get_file_status")return engine.status();if(name=="close_file")return engine.close();if(name=="read_lines")return engine.read(arguments,stop.get());if(name=="search_lines")return engine.search(arguments,stop.get());if(name=="export_lines")return engine.export_lines(arguments,stop.get());
     if(name=="v8trace_open_capture")return capture_open(arguments,stop);if(name=="v8trace_capture_status")return status();
-    if(name=="v8trace_close_capture"){std::shared_ptr<Viewer> previous;{std::lock_guard lock(mutex);++generation;if(build_cancel)*build_cancel=true;previous=std::move(viewer);capture_status={{"state","no_capture"}};}return status();}
+    if(name=="v8trace_close_capture"){
+      std::shared_ptr<Viewer> previous;
+      std::thread prev_worker;
+      {
+        std::lock_guard lock(mutex);
+        ++generation;
+        if(build_cancel)*build_cancel=true;
+        if(open_worker.joinable()) prev_worker = std::move(open_worker);
+        previous=std::move(viewer);
+        building=false;
+        capture_status={{"state","no_capture"}};
+      }
+      if(prev_worker.joinable()) prev_worker.join();
+      {
+        std::lock_guard c_lock(causal_cache_mutex);
+        direct_causal_cache.clear();
+      }
+      return status();
+    }
     auto find_assets_dir = [&]() -> fs::path {
       auto exe_dir = executable_path().parent_path();
       for (const auto& cand : {exe_dir.parent_path() / "app" / "v8-trace", exe_dir / "app" / "v8-trace", config.search.source_root, config.search.source_root.parent_path(), fs::current_path(), fs::current_path().parent_path()}) {
@@ -193,6 +270,12 @@ struct McpServer::Impl {
     };
     auto find_default_chrome = [&](const std::string& explicit_path) -> std::string {
       if (!explicit_path.empty()) return explicit_path;
+      const char* env_chrome = std::getenv("V8TRACE_CHROME_PATH");
+      if (env_chrome && *env_chrome) {
+        std::error_code ec;
+        auto env_p = path(env_chrome);
+        if (fs::is_regular_file(env_p, ec)) return utf8(fs::canonical(env_p));
+      }
       auto exe_dir = executable_path().parent_path();
       for (const auto& cand : {
                exe_dir.parent_path() / "chromium" / "chrome.exe",
@@ -204,6 +287,27 @@ struct McpServer::Impl {
            }) {
         std::error_code ec;
         if (fs::is_regular_file(cand, ec)) return utf8(fs::canonical(cand));
+      }
+      std::error_code ec;
+      const auto dist_dir = find_assets_dir() / "dist";
+      if (fs::is_directory(dist_dir, ec)) {
+        const std::string_view preferred = professional_edition() ? "Professional" : "Community";
+        fs::path fallback_chrome;
+        for (const auto& rel : fs::directory_iterator(dist_dir, ec)) {
+          if (!rel.is_directory(ec)) continue;
+          for (const auto& pkg : fs::directory_iterator(rel.path(), ec)) {
+            if (!pkg.is_directory(ec)) continue;
+            for (const auto& sub : {"chromium/chrome.exe", "chrome/chrome.exe", "chromium/chrome", "chrome/chrome"}) {
+              auto cand = pkg.path() / sub;
+              if (!fs::is_regular_file(cand, ec)) continue;
+              if (utf8(pkg.path().filename()).find(preferred) != std::string::npos) {
+                return utf8(fs::canonical(cand));
+              }
+              if (fallback_chrome.empty()) fallback_chrome = cand;
+            }
+          }
+        }
+        if (!fallback_chrome.empty()) return utf8(fs::canonical(fallback_chrome));
       }
       throw std::runtime_error("chromePath omitted and no bundled chromium/chrome.exe was found");
     };
@@ -296,13 +400,15 @@ struct McpServer::Impl {
         if (!fs::is_regular_file(sum_path, ec)) continue;
         Json info{{"capture", utf8(entry.path().filename())}, {"path", utf8(entry.path())}};
         try {
-          auto sum = load_json(sum_path, 262144);
+          auto sum = load_json(sum_path, 16777216);
           info["url"] = field(sum, "url", "");
           info["startedAt"] = field(sum, "startedAt", "");
           info["captureConclusion"] = field(sum, "captureConclusion", "");
           info["integrityConclusion"] = field(sum, "integrityConclusion", "");
           info["transport"] = field(sum, "transport", "");
-          info["totalEvents"] = field(sum, "totalEvents", 0);
+          const auto events = field(sum, "totalEvents", field(sum, "eventCount", 0));
+          info["totalEvents"] = events;
+          info["eventCount"] = field(sum, "eventCount", events);
         } catch (...) {
           info["summaryError"] = true;
         }
@@ -401,9 +507,13 @@ struct McpServer::Impl {
       auto target_root = resolve_target_capture(arguments);
       const auto url_f = str(arguments, "url");
       const auto method_f = lower(str(arguments, "method"));
+      const auto layer_f = lower(str(arguments, "layer", "auto"));
       const int64_t status_f = arguments.contains("status") && arguments["status"].is_number_integer() ? arguments["status"].get<int64_t>() : 0;
       const uint64_t lim = field(arguments, "limit", 500ULL).get<uint64_t>();
-      Json reqs = Json::array();
+      struct ReqRow { Json item; std::string layer; std::string dedup_key; };
+      std::vector<ReqRow> collected;
+      bool has_network = false;
+      std::set<std::string> net_keys;
       auto scan_http = [&](const fs::path& hf) {
         if (!fs::is_regular_file(hf)) return size_t(0);
         std::ifstream in(io_path(hf), std::ios::binary);
@@ -422,26 +532,43 @@ struct McpServer::Impl {
             const auto method = str(req, "method", str(p, "method", "GET"));
             const int64_t st = field(res, "status").is_number_integer() ? res.at("status").get<int64_t>() : 0;
             if (url.empty()) continue;
-            if (!url_f.empty() && url.find(url_f) == std::string::npos) continue;
+            if (!url_f.empty() && !match_pattern_or_substr(url, url_f)) continue;
             if (!method_f.empty() && lower(method) != method_f) continue;
             if (status_f > 0 && st != status_f) continue;
-            reqs.push_back({
+            auto lay = lower(str(field(p, "captureBoundary", Json::object()), "layer", str(p, "nativeLayer")));
+            if (layer_f == "network" || layer_f == "document") {
+              if (lay != layer_f) continue;
+            }
+            const auto dkey = method + "|" + url + "|" + str(field(p, "postBody", Json::object()), "sha256");
+            if (lay == "network") { has_network = true; net_keys.insert(dkey); }
+            Json item{
                 {"requestId", text(field(p, "requestId", ""))},
                 {"method", method},
                 {"url", url},
                 {"status", st},
+                {"layer", lay},
                 {"mimeType", str(res, "mimeType")},
                 {"postBytes", field(field(p, "postBody", Json::object()), "bytes", 0)},
                 {"responseBytes", field(field(p, "body", field(p, "responseBody", Json::object())), "bytes", 0)},
-            });
-            if (reqs.size() >= lim) break;
+            };
+            collected.push_back({std::move(item), std::move(lay), dkey});
+            if (layer_f == "all" && collected.size() >= lim) break;
           } catch (...) {}
         }
         return seen;
       };
       scan_http(target_root / "catalog/resources.jsonl");
-      if (reqs.empty()) scan_http(target_root / "events/http.jsonl");
-      return {{"protocol", "v8trace/requests-list/1"}, {"captureDir", utf8(target_root)}, {"count", reqs.size()}, {"requests", std::move(reqs)}};
+      if (collected.empty()) scan_http(target_root / "events/http.jsonl");
+      Json reqs = Json::array();
+      for (auto& r : collected) {
+        if (reqs.size() >= lim) break;
+        if (layer_f == "auto" && has_network) {
+          if (r.layer == "document" || r.layer == "renderer") continue;
+          if (r.layer != "network" && net_keys.contains(r.dedup_key)) continue;
+        }
+        reqs.push_back(std::move(r.item));
+      }
+      return {{"protocol", "v8trace/requests-list/1"}, {"captureDir", utf8(target_root)}, {"layer", layer_f}, {"count", reqs.size()}, {"requests", std::move(reqs)}};
     }
     if (name == "v8trace_decode_payload" && (!str(arguments, "base64").empty() || !str(arguments, "hex").empty())) {
       Json opts = arguments;
@@ -494,13 +621,15 @@ struct McpServer::Impl {
                                  {}, job->recording.get());
           summary["captureName"] = job->capture_name;
           summary["capturePath"] = job->capture_path;
+          const bool cancelled_now = job->cancel_requested.load() || job->stop.load() || str(summary, "stopReason") == "interrupted";
           std::lock_guard lk(job->mutex);
           job->summary = std::move(summary);
-          job->status = job->stop.load() ? "cancelled" : "completed";
+          job->status = cancelled_now ? "cancelled" : "completed";
         } catch (const std::exception& err) {
+          const bool cancelled_now = job->cancel_requested.load() || job->stop.load();
           std::lock_guard lk(job->mutex);
           job->error = trace_search::lossy_utf8(err.what()).first;
-          job->status = job->stop.load() ? "cancelled" : "failed";
+          job->status = cancelled_now ? "cancelled" : "failed";
         }
       });
       return {{"protocol", "v8trace/capture-job/1"}, {"jobId", job->id}, {"status", "running"},
@@ -536,6 +665,7 @@ struct McpServer::Impl {
         require(it != capture_jobs.end(), "Unknown capture jobId: " + jid);
         job = it->second;
       }
+      job->cancel_requested = true;
       job->stop = true;
       return {{"jobId", jid}, {"cancelRequested", true}};
     }
@@ -555,11 +685,12 @@ struct McpServer::Impl {
     }
     // Arsenal & Pro capture-scoped tools: support direct capture="..." WITHOUT requiring a blocking SQLite v8trace_open_capture!
     if (name == "v8trace_deobfuscate" || name == "v8trace_diff_env" || name == "v8trace_diff_captures" ||
-        name == "v8trace_export_replay" || name == "v8trace_slice_root" || name == "v8trace_fingerprint_radar" ||
-        name == "v8trace_export_html_report" || name == "v8trace_search_scripts" ||
+        name == "v8trace_diff_external" || name == "v8trace_export_replay" || name == "v8trace_slice_root" ||
+        name == "v8trace_fingerprint_radar" || name == "v8trace_export_html_report" || name == "v8trace_search_scripts" ||
         name == "v8trace_extract_crypto" || name == "v8trace_triage" ||
         name == "v8trace_decode_payload" || name == "v8trace_export_env_bundle" || name == "v8trace_verify_replay" ||
-        name == "v8trace_verify_purecalc" || name == "v8trace_vmp_analyze" || name == "v8trace_taint_slice") {
+        name == "v8trace_verify_purecalc" || name == "v8trace_vmp_analyze" || name == "v8trace_taint_slice" ||
+        name == "v8trace_jit_dump" || name == "v8trace_taint_forward" || name == "v8trace_taint_intersect") {
       auto active_root = resolve_target_capture(arguments);
       Json opts = arguments;
       opts.erase("capture");
@@ -567,6 +698,7 @@ struct McpServer::Impl {
       opts.erase("targetCapture");
       opts.erase("otherCapture");
       opts.erase("compareCapture");
+      opts.erase("harPath");
       opts.erase("vmpProbeFile");
       if (opts.contains("output_path")) {
         opts["output"] = resolve_confined_export(str(opts, "output_path"));
@@ -584,6 +716,27 @@ struct McpServer::Impl {
         auto other = resolve_confined_capture(str(opts, "other_capture"));
         opts.erase("other_capture");
         return diff_captures(active_root, other, opts, stop.get());
+      }
+      if (name == "v8trace_diff_external") {
+        if (opts.contains("har_path") && !str(opts, "har_path").empty()) {
+          const auto raw_hp = str(opts, "har_path");
+          require(raw_hp.find('\0') == std::string::npos, "Invalid har_path");
+          auto req_p = path(raw_hp);
+          auto try_confined = [&](const fs::path& base) -> std::optional<fs::path> {
+            std::error_code ec;
+            auto candidate = req_p.is_absolute() ? req_p : (base / req_p);
+            auto canon = fs::canonical(candidate, ec);
+            if (ec || !fs::is_regular_file(canon, ec)) return std::nullopt;
+            if (fs::equivalent(canon, base, ec) || inside(base, canon)) return canon;
+            return std::nullopt;
+          };
+          auto resolved = try_confined(config.search.source_root);
+          if (!resolved) resolved = try_confined(config.search.export_root);
+          require(resolved.has_value(), "har_path must exist and stay within source-root or export-root");
+          opts["harPath"] = utf8(*resolved);
+          opts.erase("har_path");
+        }
+        return diff_external_har(active_root, opts, stop.get());
       }
       if (name == "v8trace_decode_payload") {
         opts["capture"] = utf8(active_root);
@@ -638,7 +791,10 @@ struct McpServer::Impl {
         return ver;
       }
       if (name == "v8trace_export_replay") return export_http_replay(active_root, opts, stop.get());
-      if (name == "v8trace_slice_root") return slice_http_root(active_root, opts, stop.get());
+      if (name == "v8trace_slice_root") {
+        opts["indexDir"] = utf8(config.search.index_dir);
+        return slice_http_root(active_root, opts, stop.get());
+      }
       if (name == "v8trace_fingerprint_radar") return fingerprint_radar(active_root, opts, stop.get());
       if (name == "v8trace_export_html_report") {
         if (opts.contains("other_capture") && !str(opts, "other_capture").empty()) {
@@ -650,6 +806,13 @@ struct McpServer::Impl {
       if (name == "v8trace_search_scripts") return search_capture_scripts(active_root, opts, stop.get());
       if (name == "v8trace_extract_crypto") return extract_crypto_vectors(active_root, opts, stop.get());
       if (name == "v8trace_triage") return triage_capture(active_root, opts, stop.get());
+      if (name == "v8trace_jit_dump") {
+        auto out_path = str(opts, "output");
+        opts.erase("output");
+        auto res = dump_jit_trace(active_root, opts, stop.get());
+        if (!out_path.empty()) write_file(path(out_path), dump(res, 2) + "\n", true);
+        return res;
+      }
       if (name == "v8trace_taint_slice") {
         require_professional("Offline backward taint & VMP dataflow slicing");
         if (opts.contains("compare_capture") && !str(opts, "compare_capture").empty()) {
@@ -658,13 +821,53 @@ struct McpServer::Impl {
         }
         return analyze_backward_taint(active_root, opts, stop.get());
       }
+      if (name == "v8trace_taint_forward") {
+        require_professional("Sound bit-level / multi-source forward taint analysis");
+        auto out_path = str(opts, "output");
+        opts.erase("output");
+        auto res = analyze_forward_taint(active_root, opts, stop.get());
+        if (!out_path.empty()) write_file(path(out_path), dump(res, 2) + "\n", true);
+        return res;
+      }
+      if (name == "v8trace_taint_intersect") {
+        require_professional("Forward ∩ Backward bidirectional taint intersection");
+        auto out_path = str(opts, "output");
+        opts.erase("output");
+        auto res = analyze_intersect_taint(active_root, opts, stop.get());
+        if (!out_path.empty()) write_file(path(out_path), dump(res, 2) + "\n", true);
+        return res;
+      }
       require_professional("JSVMP multi-dispatcher/IR analysis");
       return analyze_vmp(active_root, opts, stop.get());
+    }
+    if((name.starts_with("v8trace_causal_") || name=="v8trace_request_functions") && !str(arguments,"capture").empty()) {
+      require_professional("HTTP-root causal analysis");
+      auto target_root = resolve_confined_capture(str(arguments,"capture"));
+      const auto root_key = utf8(target_root);
+      std::shared_ptr<DirectCausalEntry> entry;
+      {
+        std::lock_guard c_lock(causal_cache_mutex);
+        auto& slot = direct_causal_cache[root_key];
+        if (!slot) slot = std::make_shared<DirectCausalEntry>();
+        entry = slot;
+      }
+      std::unique_lock lock(entry->mutex, std::defer_lock);
+      while(!lock.try_lock()){trace_search::cancelled(stop.get());std::this_thread::sleep_for(std::chrono::milliseconds(20));}
+      trace_search::cancelled(stop.get());
+      if(!entry->engine) entry->engine = std::make_shared<CausalityEngine>(target_root, config.search.index_dir, Sink{}, stop.get(), true);
+      Json clean_args = arguments;
+      clean_args.erase("capture");
+      if(name=="v8trace_causal_roots") return entry->engine->roots(clean_args,stop.get());
+      if(name=="v8trace_causal_root") return entry->engine->root(clean_args,stop.get());
+      if(name=="v8trace_causal_nodes") return entry->engine->nodes(clean_args,stop.get());
+      if(name=="v8trace_causal_checkpoints") return entry->engine->checkpoints(clean_args,stop.get());
+      if(!entry->viewer) entry->viewer = std::make_shared<EvidenceViewer>(target_root, Sink{}, stop.get(), config.search.index_dir, std::vector<std::string>{"jscall","native","opcode","wasm","http"}, std::vector<std::string>{"causality"});
+      return causal_functions(*entry->engine, *entry->viewer, clean_args, stop.get());
     }
     std::shared_ptr<Viewer> snapshot;{std::lock_guard lock(mutex);snapshot=viewer;}require(bool(snapshot),"Capture is not ready");std::unique_lock lock(snapshot->mutex,std::defer_lock);while(!lock.try_lock()){trace_search::cancelled(stop.get());std::this_thread::sleep_for(std::chrono::milliseconds(20));}trace_search::cancelled(stop.get());
     if(name.starts_with("v8trace_causal_") || name=="v8trace_request_functions") {
       require_professional("HTTP-root causal analysis");
-      if(!snapshot->causal) snapshot->causal=std::make_unique<CausalityEngine>(path(str(snapshot->value->stats(),"root")),config.search.index_dir,Sink{},stop.get());
+      if(!snapshot->causal) snapshot->causal=std::make_unique<CausalityEngine>(path(str(snapshot->value->stats(),"root")),config.search.index_dir,Sink{},stop.get(),true);
       if(name=="v8trace_causal_roots")return snapshot->causal->roots(arguments,stop.get());
       if(name=="v8trace_causal_root")return snapshot->causal->root(arguments,stop.get());
       if(name=="v8trace_causal_nodes")return snapshot->causal->nodes(arguments,stop.get());

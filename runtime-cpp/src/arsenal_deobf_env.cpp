@@ -17,15 +17,20 @@ Json deobfuscate_capture(const fs::path& capture_dir, const Json& options, const
 
   // 1. Locate target script source from catalog/scripts.jsonl or events/script.jsonl.
   std::string chosen_url, chosen_id, source_code;
+  uint64_t total_script_rows = 0, metadata_only_rows = 0;
   auto pick_script = [&](const fs::path& file) {
     auto rows = read_jsonl_rows(file, 4096, stop);
     for (const auto& row : rows) {
+      ++total_script_rows;
       const auto& payload = row.contains("payload") && row.at("payload").is_object() ? row.at("payload") : row;
       const auto url = str(payload, "url", str(payload, "scriptUrl"));
       const auto sid = text(field(payload, "scriptId", ""));
       if (!script_filter.empty() && url.find(script_filter) == std::string::npos && sid != script_filter) continue;
       auto src = read_blob_or_string(root, field(payload, "source"));
-      if (src.empty()) continue;
+      if (src.empty()) {
+        ++metadata_only_rows;
+        continue;
+      }
       if (src.size() > source_code.size()) {
         chosen_url = url;
         chosen_id = sid;
@@ -35,7 +40,11 @@ Json deobfuscate_capture(const fs::path& capture_dir, const Json& options, const
   };
   pick_script(root / "catalog/scripts.jsonl");
   if (source_code.empty()) pick_script(root / "events/script.jsonl");
-  require_arsenal(!source_code.empty(), "No matching script source found in capture for deobfuscation");
+  require_arsenal(!source_code.empty(),
+      "No matching script source found in capture for deobfuscation (scannedRows=" +
+      std::to_string(total_script_rows) + ", missingSourceBlobs=" + std::to_string(metadata_only_rows) +
+      ", scriptFilter=" + (script_filter.empty() ? "<any>" : script_filter) +
+      "; ensure scripts=true during capture or inspect available URLs via v8trace_list_scripts)");
 
   // 2. Collect verified deterministic jscall mappings (fnName + args -> invariant scalar/string return).
   struct CallEvidence {
@@ -928,16 +937,29 @@ Json export_env_bundle(const fs::path& capture_dir, const Json& options, const s
      << "const ENV_TRUTH_BUNDLE = " << dump(bundle, 2) << ";\n\n"
      << "function applyEnvProfile(root = globalThis) {\n"
      << "  const applied = [];\n"
+     << "  const resolveTarget = (name) => {\n"
+     << "    if (!name || name === 'Window' || name === 'window' || name === 'globalThis') return root;\n"
+     << "    if (name === 'SubtleCrypto') return root.crypto && root.crypto.subtle ? root.crypto.subtle : null;\n"
+     << "    if (name === 'Permissions') return root.navigator && root.navigator.permissions ? root.navigator.permissions : null;\n"
+     << "    if (name === 'NavigatorUAData') return root.navigator && root.navigator.userAgentData ? root.navigator.userAgentData : null;\n"
+     << "    if (name === 'PluginArray') return root.navigator && root.navigator.plugins ? root.navigator.plugins : null;\n"
+     << "    if (name === 'MimeTypeArray') return root.navigator && root.navigator.mimeTypes ? root.navigator.mimeTypes : null;\n"
+     << "    if (name === 'ServiceWorkerContainer') return root.navigator && root.navigator.serviceWorker ? root.navigator.serviceWorker : null;\n"
+     << "    if (name === 'FontFaceSet') return root.document && root.document.fonts ? root.document.fonts : null;\n"
+     << "    const key = name.charAt(0).toLowerCase() + name.slice(1);\n"
+     << "    return root[key] ?? root[name] ?? null;\n"
+     << "  };\n"
      << "  const coerceSpecValue = (spec) => {\n"
      << "    if (spec.type === 'string') return spec.value;\n"
      << "    if (spec.type === 'boolean') return spec.value === 'true';\n"
      << "    if (spec.type === 'number') { const n = Number(spec.value); return Number.isFinite(n) ? n : 0; }\n"
      << "    if (spec.type === 'null') return null;\n"
+     << "    if (spec.type === 'heap-reference') return {};\n"
      << "    return undefined;\n"
      << "  };\n"
      << "  for (const [iface, props] of Object.entries(ENV_TRUTH_BUNDLE.interfaces || {})) {\n"
-     << "    const key = iface === 'Window' || iface === 'window' || iface === 'globalThis' ? null : iface.charAt(0).toLowerCase() + iface.slice(1);\n"
-     << "    let host = key ? (root[iface] ?? root[key]) : root;\n"
+     << "    const key = (iface === 'Window' || iface === 'window' || iface === 'globalThis') ? null : iface.charAt(0).toLowerCase() + iface.slice(1);\n"
+     << "    let host = resolveTarget(iface);\n"
      << "    if (!host && key) { host = {}; root[key] = host; }\n"
      << "    for (const [prop, spec] of Object.entries(props)) {\n"
      << "      if (prop in host) continue;\n"
@@ -956,19 +978,27 @@ Json export_env_bundle(const fs::path& capture_dir, const Json& options, const s
      << "  const checks = [], mismatches = [];\n"
      << "  const resolveTarget = (name) => {\n"
      << "    if (!name || name === 'Window' || name === 'window' || name === 'globalThis') return root;\n"
+     << "    if (name === 'SubtleCrypto') return root.crypto && root.crypto.subtle ? root.crypto.subtle : null;\n"
+     << "    if (name === 'Permissions') return root.navigator && root.navigator.permissions ? root.navigator.permissions : null;\n"
+     << "    if (name === 'NavigatorUAData') return root.navigator && root.navigator.userAgentData ? root.navigator.userAgentData : null;\n"
+     << "    if (name === 'PluginArray') return root.navigator && root.navigator.plugins ? root.navigator.plugins : null;\n"
+     << "    if (name === 'MimeTypeArray') return root.navigator && root.navigator.mimeTypes ? root.navigator.mimeTypes : null;\n"
+     << "    if (name === 'ServiceWorkerContainer') return root.navigator && root.navigator.serviceWorker ? root.navigator.serviceWorker : null;\n"
+     << "    if (name === 'FontFaceSet') return root.document && root.document.fonts ? root.document.fonts : null;\n"
      << "    const key = name.charAt(0).toLowerCase() + name.slice(1);\n"
-     << "    return root[name] ?? root[key] ?? null;\n"
+     << "    return root[key] ?? root[name] ?? null;\n"
      << "  };\n"
      << "  for (const [iface, props] of Object.entries(ENV_TRUTH_BUNDLE.interfaces || {})) {\n"
      << "    const host = resolveTarget(iface);\n"
      << "    for (const [prop, spec] of Object.entries(props)) {\n"
-     << "      if (!host) { mismatches.push({ target: iface, property: prop, reason: 'missing-host' }); continue; }\n"
+     << "      if (!host) { checks.push({ target: iface, property: prop, ok: false, expectedType: spec.type, actualType: 'missing-host' }); mismatches.push({ target: iface, property: prop, reason: 'missing-host' }); continue; }\n"
      << "      let actual; let threw = false;\n"
      << "      try { actual = host[prop]; } catch (e) { threw = true; actual = String(e); }\n"
      << "      const actualType = actual === null ? 'null' : (Array.isArray(actual) ? 'array' : typeof actual);\n"
      << "      const valueOk = (spec.type === 'string' || spec.type === 'boolean' || spec.type === 'number')\n"
      << "        ? (!spec.value || String(actual) === spec.value) : true;\n"
-     << "      const ok = !threw && (spec.type === 'unknown' || actualType === spec.type) && valueOk;\n"
+     << "      const typeMatch = (spec.type === 'unknown' || actualType === spec.type || (spec.type === 'heap-reference' && (actualType === 'object' || actualType === 'function')));\n"
+     << "      const ok = !threw && typeMatch && valueOk;\n"
      << "      checks.push({ target: iface, property: prop, ok, expectedType: spec.type, actualType });\n"
      << "      if (!ok) mismatches.push({ target: iface, property: prop, expected: spec, actualType, actual: String(actual).slice(0, 120) });\n"
      << "    }\n"
@@ -988,10 +1018,17 @@ Json export_env_bundle(const fs::path& capture_dir, const Json& options, const s
   std::string written_bundle_path, written_verify_path;
   if (!str(options, "output").empty()) {
     write_optional_output(options, dump(bundle, 2) + "\n", written_bundle_path);
-    auto vp = path(written_bundle_path).parent_path() / "verify-env-bundle.js";
+    const auto out_p = path(written_bundle_path);
+    auto vp = out_p.parent_path() / "verify-env-bundle.js";
     if (!fs::exists(vp) && !fs::is_symlink(vp)) {
       write_file(vp, verify_script);
       written_verify_path = utf8(vp);
+    } else {
+      auto alt_vp = out_p.parent_path() / (out_p.stem().string() + ".verify.js");
+      if (!fs::exists(alt_vp) && !fs::is_symlink(alt_vp)) {
+        write_file(alt_vp, verify_script);
+        written_verify_path = utf8(alt_vp);
+      }
     }
   }
 

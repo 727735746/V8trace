@@ -116,11 +116,40 @@ Json capture_native_recording(const Json& o, Store& store, Process& process,
     auto budget = o.at("traceFlushTimeout").get<uint64_t>();
     if (phase == "draining" && field(config, "nativeFlushTimeoutConfigured", false) == true)
       budget = budget * 2 + field(o, "commandTimeout", 30000).get<uint64_t>();
+    const uint64_t stall_ms = (phase == "draining")
+        ? (o.contains("traceFlushStallMs") && safe_uint(o["traceFlushStallMs"])
+               ? o["traceFlushStallMs"].get<uint64_t>()
+               : (file_streaming ? 120000ULL : 0ULL))
+        : 0ULL;
     auto deadline = Clock::now() + std::chrono::milliseconds(budget);
+    auto last_progress = Clock::now();
+    std::string last_seen_seq, last_seen_state;
+    uint64_t last_seen_trace_bytes = UINT64_MAX;
     while (Clock::now() < deadline) {
       if (auto status = read_status()) {
         auto state = str(*status, "state");
-        if ((decimal(str(*status, "sequence")) == sequence && (state == "recording" || state == "paused" || state == "finished" || state == "draining-http")) || state == "finished") return status;
+        auto ack_seq = str(*status, "sequence");
+        if ((decimal(ack_seq) == sequence && (state == "recording" || state == "paused" || state == "finished" || state == "draining-http")) || state == "finished") return status;
+        if (stall_ms > 0 && (ack_seq != last_seen_seq || state != last_seen_state)) {
+          last_seen_seq = ack_seq;
+          last_seen_state = state;
+          last_progress = Clock::now();
+        }
+      }
+      if (stall_ms > 0) {
+        const auto active_win = closed_windows + 1;
+        const auto live_pf = store.filename("native-output/trace-" + std::to_string(active_win) + (protobuf_export ? ".pftrace" : ".json"));
+        std::error_code ec;
+        const uint64_t cur_bytes = (fs::is_regular_file(live_pf, ec) && !ec) ? fs::file_size(live_pf, ec) : 0;
+        if (!ec && cur_bytes != last_seen_trace_bytes) {
+          last_seen_trace_bytes = cur_bytes;
+          last_progress = Clock::now();
+        }
+        const auto idle = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - last_progress).count());
+        if (idle >= stall_ms) {
+          store.gap("native-draining-stalled", {{"stallMs", stall_ms}, {"idleMs", idle}, {"liveTraceBytes", cur_bytes}, {"closedWindows", closed_windows}});
+          throw std::runtime_error("Browser recording finish stalled without draining progress (" + std::to_string(idle) + " ms)");
+        }
       }
       if (auto exit = process.poll()) throw std::runtime_error("Chrome exited before recording acknowledgment: " + dump(*exit));
       if (abort_on_stop && stop) return std::nullopt;
@@ -129,7 +158,7 @@ Json capture_native_recording(const Json& o, Store& store, Process& process,
     throw std::runtime_error("Browser recording control timeout: " + phase);
   };
   PointerInjectionSession pointer(o, store, process);
-  ActionScriptRunner action_runner(o, store, process, &control);
+  ActionScriptRunner action_runner(o, store, process, &control, &closed_windows);
   const bool browser_native_triggers = str(config, "nativeTriggerProtocol") == "v8trace/trigger/2";
   const Json start_trigger_cfg = field(o, "startTrigger").is_object() ? o.at("startTrigger") : Json();
   const bool has_start_trigger = start_trigger_cfg.is_object();
@@ -428,12 +457,149 @@ Json capture_native_recording(const Json& o, Store& store, Process& process,
   store.json("recording-summary.json", result); return result;
 }
 
-ActionScriptRunner::ActionScriptRunner(const Json& options, Store& store, Process& process, RecordingControl* control)
-    : options_(options), store_(store), process_(process), control_(control), started_at_(Clock::now()) {
+ActionScriptRunner::ActionScriptRunner(const Json& options, Store& store, Process& process, RecordingControl* control, const uint64_t* closed_windows)
+    : options_(options), store_(store), process_(process), control_(control), closed_windows_(closed_windows), started_at_(Clock::now()) {
   if (options.contains("actions") && options["actions"].is_array() && !options["actions"].empty()) {
     enabled_ = true;
     steps_ = options["actions"];
   }
+}
+
+std::vector<fs::path> ActionScriptRunner::netlog_scan_candidates() const {
+  std::vector<fs::path> out;
+  std::error_code ec;
+  const uint64_t active_win = closed_windows_ ? (*closed_windows_ + 1) : 1;
+  auto live_nl = store_.filename("native-output/netlog-" + std::to_string(active_win) + ".json");
+  if (fs::is_regular_file(live_nl, ec) && !ec) out.push_back(live_nl);
+  for (uint64_t w = active_win; w > 1; --w) {
+    auto prev = store_.filename("native-output/netlog-" + std::to_string(w - 1) + ".json");
+    if (fs::is_regular_file(prev, ec) && !ec) out.push_back(prev);
+  }
+  auto flat_nl = store_.filename("native-output/netlog.json");
+  if (fs::is_regular_file(flat_nl, ec) && !ec) out.push_back(flat_nl);
+  return out;
+}
+
+uint64_t ActionScriptRunner::live_netlog_bytes() const {
+  std::error_code ec;
+  const auto files = netlog_scan_candidates();
+  if (files.empty()) return 0;
+  return fs::is_regular_file(files.front(), ec) && !ec ? fs::file_size(files.front(), ec) : 0;
+}
+
+uint64_t ActionScriptRunner::live_output_total_bytes() const {
+  uint64_t total = 0;
+  std::error_code ec;
+  const auto dir = store_.filename("native-output");
+  if (!fs::is_directory(dir, ec) || ec) return 0;
+  for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    if (ec) break;
+    if (!entry.is_regular_file(ec) || ec) continue;
+    const auto name = utf8(entry.path().filename());
+    if (name.starts_with("netlog") || name.starts_with("trace")) {
+      total += entry.file_size(ec);
+    }
+  }
+  return total;
+}
+
+namespace {
+std::optional<uint64_t> scan_file_for_substring(const fs::path& file, uint64_t from_offset, std::string_view needle, bool case_insensitive = false) {
+  if (needle.empty()) return from_offset;
+  std::error_code ec;
+  if (!fs::is_regular_file(file, ec) || ec) return std::nullopt;
+  const uint64_t total = fs::file_size(file, ec);
+  if (ec || total < needle.size()) return std::nullopt;
+  const uint64_t start = (from_offset < total) ? (from_offset > needle.size() ? from_offset - needle.size() : from_offset) : 0;
+  std::ifstream in(file, std::ios::binary);
+  if (!in) return std::nullopt;
+  in.seekg(static_cast<std::streamoff>(start));
+  const std::string needle_l = case_insensitive ? lower(std::string(needle)) : std::string(needle);
+  constexpr size_t kChunk = 1048576;
+  std::string buffer;
+  uint64_t cursor = start;
+  while (cursor < total) {
+    const size_t overlap = buffer.size();
+    const size_t to_read = static_cast<size_t>(std::min<uint64_t>(total - cursor, kChunk));
+    buffer.resize(overlap + to_read);
+    in.read(buffer.data() + overlap, static_cast<std::streamsize>(to_read));
+    const size_t got = static_cast<size_t>(in.gcount());
+    buffer.resize(overlap + got);
+    if (got == 0) break;
+    const auto& hay = case_insensitive ? lower(buffer) : buffer;
+    if (auto pos = hay.find(needle_l); pos != std::string::npos) {
+      return cursor - overlap + pos;
+    }
+    cursor += got;
+    if (buffer.size() > needle.size()) {
+      buffer = buffer.substr(buffer.size() - needle.size());
+    }
+  }
+  return std::nullopt;
+}
+}
+
+bool ActionScriptRunner::match_netlog_condition(const std::string& kind, const Json& step, uint64_t from_offset, std::string& evidence_file) const {
+  const std::string url_pattern = str(step, "urlPattern");
+  const auto files = netlog_scan_candidates();
+  for (size_t i = 0; i < files.size(); ++i) {
+    const uint64_t off = (i == 0) ? from_offset : 0;
+    auto url_pos = scan_file_for_substring(files[i], off, url_pattern);
+    if (!url_pos) continue;
+    if (kind == "waitForNetwork") {
+      evidence_file = utf8(files[i].filename());
+      return true;
+    }
+    const auto status_codes = field(step, "statusCodes", Json::array());
+    if (status_codes.is_array() && !status_codes.empty()) {
+      for (const auto& sc : status_codes) {
+        const std::string code = text(sc);
+        for (const std::string& pat : {
+                 "\"HTTP/1.1 " + code,
+                 "\"HTTP/2 " + code,
+                 "\"HTTP/3 " + code,
+                 ":status: " + code,
+                 "\"status\":" + code,
+                 "\"response_code\":" + code,
+             }) {
+          if (scan_file_for_substring(files[i], *url_pos, pat)) {
+            evidence_file = utf8(files[i].filename());
+            return true;
+          }
+        }
+      }
+    } else {
+      for (const char* pat : {"HTTP/", ":status:", "content-type:", "content-length:", "set-cookie:"}) {
+        if (scan_file_for_substring(files[i], *url_pos, pat, true)) {
+          evidence_file = utf8(files[i].filename());
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool ActionScriptRunner::match_cookie_condition(const std::string& cookie_name, uint64_t from_offset, std::string& evidence_source) const {
+  const auto files = netlog_scan_candidates();
+  for (size_t i = 0; i < files.size(); ++i) {
+    const uint64_t off = (i == 0) ? from_offset : 0;
+    if (scan_file_for_substring(files[i], off, "set-cookie: " + cookie_name + "=", true) ||
+        scan_file_for_substring(files[i], off, "set-cookie:" + cookie_name + "=", true) ||
+        scan_file_for_substring(files[i], off, cookie_name + "=", false)) {
+      evidence_source = utf8(files[i].filename());
+      return true;
+    }
+  }
+  const auto user_data = store_.filename("native-output/user-data/Default");
+  for (const auto& rel : {fs::path("Network/Cookies"), fs::path("Cookies")}) {
+    const auto candidate = user_data / rel;
+    if (scan_file_for_substring(candidate, 0, cookie_name)) {
+      evidence_source = utf8(rel);
+      return true;
+    }
+  }
+  return false;
 }
 
 void ActionScriptRunner::tick() {
@@ -475,6 +641,59 @@ void ActionScriptRunner::tick() {
     store_.notice("action-step-executed", entry);
     return;
   }
+  if (kind == "waitForNetwork" || kind == "waitForResponse" || kind == "waitForQuiet" || kind == "waitForCookie") {
+    if (!step_active_) {
+      step_active_ = true;
+      step_started_at_ = Clock::now();
+      quiet_since_ = Clock::now();
+      quiet_last_bytes_ = UINT64_MAX;
+    }
+    const uint64_t timeout_ms = step.contains("timeoutMs") && safe_uint(step["timeoutMs"], true) ? step["timeoutMs"].get<uint64_t>() : 30000ULL;
+    const bool from_start = field(step, "fromStart", false) == true;
+    const uint64_t scan_off = from_start ? 0 : pre_action_netlog_bytes_;
+    bool matched = false;
+    std::string evidence_file;
+    if (kind == "waitForNetwork" || kind == "waitForResponse") {
+      matched = match_netlog_condition(kind, step, scan_off, evidence_file);
+    } else if (kind == "waitForCookie") {
+      matched = match_cookie_condition(str(step, "cookieName"), from_start ? 0 : scan_off, evidence_file);
+    } else if (kind == "waitForQuiet") {
+      const uint64_t idle_ms = step.contains("idleMs") && safe_uint(step["idleMs"], true) ? step["idleMs"].get<uint64_t>() : 1500ULL;
+      const uint64_t cur_bytes = live_output_total_bytes();
+      if (cur_bytes != quiet_last_bytes_) {
+        quiet_last_bytes_ = cur_bytes;
+        quiet_since_ = Clock::now();
+      } else if (uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - quiet_since_).count()) >= idle_ms) {
+        matched = true;
+        entry["idleMs"] = idle_ms;
+        entry["settledBytes"] = cur_bytes;
+      }
+    }
+    const uint64_t waited_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - step_started_at_).count());
+    if (!matched && waited_ms < timeout_ms) return;
+    step_active_ = false;
+    entry["waitedMs"] = waited_ms;
+    entry["timeoutMs"] = timeout_ms;
+    if (!evidence_file.empty()) entry["evidenceFile"] = evidence_file;
+    if (kind == "waitForNetwork" || kind == "waitForResponse") entry["urlPattern"] = str(step, "urlPattern");
+    if (kind == "waitForCookie") entry["cookieName"] = str(step, "cookieName");
+    entry["ok"] = matched;
+    if (!matched) {
+      entry["timedOut"] = true;
+      ++failed_;
+      if (field(step, "failOnTimeout", false) == true) store_.gap("action-wait-timeout", entry);
+    } else if (kind == "waitForQuiet") {
+      pre_action_netlog_bytes_ = live_netlog_bytes();
+    }
+    ++executed_;
+    ++cursor_;
+    log_.push_back(entry);
+    store_.notice("action-step-executed", entry);
+    return;
+  }
+  // Snapshot netlog offset right before dispatching a mutating UI/navigation step
+  // so an immediately following waitForNetwork/waitForResponse catches zero-ms races.
+  pre_action_netlog_bytes_ = live_netlog_bytes();
   fs::path shot_out;
   std::string shot_rel;
   if (kind == "screenshot") {

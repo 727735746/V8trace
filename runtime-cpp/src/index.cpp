@@ -7,31 +7,78 @@
 
 namespace v8trace {
 struct DiskIndex::Impl {
-  fs::path owner, directory;
+  fs::path owner, directory, db_file;
+  std::string persistent_key;
+  bool persistent = false;
+  bool reused_existing = false;
   sqlite3* database = nullptr;
   struct Prepared { sqlite3_stmt* statement = nullptr; bool busy = false; };
   std::map<std::string, Prepared> cache;
   uint64_t queries = 0, rows = 0, maximum_row_bytes = 0, full_scan_steps = 0;
-  explicit Impl(const fs::path& base) : owner(io_path(fs::canonical(io_path(base)))), directory(owner / ("analysis-cpp-" + uuid())) {
-    if (!inside(owner, directory) || !fs::create_directory(directory)) throw std::runtime_error("Create owned index directory failed");
-    try {
-      auto name = (directory / "index.sqlite").u8string();
-      const char* vfs = nullptr;
+  static void validate_key(std::string_view key) {
+    if (key.empty() || key.size() > 128) throw std::runtime_error("Persistent index key must be 1..128 characters");
+    for (unsigned char c : key) {
+      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) {
+        throw std::runtime_error("Persistent index key contains invalid character");
+      }
+    }
+  }
+  void open_sqlite() {
+    auto name = db_file.u8string();
+    const char* vfs = nullptr;
 #ifdef _WIN32
-      vfs = "win32-longpath";
+    vfs = "win32-longpath";
 #endif
-      if (sqlite3_open_v2(reinterpret_cast<const char*>(name.c_str()), &database, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, vfs) != SQLITE_OK) fail("Open index");
-      sqlite3_extended_result_codes(database, 1);
-      sqlite3_db_config(database, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, nullptr);
-      sqlite3_busy_timeout(database, 5000);
+    if (sqlite3_open_v2(reinterpret_cast<const char*>(name.c_str()), &database, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, vfs) != SQLITE_OK) fail("Open index");
+    sqlite3_extended_result_codes(database, 1);
+    sqlite3_db_config(database, SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, 0, nullptr);
+    sqlite3_busy_timeout(database, 5000);
+  }
+  Impl(const fs::path& base, std::string key)
+      : owner(io_path(fs::canonical(io_path(base)))), persistent_key(std::move(key)), persistent(!persistent_key.empty()) {
+    if (!persistent) {
+      directory = owner / ("analysis-cpp-" + uuid());
+      if (!inside(owner, directory) || !fs::create_directory(directory)) throw std::runtime_error("Create owned index directory failed");
+      db_file = directory / "index.sqlite";
+    } else {
+      validate_key(persistent_key);
+      directory = owner / "persistent-cache";
+      if (!inside(owner, directory)) throw std::runtime_error("Persistent cache leaves index owner");
+      fs::create_directories(io_path(directory));
+      db_file = directory / (persistent_key + ".sqlite");
+    }
+    try {
+      const bool had_file = persistent && fs::is_regular_file(io_path(db_file));
+      open_sqlite();
+      if (had_file) {
+        sqlite3_stmt* stmt = nullptr;
+        int64_t tables = 0;
+        if (sqlite3_prepare_v2(database, "SELECT count(*) FROM sqlite_master", -1, &stmt, nullptr) == SQLITE_OK &&
+            sqlite3_step(stmt) == SQLITE_ROW) {
+          tables = sqlite3_column_int64(stmt, 0);
+        }
+        if (stmt) sqlite3_finalize(stmt);
+        if (tables > 0) {
+          reused_existing = true;
+        } else {
+          close();
+          std::error_code ec;
+          fs::remove(io_path(db_file), ec);
+          open_sqlite();
+        }
+      }
     } catch (...) { close(); cleanup(); throw; }
   }
   [[noreturn]] void fail(std::string_view operation) const { throw std::runtime_error(std::string(operation) + ": " + (database ? sqlite3_errmsg(database) : "SQLite allocation failed")); }
   void close() noexcept {
+    if (persistent && database && sqlite3_get_autocommit(database) == 0) {
+      sqlite3_exec(database, "COMMIT", nullptr, nullptr, nullptr);
+    }
     for (auto& [key, entry] : cache) sqlite3_finalize(entry.statement);
     cache.clear(); if (database) sqlite3_close_v2(database); database = nullptr;
   }
   void cleanup() noexcept {
+    if (persistent) return;
     std::error_code error;
     auto resolved = fs::weakly_canonical(directory, error);
     if (!error && inside(owner, resolved) && utf8(resolved.filename()).starts_with("analysis-cpp-")) fs::remove_all(io_path(resolved), error);
@@ -54,10 +101,30 @@ struct DiskIndex::Impl {
     return found->second;
   }
 };
-DiskIndex::DiskIndex(const fs::path& owner) : impl_(std::make_unique<Impl>(owner)) {
+DiskIndex::DiskIndex(const fs::path& owner) : impl_(std::make_unique<Impl>(owner, "")) {
   exec("PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536; PRAGMA mmap_size=0; PRAGMA trusted_schema=OFF; BEGIN");
 }
+DiskIndex::DiskIndex(const fs::path& owner, std::string persistent_key, bool* reused)
+    : impl_(std::make_unique<Impl>(owner, std::move(persistent_key))) {
+  if (reused) *reused = impl_->reused_existing;
+  if (impl_->persistent) {
+    exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536; PRAGMA mmap_size=0; PRAGMA trusted_schema=OFF; BEGIN");
+  } else {
+    exec("PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536; PRAGMA mmap_size=0; PRAGMA trusted_schema=OFF; BEGIN");
+  }
+}
 DiskIndex::~DiskIndex() = default;
+bool DiskIndex::is_persistent() const noexcept { return impl_->persistent; }
+void DiskIndex::reset_persistent() {
+  if (!impl_->persistent) throw std::runtime_error("reset_persistent requires a persistent DiskIndex");
+  impl_->close();
+  std::error_code ec;
+  fs::remove(io_path(impl_->db_file), ec);
+  fs::remove(io_path(fs::path(impl_->db_file.string() + "-journal")), ec);
+  impl_->reused_existing = false;
+  impl_->open_sqlite();
+  exec("PRAGMA journal_mode=DELETE; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-65536; PRAGMA mmap_size=0; PRAGMA trusted_schema=OFF; BEGIN");
+}
 void DiskIndex::exec(std::string_view sql) {
   if (sqlite3_exec(impl_->database, std::string(sql).c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) impl_->fail("Execute index operation");
 }
@@ -118,7 +185,7 @@ void DiskIndex::release_queries() {
 }
 Json DiskIndex::stats() const {
   int current = 0, high = 0; sqlite3_db_status(impl_->database, SQLITE_DBSTATUS_CACHE_USED, &current, &high, 0);
-  return {{"protocol", "v8trace/disk-index/1"}, {"sqliteVersion", sqlite3_libversion()}, {"cacheBudgetBytes", 67108864}, {"cacheUsedBytes", current}, {"maximumValueBytes", sqlite3_limit(impl_->database, SQLITE_LIMIT_LENGTH, -1)}, {"mmap", false}, {"tempStore", "memory"}, {"queries", impl_->queries}, {"rowsRead", impl_->rows}, {"fullScanSteps", impl_->full_scan_steps}, {"maximumRowBytes", impl_->maximum_row_bytes}, {"databaseBytes", fs::file_size(impl_->directory / "index.sqlite")}, {"cleanup", "owned-directory-only"}};
+  return {{"protocol", "v8trace/disk-index/1"}, {"sqliteVersion", sqlite3_libversion()}, {"persistent", impl_->persistent}, {"reused", impl_->reused_existing}, {"cacheBudgetBytes", 67108864}, {"cacheUsedBytes", current}, {"maximumValueBytes", sqlite3_limit(impl_->database, SQLITE_LIMIT_LENGTH, -1)}, {"mmap", false}, {"tempStore", "memory"}, {"queries", impl_->queries}, {"rowsRead", impl_->rows}, {"fullScanSteps", impl_->full_scan_steps}, {"maximumRowBytes", impl_->maximum_row_bytes}, {"databaseBytes", fs::file_size(io_path(impl_->db_file))}, {"cleanup", impl_->persistent ? "persistent-cache-retained" : "owned-directory-only"}};
 }
 
 JsonArrayOutput::JsonArrayOutput(const fs::path& file, std::string_view prefix) : output_(file, std::ios::binary | std::ios::trunc) {

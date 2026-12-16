@@ -8,7 +8,8 @@ param(
     [ValidateSet('community','professional')][string]$Edition,
     [ValidateRange(1, 4)][int]$Jobs = 1,
     [int64]$RequiredMemoryBytes = 0,
-    [int64]$RequiredCommitBytes = 0
+    [int64]$RequiredCommitBytes = 0,
+    [switch]$Sign
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -68,6 +69,31 @@ else{Invoke-V8TraceBuildTool -Tool artifact_binding -Arguments @('dependencies',
 Invoke-V8TraceBuildTool -Tool artifact_binding -Arguments @('check-source','--snapshot',$inputs,'--scope','runtime')
 & cmake --build $build --parallel $Jobs
 if ($LASTEXITCODE -ne 0) { throw "C++ 编译失败：$LASTEXITCODE" }
+$signCert = $null
+if ($Sign) {
+    $signTool = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe'
+    if (-not (Test-Path -LiteralPath $signTool -PathType Leaf)) { throw 'Windows SDK 10.0.26100.0 x64 SignTool is required for -Sign' }
+    $now = Get-Date
+    $friendlyName = 'V8 Trace Studio - Alcohol local code signing'
+    $signCert = Get-ChildItem Cert:\CurrentUser\My | Where-Object {
+        $_.Subject -eq 'CN=Alcohol' -and $_.Issuer -eq 'CN=Alcohol' -and $_.FriendlyName -eq $friendlyName -and $_.HasPrivateKey -and $_.NotBefore -le $now -and $_.NotAfter -gt $now.AddDays(30) -and $_.EnhancedKeyUsageList.ObjectId -contains '1.3.6.1.5.5.7.3.3'
+    } | Sort-Object NotAfter -Descending | Select-Object -First 1
+    if (-not $signCert) {
+        $signCert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Alcohol' -FriendlyName $friendlyName -CertStoreLocation 'Cert:\CurrentUser\My' -KeyAlgorithm RSA -KeyLength 3072 -HashAlgorithm SHA256 -KeyUsage DigitalSignature -KeyExportPolicy NonExportable -NotAfter $now.AddYears(2)
+    }
+    $rtExe = Join-Path $build 'v8trace-runtime.exe'
+    $rtSig = Get-AuthenticodeSignature -LiteralPath $rtExe
+    if ($rtSig.Status -eq 'NotSigned') {
+        $rtSignEv = Join-Path $attempt 'runtime-signing'
+        New-Item -ItemType Directory -Path $rtSignEv -Force | Out-Null
+        & $signTool sign /v /s My /sha1 $signCert.Thumbprint /fd SHA256 /d 'V8 Trace Runtime - 作者 Alcohol' $rtExe 1> (Join-Path $rtSignEv 'signtool-sign.log') 2> (Join-Path $rtSignEv 'signtool-sign.err.log')
+        if ($LASTEXITCODE -ne 0) { throw ('SignTool runtime signing failed: ' + $LASTEXITCODE) }
+        $rtSig = Get-AuthenticodeSignature -LiteralPath $rtExe
+    }
+    if (-not $rtSig.SignerCertificate -or $rtSig.SignerCertificate.Thumbprint -ne $signCert.Thumbprint -or $rtSig.SignatureType -ne 'Authenticode' -or $rtSig.Status -in @('NotSigned','HashMismatch')) {
+        throw ('Invalid signed runtime image: ' + $rtSig.Status)
+    }
+}
 $testReport=Join-Path $attempt 'ctest.xml'
 & ctest --test-dir $build --output-on-failure --output-junit $testReport
 if ($LASTEXITCODE -ne 0) { throw "C++ 测试失败：$LASTEXITCODE" }
@@ -91,6 +117,10 @@ $arguments += '/win32icon:' + (Join-Path $PSScriptRoot 'ui\assets\alcohol-v8trac
 foreach ($name in @('TraceWindow.cs','TraceWindow.Studio.cs','TraceWindow.Arsenal.cs','TraceWindow.Causality.cs','TraceWindow.Edition.cs','TraceWindow.Mcp.cs','TraceWindow.Cyber.cs','TraceWindow.Logs.cs','LogStorage.cs','ThemePreferences.cs','McpService.cs','WorkerClient.cs','AssemblyInfo.cs')) { $arguments += Join-Path $PSScriptRoot ('ui\' + $name) }
 & $compiler @arguments
 if ($LASTEXITCODE -ne 0) { throw "UI 编译失败：$LASTEXITCODE" }
+if ($Sign) {
+    & (Join-Path $PSScriptRoot 'sign.ps1') -ExePath (Join-Path $output 'V8Trace.exe') -EvidencePath (Join-Path $attempt 'ui-signing')
+    if ($LASTEXITCODE -ne 0) { throw "UI Authenticode 签名失败：$LASTEXITCODE" }
+}
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'ui\V8Trace.exe.config') -Destination $output
 foreach ($name in @('README.md','README-cheatsheet.md','操作手册.md','逆向武器库与反向污点使用说明.md','UI主题与日志管理说明.md','编译指令.txt')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination (Join-Path $output $name) }
 foreach ($name in @('MCP搜索分析说明.md','mcp-client.example.json')) { Copy-Item -LiteralPath (Join-Path $PSScriptRoot ('runtime-cpp\'+$name)) -Destination (Join-Path $output $name) }
@@ -116,7 +146,7 @@ $readmePath=Join-Path $output 'README.md'
 $readme=[IO.File]::ReadAllText($readmePath,$encoding).Replace('(editions/版本拆分说明.md)','(版本拆分说明.md)').Replace('(runtime-cpp/MCP搜索分析说明.md)','(MCP搜索分析说明.md)')
 $editionDocPath=Join-Path $output '版本拆分说明.md'
 [IO.File]::WriteAllText($editionDocPath,[IO.File]::ReadAllText($editionDocPath,$encoding).Replace('(../编译指令.txt)','(编译指令.txt)').Replace('(../docs/构建绑定与发行规范.md)','(docs/构建绑定与发行规范.md)'),$encoding)
-$editionNotice=if($Edition -eq 'community'){'Community 社区版（Apache-2.0）：完整保留补环境取证、定向 JSCall/Native 原值、HTTP 正文、认证代理本地桥接、原生无 CDP 触发/动作剧本与持久化 Profile/脚本与 WASM 热替换/网络层 v3 自动 CORS Mock 与 POST/WS 帧覆写/选择性 JIT/统一确定性时钟/UA 与 ICU 时区语言一致性/上下文生命周期、全套社区逆向武器库与 16 项隐身自检（含一键分诊/全文检索/高阶加密常量/压缩 gRPC 与二进制协议解码/补环境真值包/纯算自动验真/动静结合 CFF 反混淆/交互式 HTML v2 报告）与 39 工具 C++ MCP；标注专业版的采集/高级分析不在此内核中。'}else{'Professional 专业版：完整保留全部采集、HTTP 因果根链、认证代理本地桥接、原生无 CDP 动作剧本与持久化 Profile/脚本与 WASM 热替换/网络层 v3 自动 CORS Mock 与 POST/WS 帧覆写/选择性 JIT/统一确定性时钟/UA 与 ICU 时区语言一致性/双门控触发/上下文生命周期、全套逆向武器库与 16 项隐身自检（含数据流绑定 JSVMP v4 结构化反编译、跨帧/async-await/i64/BigInt/DataView/ContextSlot/call_indirect/多步长循环折叠反向污点、压缩 gRPC 与二进制协议解码、补环境真值包、纯算自动验真、动静结合 CFF 反混淆与交互式 HTML v2 报告）及 46 工具 C++ MCP；专业独有实现闭源，共享与第三方许可见 licenses。'}
+$editionNotice=if($Edition -eq 'community'){'Community 社区版（Apache-2.0）：完整保留补环境取证、定向 JSCall/Native 原值、HTTP 正文、认证代理本地桥接、原生无 CDP 触发/动作剧本与持久化 Profile/脚本与 WASM 热替换/网络层 v3 自动 CORS Mock 与 POST/WS 帧覆写/选择性 JIT/统一确定性时钟/UA 与 ICU 时区语言一致性/上下文生命周期、全套社区逆向武器库（含已有 jit-trace.v8jt 离线反汇编值打印、一键分诊、全文检索、高阶加密常量、二进制协议解码、补环境真值包、纯算自动验真、动静结合 CFF 反混淆、交互式 HTML v2 报告）、16 项隐身自检与 41 工具 C++ MCP；标注专业版的采集/高级分析不在此内核中。'}else{'Professional 专业版：完整保留全部采集、零分配二进制 JIT 逐指令与寄存器/内存具体值追踪（--trace-jit，Wasm Liftoff/Turboshaft 与 JS Sparkplug/Maglev/TurboFan + Deopt ModeSwitch，尾部 Guard Page 无锁 VEH + Zstd 自动压缩）、HTTP 因果根链、认证代理本地桥接、原生无 CDP 动作剧本与持久化 Profile/脚本与 WASM 热替换/网络层 v3 自动 CORS Mock 与 POST/WS 帧覆写/选择性 JIT/统一确定性时钟/UA 与 ICU 时区语言一致性/双门控触发/上下文生命周期、全套逆向武器库与 16 项隐身自检（含 1,438 条全指令集可靠位级正向污点 taint-forward、Forward ∩ Backward 双向交集核心算法提取 taint-intersect 与多写区间分裂合并、JSVMP v4 结构化反编译、跨帧/async-await/i64/BigInt/DataView/ContextSlot 反向污点、二进制协议解码、补环境真值包、纯算自动验真、动静结合 CFF 反混淆与交互式 HTML v2 报告）及 50 工具 C++ MCP；专业独有实现闭源，共享与第三方许可见 licenses。'}
 $browserNotice=if($NativeChromePath){'随包包含配套定制浏览器；打包身份校验不等于原生运行验收，状态以配套验收回执为准。'}else{'本包为 host-only 开发候选，不包含配套定制 Chromium，不是已完成原生验收的整包。'}
 [IO.File]::WriteAllText($readmePath,('# 版本与产物状态'+"`n`n"+$editionNotice+"`n`n"+$browserNotice+"`n`n版本边界详见 [版本拆分说明.md](版本拆分说明.md)。`n`n"+$readme),$encoding)
 if ($NativeChromePath) {
@@ -177,7 +207,10 @@ try {
         [ordered]@{ path=$_.FullName.Substring($prefixLen); bytes=$_.Length; sha256=$digest }
     })
 } finally { $sha256Alg.Dispose() }
-$manifest = [ordered]@{ schemaVersion=1; product='V8 Trace Studio'; author='Alcohol'; runtime='cpp'; runtimeVersion=$identity.version; target='Windows x64'; frontend='WinForms'; nodeRequired=$false; automaticRuntimeFallback=$false; builtAt=[DateTimeOffset]::UtcNow.ToString('o'); codeSigned=$false; files=$files }
+$manifest = [ordered]@{ schemaVersion=1; product='V8 Trace Studio'; author='Alcohol'; runtime='cpp'; runtimeVersion=$identity.version; target='Windows x64'; frontend='WinForms'; nodeRequired=$false; automaticRuntimeFallback=$false; builtAt=[DateTimeOffset]::UtcNow.ToString('o'); codeSigned=[bool]$Sign; files=$files }
+if ($Sign -and $signCert) {
+    $manifest.codeSigning = [ordered]@{ type='Authenticode'; subject=$signCert.Subject; issuer=$signCert.Issuer; thumbprint=$signCert.Thumbprint; selfSigned=$true; publicCA=$false; digest='SHA256'; publicCertificate='Alcohol.cer'; signedExecutables=@('V8Trace.exe', 'runtime\v8trace-runtime.exe') }
+}
 $inputDocument=Get-Content -LiteralPath $inputs -Raw -Encoding UTF8 | ConvertFrom-Json
 $manifest.packageBatchId=$PackageBatchId
 $manifest.uiVersion=(Get-Item -LiteralPath (Join-Path $output 'V8Trace.exe')).VersionInfo.FileVersion
@@ -197,8 +230,8 @@ $manifest.sourceLicense=$identity.edition.sourceLicense
 $manifest.releaseState=if($NativeChromePath){'browser-bundled-unverified'}else{'host-only-browser-pending'}
 $manifest.expectedLayeredCallProtocol='v8trace/call/2'
 $manifest.jsvmpDiscovery=if($Edition -eq 'professional'){'offline-indexed-read-candidates'}else{'professional-only'}
-$manifest.mcp=[ordered]@{runtime='cpp';tools=46;transports=@('stdio','streamable-http');protocolVersions=@('2026-07-28','2025-11-25','2025-06-18','2025-03-26');defaultBind='127.0.0.1';defaultPort=17881;globalConfigurationModified=$false;referenceCommit='fd8f5c781c69b10fad463d094b727c79c0d24364'}
-$manifest.mcp.tools=if($Edition -eq 'professional'){46}else{39}
+$manifest.mcp=[ordered]@{runtime='cpp';tools=50;transports=@('stdio','streamable-http');protocolVersions=@('2026-07-28','2025-11-25','2025-06-18','2025-03-26');defaultBind='127.0.0.1';defaultPort=17881;globalConfigurationModified=$false;referenceCommit='fd8f5c781c69b10fad463d094b727c79c0d24364'}
+$manifest.mcp.tools=if($Edition -eq 'professional'){50}else{41}
 [System.IO.File]::WriteAllText((Join-Path $output 'package-manifest.json'),($manifest | ConvertTo-Json -Depth 8),$encoding)
 Invoke-V8TraceBuildTool -Tool artifact_binding -Arguments @('check-source','--snapshot',$inputs)
 $sealArgs=@('seal','--package',$output,'--snapshot',$inputs,'--runtime-acceptance',$runtimeAccepted,'--batch',$PackageBatchId,'--compiler',$compiler,'--output',$bindingPath)

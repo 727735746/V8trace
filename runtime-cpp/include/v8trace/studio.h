@@ -1,5 +1,6 @@
 #pragma once
 #include "v8trace/core.h"
+#include <vector>
 
 namespace v8trace {
 Json supported_options();
@@ -12,7 +13,9 @@ Json event_preview(const Json& event, size_t maximum = 16000);
 
 class EvidenceViewer {
  public:
-  explicit EvidenceViewer(const fs::path& capture, const Sink& progress = {}, const std::atomic_bool* stop = nullptr, const fs::path& index_owner = {});
+  explicit EvidenceViewer(const fs::path& capture, const Sink& progress = {}, const std::atomic_bool* stop = nullptr,
+                          const fs::path& index_owner = {}, std::vector<std::string> only_categories = {},
+                          std::vector<std::string> skip_fts_categories = {});
   ~EvidenceViewer();
   EvidenceViewer(const EvidenceViewer&) = delete;
   EvidenceViewer& operator=(const EvidenceViewer&) = delete;

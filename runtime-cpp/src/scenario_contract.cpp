@@ -211,7 +211,18 @@ Json gap_diagnostic(const Json& gap, const Json& options) {
       action = "明细过滤器把该通道全部过滤掉。核对 detailFilter 与 catalog/scripts.jsonl 中的实际 URL；这是过滤决定，不是采集丢失，放宽表达式后重采即可。";
     } else if (reason == "detail-active-calls-at-capture-boundary") {
       stage = "detail-import"; source = "v8trace-call-lifecycle"; related = {"durationSeconds", "drainGraceMs", "jsCallDetail"};
-      action = "采集边界上仍有活跃调用。这是窗口切割事实，不是统计丢失；按 count/calls 核对未收尾的调用，需要完整调用链就延长窗口或加 drainGraceMs。";    } else if (reason == "jscall-closure-boundary") {
+      action = "采集边界上仍有活跃调用。这是窗口切割事实，不是统计丢失；按 count/calls 核对未收尾的调用，需要完整调用链就延长窗口或加 drainGraceMs。";
+    } else if (reason == "detail-invalid-native-record" || reason == "detail-producer-sequence-gap" || reason == "detail-call-entry-missing" || reason == "jscall-writer-count-mismatch") {
+      stage = "detail-import"; source = "v8trace-detail-import"; related = {"detailScriptInclude", "jsCallValues", "nativeDetail", "nativeTraceBufferKb", "durationSeconds"};
+      action = "V8 明细记录不完整或函数字典丢失（常见于同一窗口存在 native-trace-data-loss / 256 MiB 环高负载丢包，导致 V8TraceFunction 元数据被覆盖或序列中断）。先收窄 detailScriptInclude、关闭 jsCallValues/nativeDetail 或缩短窗口后重采。";
+    } else if (reason == "env-producer-sequence-gap" || reason == "env-writer-counter-mismatch" || reason == "env-selected-operation-missing" || reason == "env-operation-open-at-window-boundary") {
+      stage = "env-import"; source = "v8-ignition-env"; related = {"envScriptInclude", "envUnknownSource", "envInventory", "nativeTraceBufferKb", "durationSeconds"};
+      action = reason == "env-operation-open-at-window-boundary"
+        ? "采集边界上仍有未配对的原生属性探针（operation-open-at-window-boundary），属于窗口边界切片而非补环境逻辑错误。"
+        : "原生环境探针序列或计数器出现缺口（常见于同一窗口并发 trace_writer_packet_loss / envInventory 全站导出高压）。建议收窄 envScriptInclude 到具体脚本、降低 durationSeconds 或关闭 envInventory 后重采。";
+    } else if (reason == "state-session-boundary-missing" || reason == "state-final-statistics-missing" || reason == "state-producer-session-unverified" || reason == "state-invalid-final-statistics" || reason == "state-writer-counter-mismatch") {
+      stage = "state-import"; source = "v8trace-state-import"; related = {"wasmModules", "vmpProbe", "webSocket", "cookies", "storage", "durationSeconds"};
+      action = "状态/辅助通道（wasm-module / vmp / blink-state）未观测到完整会话或统计闭环，可能源于人为截断窗口时渲染进程仍存活，或同窗 Perfetto 环丢包冲掉了数据事件但保留了统计回执；核对 critical 与 native-trace-data-loss 是否伴随出现。";    } else if (reason == "jscall-closure-boundary") {
       stage = "detail-import"; source = "v8trace-closure";
       related = {"closureBindings", "closureDepth", "closureNodes", "closureProperties", "closureScopes", "closureBindingsLimit"};
       const auto sub = str(details, "reason", "unknown");
@@ -296,6 +307,9 @@ Json gap_diagnostic(const Json& gap, const Json& options) {
     } else if (reason == "http-body-offset-gap") {
       related = {"http", "recordingControl"}; stage = "http-body"; source = "v8trace-http-import";
       action = "同一 requestId/方向上的 chunk offset 不连续。via=body-chunk-gap 表示缺失区间已由天然 tee 暂停声明覆盖；没有 via 字段时才是真正的导入顺序缺陷，按 requestId 查 gaps.jsonl 与 catalog/http.jsonl 对齐。";
+    } else if (reason.ends_with("-folded-summary")) {
+      related = {"diagnosticGapFoldThreshold"}; stage = "gap-journal-fold"; source = "v8trace-capture-store";
+      action = "同类高频诊断缺口超过 diagnosticGapFoldThreshold 后已折叠汇总，避免 gaps.jsonl 膨胀；详细次数见 details.totalOccurrences。需要全量明细时显式设 diagnosticGapFoldThreshold=0。";
     }
     if (suggested.empty() && related.size() == 1) {
       auto name = related.front(); auto current = field(options, name);

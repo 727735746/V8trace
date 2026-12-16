@@ -392,7 +392,7 @@ namespace V8Trace {
             bool isSwatch = button.Name == "ThemeAccentButton" || button.Name == "ThemeSecondaryButton";
             bool isHero = button.Name == "StartButton";
             bool isDanger = button.Name == "StopButton" || button.Name == "LogClearAllButton" || button.Name == "LogClearSelectedButton" || button.Name == "LogClearLargeButton";
-            bool isProFeature = button.Name == "ArsenalTabTaintButton" || button.Name == "ArsenalTabVmpButton";
+            bool isProFeature = button.Name == "ArsenalTabTaintButton" || button.Name == "ArsenalTabTaintForwardButton" || button.Name == "ArsenalTabTaintIntersectButton" || button.Name == "ArsenalTabVmpButton";
             bool isSegTab = button.Name == "EvidenceLiveTab" || button.Name == "EvidenceSummaryTab";
 
             Color fill, borderCol, textCol;

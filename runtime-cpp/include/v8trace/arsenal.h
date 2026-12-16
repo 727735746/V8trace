@@ -57,4 +57,8 @@ Json export_env_bundle(const fs::path& capture_dir, const Json& options = Json::
 // 14. Automated pure-calc / env-repro equivalence verifier against multi-sample capture truth (v8trace/verify-purecalc/1).
 Json verify_purecalc(const fs::path& capture_dir, const Json& options = Json::object(),
                      const std::atomic_bool* stop = nullptr);
+
+// 15. Compare a capture against an external HAR 1.2 file/object (e.g. Chrome DevTools / js-reverse-mcp export).
+Json diff_external_har(const fs::path& capture_dir, const Json& options = Json::object(),
+                       const std::atomic_bool* stop = nullptr);
 }

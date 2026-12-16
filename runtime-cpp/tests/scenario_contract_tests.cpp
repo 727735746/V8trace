@@ -154,6 +154,12 @@ int main() {
       {"jscall-final-statistics-unavailable", "detail-import|v8trace-call-stats"},
       {"detail-probed-channel-stream-missing", "detail-import|v8trace-detail-import"},
       {"detail-active-calls-at-capture-boundary", "detail-import|v8trace-call-lifecycle"},
+      {"detail-invalid-native-record", "detail-import|v8trace-detail-import"},
+      {"env-producer-sequence-gap", "env-import|v8-ignition-env"},
+      {"env-operation-open-at-window-boundary", "env-import|v8-ignition-env"},
+      {"state-session-boundary-missing", "state-import|v8trace-state-import"},
+      {"state-final-statistics-missing", "state-import|v8trace-state-import"},
+      {"state-invalid-final-statistics", "state-import|v8trace-state-import"},
       {"detail-decode-budget", "detail-expansion|v8trace-trace-expand"},
       {"detail-filter-zero-matches", "detail-import|v8trace-detail-filter"},
       {"http-request-open-at-flush", "http-import|chromium-network-service"},
@@ -321,6 +327,24 @@ int main() {
         check(row.at("diagnostic").at("gapSeq") == rows && row.at("diagnostic").at("stage") == "observed-phase", "all journal gaps have actionable or explicit unknown diagnostics");
       });
       check(rows == 251 && file_sha256(store.filename("gaps.jsonl")) == str(summary.at("gapJournal"), "sha256"), "full journal and hash remain bound");
+    }
+    {
+      auto fold_opts = options;
+      fold_opts["diagnosticGapFoldThreshold"] = 5;
+      Store store(root / "folded-capture", fold_opts);
+      for (unsigned i = 0; i < 25; ++i) store.gap("high-noise-gap", {{"seq", i}}, false);
+      auto summary = store.finalize({{"captureConclusion", "collected"}});
+      check(summary.at("totalGapCount") == 25 && summary.at("criticalGapCount") == 0, "gap folding retains exact logical gap counts");
+      check(summary.at("gapJournal").at("foldThreshold") == 5 && summary.at("gapJournal").at("foldedRecords") == 20, "gap folding records threshold and folded count in journal receipt");
+      unsigned rows = 0; bool saw_folded_summary = false;
+      lines(store.filename("gaps.jsonl"), [&](const Json& row) {
+        ++rows;
+        if (str(row, "reason") == "high-noise-gap-folded-summary") {
+          saw_folded_summary = true;
+          check(row.at("details").at("foldedOccurrences") == 20 && row.at("details").at("totalOccurrences") == 25, "folded summary details accurate");
+        }
+      });
+      check(rows == 6 && saw_folded_summary, "folded gaps journal writes threshold detail rows plus one summary line");
     }
     fs::remove_all(root); std::cout << "PASS " << checks << " scenario-contract checks\n"; return 0;
   } catch (const std::exception& error) {

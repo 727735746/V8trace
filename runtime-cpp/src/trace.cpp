@@ -141,13 +141,88 @@ std::string_view strip_spool_header(std::string_view line) {
   return line.substr(json_pos);
 }
 
+std::string_view canonical_name_for_record(std::string_view current_name, const Json& record, bool from_outer_args) {
+  if (!record.is_object()) return current_name;
+  const auto proto = str(record, "protocol");
+  const auto schema = str(record, "schema");
+  if (proto == "v8trace/detail-filter/1" || proto == "v8trace/detail-filter/2") return "V8TraceFilter";
+  if (proto == "v8trace/call-stats/1") return "V8TraceCallStats";
+  if (proto == "v8trace/call/2") return "V8TraceCall";
+  if (proto == "v8trace/function/1") return "V8TraceFunction";
+  if (schema == "v8trace/detail/1") return "V8TraceDetail";
+  if (schema == "v8trace/opcode/1") return "V8TraceOpcode";
+  if (proto == "v8trace/env/1") return "V8TraceEnv";
+  if (proto == "v8trace/env-stats/1") return "V8TraceEnvStats";
+  if (proto == "v8trace/state/1") return current_name == "V8TraceAux" ? "V8TraceAux" : "V8TraceState";
+  if (proto == "v8trace/state-stats/1") return current_name == "V8TraceAuxStats" ? "V8TraceAuxStats" : "V8TraceStateStats";
+  if (proto == "v8trace/state-session/1") return current_name == "V8TraceAuxSession" ? "V8TraceAuxSession" : "V8TraceStateSession";
+  if (proto == "v8trace/causality/1") {
+    if (from_outer_args || current_name == "V8TraceCausalEvent" || str(record, "storageProtocol") == "v8trace/causal-event/2") {
+      return "V8TraceCausalEvent";
+    }
+    return schema == "v8trace/browser/1" ? "V8TraceBrowser" : "V8TraceCausality";
+  }
+  if (schema == "v8trace/browser/1") return "V8TraceBrowser";
+  return current_name;
+}
+
+std::string_view group_for_event_name(std::string_view event_name) {
+  if (event_name == "V8TraceState" || event_name == "V8TraceAux") return "state";
+  if (event_name == "V8TraceStateStats" || event_name == "V8TraceAuxStats") return "state-stats";
+  if (event_name == "V8TraceStateSession" || event_name == "V8TraceAuxSession") return "state-session";
+  if (event_name == "V8TraceEnv") return "env-probe";
+  if (event_name == "V8TraceEnvStats") return "env-stats";
+  if (event_name == "V8TraceCall" || event_name == "V8TraceFunction") return "compact";
+  if (event_name == "V8TraceCallStats") return "call-stats";
+  if (event_name == "V8TraceDetail") return "detail";
+  if (event_name == "V8TraceCausality" || event_name == "V8TraceCausalEvent") return "causality";
+  if (event_name == "V8TraceBrowser") return "browser";
+  if (event_name == "V8TraceOpcode") return "opcode";
+  if (event_name == "V8TraceFilter") return "filter";
+  return "generic";
+}
+
 Json decoded(Json event, uint64_t index) {
   Json record;
-  try { auto args = field(event, "args", Json::object()); auto raw = field(args, "record"); record = raw.is_string() ? parse(text(raw)) : raw; } catch (...) {}
+  const auto outer_args = field(event, "args", Json::object());
+  try { auto raw = field(outer_args, "record"); record = raw.is_string() ? parse(text(raw)) : raw; } catch (...) {}
   auto name = str(event, "name");
-  if (name == "V8TraceFunction" || name == "V8TraceCall" || name == "V8TraceCallStats") record = field(event, "args", Json::object());
+  bool from_outer_args = false;
+  if (record.is_null() && outer_args.is_object()) {
+    const auto outer_proto = str(outer_args, "protocol");
+    if (outer_proto == "v8trace/function/1" || outer_proto == "v8trace/call/2" ||
+        outer_proto == "v8trace/call-stats/1" || outer_proto == "v8trace/causality/1") {
+      record = outer_args;
+      from_outer_args = true;
+    } else {
+      // Recover record payload if Perfetto TrackEvent incremental-state resets collide annotation name_iid=1 ("record" -> "schema"/"dataJson").
+      for (const auto& [k, v] : outer_args.items()) {
+        if (k == "v8traceSourceJson" || k == "metadata" || k == "values" || k == "closure" || !v.is_string()) continue;
+        const auto& sv = v.get_ref<const std::string&>();
+        if (sv.size() < 2 || sv.front() != '{') continue;
+        try {
+          auto candidate = parse(sv);
+          if (candidate.is_object() &&
+              (str(candidate, "schema").starts_with("v8trace/") || str(candidate, "protocol").starts_with("v8trace/"))) {
+            record = std::move(candidate);
+            break;
+          }
+        } catch (...) {}
+      }
+      if (record.is_null() &&
+          (name == "V8TraceFunction" || name == "V8TraceCall" || name == "V8TraceCallStats" || name == "V8TraceCausalEvent")) {
+        record = outer_args;
+        from_outer_args = true;
+      }
+    }
+  }
+  const auto canonical = canonical_name_for_record(name, record, from_outer_args);
+  if (!canonical.empty() && canonical != name) {
+    name = std::string(canonical);
+    event["name"] = name;
+  }
   if (name == "V8TraceCausalEvent") {
-    record = field(event, "args", Json::object());
+    if (!record.is_object()) record = outer_args;
     for (auto key : {"epoch", "sequence", "taskId", "operationId", "resourceId", "relatedTaskId", "tid"}) {
       auto value = field(record, key);
       if (value.is_number_unsigned() || (value.is_number_integer() && value.get<int64_t>() >= 0))
@@ -447,10 +522,10 @@ Trace::Trace(const fs::path& file, std::string array_key, uint64_t detail_budget
       if (name == array_key) {
         has_array = true; reader.expect('['); reader.white();
         if (reader.peek() != ']') while (true) {
-          auto event = reader.value(); auto event_name = str(event, "name"); std::string group = (event_name == "V8TraceState" || event_name == "V8TraceAux") ? "state" : (event_name == "V8TraceStateStats" || event_name == "V8TraceAuxStats") ? "state-stats" : (event_name == "V8TraceStateSession" || event_name == "V8TraceAuxSession") ? "state-session" : event_name == "V8TraceEnv" ? "env-probe" : event_name == "V8TraceEnvStats" ? "env-stats" : (event_name == "V8TraceCall" || event_name == "V8TraceFunction") ? "compact" : event_name == "V8TraceCallStats" ? "call-stats" : event_name == "V8TraceDetail" ? "detail" : event_name == "V8TraceCausality" ? "causality" : event_name == "V8TraceBrowser" ? "browser" : event_name == "V8TraceOpcode" ? "opcode" : event_name == "V8TraceFilter" ? "filter" : "generic";
-          if (event_name == "V8TraceCausalEvent") group = "causality";
-          auto it = outputs.find(group); if (it == outputs.end()) it = outputs.emplace(group, std::ofstream(directory_ / (group + ".jsonl"), std::ios::binary)).first;
+          auto event = reader.value();
           auto row = decoded(std::move(event), event_count++);
+          const auto group = std::string(group_for_event_name(str(row.at("event"), "name")));
+          auto it = outputs.find(group); if (it == outputs.end()) it = outputs.emplace(group, std::ofstream(directory_ / (group + ".jsonl"), std::ios::binary)).first;
           auto projection = extract_sort_key(row);
           const auto prefix = format_spool_prefix(projection);
           const auto json_line = dump(row);

@@ -1,4 +1,5 @@
 #include "v8trace/core.h"
+#include "v8trace/jit_trace.h"
 #include "v8trace/recording.h"
 #include <thread>
 #include <algorithm>
@@ -456,6 +457,56 @@ Json capture(Json input, const fs::path& assets, std::atomic_bool& stop, Sink pr
     store.gap("browser-stdio-import-failed", {{"error", sanitize_utf8(e.what())}}, false);
   }
   if (o.at("correlations") == true) try { report("correlating"); correlate(store); result["evidenceCorrelations"] = load_json(store.filename("correlation-summary.json")); } catch (const std::exception& e) { store.gap("correlation-build-failed", {{"error", sanitize_utf8(e.what())}}); }
+  try {
+    auto ev_dir = store.filename("events");
+    std::error_code jec;
+    auto jit_raw = ev_dir / "jit-trace.v8jt";
+    // If multiple renderer processes emitted jit-trace-pid*.v8jt and the canonical jit-trace.v8jt is header-only (<=64B),
+    // promote the largest non-empty triplet so single-path consumers see the active page renderer immediately.
+    const uint64_t canonical_sz = fs::is_regular_file(jit_raw, jec) ? fs::file_size(jit_raw, jec) : 0ULL;
+    if (canonical_sz <= 64ULL && fs::is_directory(ev_dir, jec)) {
+      fs::path best_trace;
+      uint64_t best_sz = canonical_sz;
+      std::string best_tag;
+      for (const auto& ent : fs::directory_iterator(ev_dir, jec)) {
+        if (!ent.is_regular_file(jec)) continue;
+        const auto name = utf8(ent.path().filename());
+        if (name.rfind("jit-trace-", 0) == 0 && name.size() > 15 && name.substr(name.size() - 5) == ".v8jt") {
+          const uint64_t sz = ent.file_size(jec);
+          if (sz > best_sz) {
+            best_sz = sz;
+            best_trace = ent.path();
+            best_tag = name.substr(9, name.size() - 9 - 5);  // e.g. "-pid1234"
+          }
+        }
+      }
+      if (!best_trace.empty() && best_sz > 64ULL) {
+        if (fs::is_regular_file(jit_raw, jec)) fs::remove(jit_raw, jec);
+        fs::rename(best_trace, jit_raw, jec);
+        auto best_meta = ev_dir / ("jit-meta" + best_tag + ".v8jm");
+        auto best_obj = ev_dir / ("jit-objects" + best_tag + ".v8jo");
+        if (fs::is_regular_file(best_meta, jec)) {
+          fs::remove(ev_dir / "jit-meta.v8jm", jec);
+          fs::rename(best_meta, ev_dir / "jit-meta.v8jm", jec);
+        }
+        if (fs::is_regular_file(best_obj, jec)) {
+          fs::remove(ev_dir / "jit-objects.v8jo", jec);
+          fs::rename(best_obj, ev_dir / "jit-objects.v8jo", jec);
+        }
+      }
+    }
+    if (fs::is_regular_file(jit_raw, jec) && fs::file_size(jit_raw, jec) > 64ULL) {
+      auto jit_tmp = ev_dir / "jit-trace.v8jt.zst";
+      auto comp = compact_jit_trace(jit_raw, jit_tmp, 1);
+      if (fs::is_regular_file(jit_tmp, jec)) {
+        fs::rename(jit_tmp, jit_raw, jec);
+        if (jec) { fs::remove(jit_raw, jec); fs::rename(jit_tmp, jit_raw, jec); }
+      }
+      result["jitTrace"] = std::move(comp);
+    }
+  } catch (const std::exception& e) {
+    store.gap("jit-trace-compact-failed", {{"error", sanitize_utf8(e.what())}}, false);
+  }
   result["finishedAt"] = now(); auto summary = store.finalize(result); report(str(result, "captureConclusion") == "failed" ? "failed" : "completed"); return summary;
 }
 }

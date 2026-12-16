@@ -3,7 +3,7 @@
 
 namespace v8trace {
 namespace {
-constexpr const char* professional_options[]{"opcode", "wasm", "vmpProbe", "httpRootTrace", "domTrace", "cryptoTrace"};
+constexpr const char* professional_options[]{"opcode", "wasm", "vmpProbe", "httpRootTrace", "domTrace", "cryptoTrace", "jitTrace"};
 }
 bool professional_edition() noexcept { return V8TRACE_BUILD_PROFESSIONAL != 0; }
 bool edition_prompt_available(std::string_view id) noexcept { return professional_edition() || (id != "jsvmp-evidence" && id != "wasm-evidence"); }

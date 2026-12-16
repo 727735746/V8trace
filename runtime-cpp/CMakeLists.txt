@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(v8trace_runtime VERSION 2.10.0 LANGUAGES C CXX)
+project(v8trace_runtime VERSION 2.11.0 LANGUAGES C CXX)
 set(v8trace_default_edition community)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../professional/runtime/sources.cmake")
   set(v8trace_default_edition professional)
@@ -88,11 +88,11 @@ add_library(v8trace_core
   src/configuration.cpp src/scenario_contract.cpp src/viewer.cpp src/share.cpp
   src/stream.cpp
   src/json.cpp src/platform.cpp src/auth_proxy.cpp src/store.cpp src/options.cpp src/trace.cpp
-  src/causality_import.cpp src/http_drain.cpp src/trace_conversion.cpp src/pftrace_reader.cpp src/js_ast.cpp
+  src/causality_import.cpp src/http_drain.cpp src/trace_conversion.cpp src/pftrace_reader.cpp src/js_ast.cpp src/jit_trace.cpp
   src/arsenal_deobf_env.cpp src/arsenal_replay_proto.cpp src/arsenal_radar_crypto.cpp src/arsenal_report_stealth.cpp
   src/import.cpp src/browser_import.cpp src/env_options.cpp src/env_import.cpp src/closure.cpp src/state_options.cpp src/state_import.cpp src/state_correlate.cpp src/export.cpp src/correlate.cpp src/index.cpp src/capture.cpp src/cdp.cpp src/tcp.cpp src/journal.cpp src/recording.cpp src/recording_native.cpp
   ${v8trace_edition_sources})
-target_include_directories(v8trace_core PUBLIC include PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated ${zlib_SOURCE_DIR} ${zlib_BINARY_DIR} ${brotli_SOURCE_DIR}/c/include)
+target_include_directories(v8trace_core PUBLIC include PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated ${CMAKE_CURRENT_SOURCE_DIR}/../native ${zlib_SOURCE_DIR} ${zlib_BINARY_DIR} ${brotli_SOURCE_DIR}/c/include ${zstd_SOURCE_DIR}/lib)
 target_link_libraries(v8trace_core PUBLIC nlohmann_json::nlohmann_json PRIVATE ixwebsocket zlibstatic brotlidec brotlicommon libzstd_static v8trace_sqlite re2::re2)
 target_compile_definitions(v8trace_core PUBLIC V8TRACE_VERSION="${PROJECT_VERSION}" NOMINMAX WIN32_LEAN_AND_MEAN)
 if(MSVC)
@@ -449,3 +449,22 @@ if(MSVC)
 endif()
 add_test(NAME taint COMMAND v8trace-taint-tests)
 set_tests_properties(taint PROPERTIES TIMEOUT 60)
+
+add_executable(v8trace-jit-ring-tests tests/jit_ring_tests.cpp)
+target_link_libraries(v8trace-jit-ring-tests PRIVATE v8trace_core)
+if(MSVC)
+  target_compile_options(v8trace-jit-ring-tests PRIVATE /utf-8 /EHsc)
+endif()
+add_test(NAME jit-ring COMMAND v8trace-jit-ring-tests)
+set_tests_properties(jit-ring PROPERTIES TIMEOUT 120)
+
+if(V8TRACE_BUILD_PROFESSIONAL)
+  add_executable(v8trace-taint-full-tests tests/taint_full_tests.cpp)
+  target_include_directories(v8trace-taint-full-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../native)
+  target_link_libraries(v8trace-taint-full-tests PRIVATE v8trace_core)
+  if(MSVC)
+    target_compile_options(v8trace-taint-full-tests PRIVATE /utf-8 /EHsc)
+  endif()
+  add_test(NAME taint-full COMMAND v8trace-taint-full-tests)
+  set_tests_properties(taint-full PROPERTIES TIMEOUT 60)
+endif()

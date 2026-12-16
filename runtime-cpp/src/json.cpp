@@ -343,6 +343,21 @@ std::string str(const Json& value, std::string_view key, std::string fallback) {
 std::vector<std::string> split(std::string_view value, char separator) { std::vector<std::string> out; size_t at = 0; while (true) { auto end = value.find(separator, at); out.emplace_back(value.substr(at, end == value.npos ? value.size() - at : end - at)); if (end == value.npos) return out; at = end + 1; } }
 std::string trim(std::string s) { auto first = s.find_first_not_of(" \r\n\t"); if (first == s.npos) return ""; return s.substr(first, s.find_last_not_of(" \r\n\t") - first + 1); }
 std::string lower(std::string s) { for (char& c : s) if (c >= 'A' && c <= 'Z') c += 'a' - 'A'; return s; }
+bool match_pattern_or_substr(std::string_view text, std::string_view pattern) {
+  if (pattern.empty()) return true;
+  if (pattern.find('*') == std::string_view::npos && pattern.find('?') == std::string_view::npos) {
+    return text.find(pattern) != std::string_view::npos;
+  }
+  size_t ti = 0, pi = 0, star = std::string_view::npos, match = 0;
+  while (ti < text.size()) {
+    if (pi < pattern.size() && (pattern[pi] == '?' || pattern[pi] == text[ti])) { ++ti; ++pi; }
+    else if (pi < pattern.size() && pattern[pi] == '*') { star = pi++; match = ti; }
+    else if (star != std::string_view::npos) { pi = star + 1; ti = ++match; }
+    else return false;
+  }
+  while (pi < pattern.size() && pattern[pi] == '*') ++pi;
+  return pi == pattern.size();
+}
 bool safe_uint(const Json& value, bool positive) { return value.is_number_integer() && value >= (positive ? 1 : 0) && value <= 9007199254740991ULL; }
 uint64_t decimal(std::string_view s) {
   uint64_t n = 0;

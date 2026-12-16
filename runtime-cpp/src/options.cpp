@@ -11,7 +11,7 @@
 
 namespace v8trace {
 namespace {
-const std::vector<std::string> booleans{"httpRootTrace", "domTrace", "cryptoTrace", "headless", "disableExtensions", "hooks", "cpuProfile", "nativeTimeline", "opcode", "jsCallDetail", "jsCallValues", "nativeDetail", "wasm", "objectSnapshots", "correlations", "http", "redirectBodies", "scripts", "contextEvents", "consoleEvents", "exceptionEvents", "rawCdp", "netLog", "recordingControl", "startPaused", "envAbsentProbe", "envInterfaceProbe", "envHostMutation", "envInventory", "pointerInjection", "pointerInterstitialReload", "gpuInProcess", "gpuSoftwareComposite", "opcodeTraceCategory"};
+const std::vector<std::string> booleans{"httpRootTrace", "domTrace", "cryptoTrace", "jitTrace", "jitTraceWasm", "jitTraceJs", "jitTraceGuardPage", "jitTraceRingWindow", "headless", "disableExtensions", "hooks", "cpuProfile", "nativeTimeline", "opcode", "jsCallDetail", "jsCallValues", "nativeDetail", "wasm", "objectSnapshots", "correlations", "http", "redirectBodies", "scripts", "contextEvents", "consoleEvents", "exceptionEvents", "rawCdp", "netLog", "recordingControl", "startPaused", "envAbsentProbe", "envInterfaceProbe", "envHostMutation", "envInventory", "pointerInjection", "pointerInterstitialReload", "gpuInProcess", "gpuSoftwareComposite", "opcodeTraceCategory"};
 const std::vector<std::pair<std::string, std::string>> browser_options{{"hooks", "env"}, {"http", "http"}, {"scripts", "script"}, {"consoleEvents", "console"}, {"exceptionEvents", "exception"}, {"contextEvents", "lifecycle"}};
 bool enabled(const Json& value, std::string_view key) { return field(value, key, false) == true; }
 bool has_bad_chars(std::string_view s, std::string_view extra = {}) {
@@ -248,9 +248,10 @@ Json validate_options(Json input, const fs::path& assets, bool verify_browser) {
   const bool explicit_gpu_software = input.contains("gpuSoftwareComposite");
   const bool explicit_norm_headless_ua = input.contains("normalizeHeadlessUa");
   const bool explicit_ua_brand = input.contains("uaBrandProfile");
-  Json o{{"transport", "native"}, {"durationSeconds", 30}, {"headless", false}, {"hooks", false}, {"cpuProfile", false}, {"nativeTimeline", false}, {"opcode", false}, {"jsCallDetail", false}, {"nativeDetail", false}, {"wasm", false}, {"objectSnapshots", false}, {"correlations", false}, {"objectDepth", 2}, {"objectNodes", 64}, {"objectProperties", 256}, {"http", false}, {"redirectBodies", false}, {"scripts", false}, {"contextEvents", false}, {"consoleEvents", false}, {"exceptionEvents", false}, {"rawCdp", false}, {"netLog", false}, {"maxBytes", 268435456ULL}, {"maxEvents", 100000}, {"maxBodyBytes", 16777216}, {"commandTimeout", 15000}, {"traceFlushTimeout", 240000}, {"drainGraceMs", 1500}, {"pointerInjection", false}, {"gpuInProcess", false}, {"gpuSoftwareComposite", false}, {"opcodeTraceCategory", true}};
+  Json o{{"transport", "native"}, {"durationSeconds", 30}, {"headless", false}, {"hooks", false}, {"cpuProfile", false}, {"nativeTimeline", false}, {"opcode", false}, {"jsCallDetail", false}, {"nativeDetail", false}, {"wasm", false}, {"objectSnapshots", false}, {"correlations", false}, {"objectDepth", 2}, {"objectNodes", 64}, {"objectProperties", 256}, {"http", false}, {"redirectBodies", false}, {"scripts", false}, {"contextEvents", false}, {"consoleEvents", false}, {"exceptionEvents", false}, {"rawCdp", false}, {"netLog", false}, {"maxBytes", 268435456ULL}, {"maxEvents", 100000}, {"maxBodyBytes", 16777216}, {"commandTimeout", 15000}, {"traceFlushTimeout", 240000}, {"drainGraceMs", 1500}, {"pointerInjection", false}, {"gpuInProcess", false}, {"gpuSoftwareComposite", false}, {"gpuFallback", "none"}, {"causalNoiseFilter", "none"}, {"diagnosticGapFoldThreshold", 2000ULL}, {"opcodeTraceCategory", true}};
   o["httpRootTrace"] = false;
   o["domTrace"] = false;o["cryptoTrace"] = false;
+  o["jitTrace"] = false; o["jitTraceWasm"] = true; o["jitTraceJs"] = true; o["jitTraceGuardPage"] = true; o["jitTraceRingWindow"] = false; o["jitTraceChunkMb"] = 16; o["jitTraceGranularity"] = "insn"; o["jitTraceFilter"] = "";
   o.update(input); o["interpretOnly"]=interpret_only; if (!o.contains("maxDetailEvents")) o["maxDetailEvents"] = o.at("maxEvents"); const bool native = str(o, "transport") == "native";
   // Only auto-enable GDI-readable software compositing when pointerClickAuto
   // requires PrintWindow/BitBlt screen template matching (e.g. turnstile-checkbox).
@@ -260,6 +261,30 @@ Json validate_options(Json input, const fs::path& assets, bool verify_browser) {
   if (pointer_needs_gdi_readback) {
     if (!explicit_gpu_in_process) o["gpuInProcess"] = true;
     if (!explicit_gpu_software) o["gpuSoftwareComposite"] = true;
+  }
+  require(o["gpuFallback"].is_string(), "gpuFallback must be a string");
+  {
+    const auto gf = lower(trim(str(o, "gpuFallback")));
+    require(gf == "none" || gf == "in-process" || gf == "software", "gpuFallback must be none, in-process, or software");
+    o["gpuFallback"] = gf;
+    if (gf == "in-process") {
+      if (!explicit_gpu_in_process) o["gpuInProcess"] = true;
+    } else if (gf == "software") {
+      if (!explicit_gpu_in_process) o["gpuInProcess"] = true;
+      if (!explicit_gpu_software) o["gpuSoftwareComposite"] = true;
+    }
+  }
+  require(o["causalNoiseFilter"].is_string(), "causalNoiseFilter must be a string");
+  {
+    const auto cnf = lower(trim(str(o, "causalNoiseFilter")));
+    require(cnf == "none" || cnf == "renderer-and-http", "causalNoiseFilter must be none or renderer-and-http");
+    o["causalNoiseFilter"] = cnf;
+  }
+  require(safe_uint(o["diagnosticGapFoldThreshold"]) && o["diagnosticGapFoldThreshold"].get<uint64_t>() <= 100000ULL,
+          "diagnosticGapFoldThreshold must be 0 through 100000");
+  if (o.contains("traceFlushStallMs") && !o["traceFlushStallMs"].is_null()) {
+    require(safe_uint(o["traceFlushStallMs"]) && o["traceFlushStallMs"].get<uint64_t>() <= 600000ULL,
+            "traceFlushStallMs must be 0 through 600000 milliseconds");
   }
   require(field(o,"httpRootTrace").is_boolean(), "httpRootTrace must be boolean");
   require(!enabled(o,"httpRootTrace") || (native && enabled(o,"http")), "HTTP root instrumentation requires native transport and HTTP capture");
@@ -283,6 +308,14 @@ Json validate_options(Json input, const fs::path& assets, bool verify_browser) {
   }
   if (!o.contains("nativeFastDecode")) o["nativeFastDecode"] = true;
   require(o["nativeFastDecode"].is_boolean(), "nativeFastDecode must be boolean");
+  require(safe_uint(o["jitTraceChunkMb"]) && o["jitTraceChunkMb"].get<uint64_t>() >= 1 && o["jitTraceChunkMb"].get<uint64_t>() <= 128, "jitTraceChunkMb must be 1..128");
+  require(o["jitTraceGranularity"].is_string(), "jitTraceGranularity must be string");
+  {
+    auto g = lower(trim(str(o, "jitTraceGranularity")));
+    require(g == "insn" || g == "mem" || g == "block", "jitTraceGranularity must be insn, mem, or block");
+    o["jitTraceGranularity"] = g;
+  }
+  require(o["jitTraceFilter"].is_string() && !has_bad_chars(str(o, "jitTraceFilter")), "jitTraceFilter must be single-line text without NUL");
   if (!o.contains("disableQuic")) o["disableQuic"] = true;
   require(o["disableQuic"].is_boolean(), "disableQuic must be boolean");
   if (o.contains("forceQuicOrigins") && !o["forceQuicOrigins"].is_null()) {
@@ -350,13 +383,15 @@ Json validate_options(Json input, const fs::path& assets, bool verify_browser) {
   if (o.contains("actions") && !o["actions"].is_null()) {
     require(o["actions"].is_array() && o["actions"].size() <= 64, "actions must be an array of at most 64 steps");
     require(native, "actions requires native transport");
+    bool uses_netlog_wait = false;
     for (size_t idx = 0; idx < o["actions"].size(); ++idx) {
       auto& step = o["actions"][idx];
       require(step.is_object(), "actions step must be an object");
       const auto kind = str(step, "type");
       require(kind == "sleep" || kind == "waitMs" || kind == "moveClick" || kind == "pressHold" ||
                   kind == "typeText" || kind == "keyPress" || kind == "scroll" || kind == "navigate" ||
-                  kind == "screenshot" || kind == "pauseRecording" || kind == "resumeRecording" || kind == "reload",
+                  kind == "screenshot" || kind == "pauseRecording" || kind == "resumeRecording" || kind == "reload" ||
+                  kind == "waitForNetwork" || kind == "waitForResponse" || kind == "waitForQuiet" || kind == "waitForCookie",
               "Unsupported action step type: " + kind);
       if (kind == "sleep" || kind == "waitMs") {
         const uint64_t ms = step.contains("ms") && safe_uint(step["ms"]) ? step["ms"].get<uint64_t>() : 0;
@@ -373,12 +408,39 @@ Json validate_options(Json input, const fs::path& assets, bool verify_browser) {
       } else if (kind == "navigate") {
         const auto nav = str(step, "url");
         require(!nav.empty() && nav.size() <= 2048 && !has_bad_chars(nav), "actions navigate requires single-line url");
+      } else if (kind == "waitForNetwork" || kind == "waitForResponse") {
+        const auto pat = str(step, "urlPattern");
+        require(!pat.empty() && pat.size() <= 1024 && !has_bad_chars(pat), "actions waitForNetwork/waitForResponse requires non-empty single-line urlPattern");
+        if (step.contains("timeoutMs")) require(safe_uint(step["timeoutMs"], true) && step["timeoutMs"].get<uint64_t>() >= 100 && step["timeoutMs"].get<uint64_t>() <= 300000, "actions timeoutMs must be 100..300000");
+        if (step.contains("fromStart")) require(step["fromStart"].is_boolean(), "actions fromStart must be boolean");
+        if (step.contains("failOnTimeout")) require(step["failOnTimeout"].is_boolean(), "actions failOnTimeout must be boolean");
+        if (kind == "waitForResponse" && step.contains("statusCodes")) {
+          require(step["statusCodes"].is_array() && step["statusCodes"].size() <= 32, "actions waitForResponse.statusCodes must be an array of at most 32 integers");
+          for (const auto& sc : step["statusCodes"]) require(safe_uint(sc, true) && sc.get<uint64_t>() >= 100 && sc.get<uint64_t>() <= 599, "actions statusCodes must be 100..599");
+        }
+        uses_netlog_wait = true;
+      } else if (kind == "waitForQuiet") {
+        if (step.contains("idleMs")) require(safe_uint(step["idleMs"], true) && step["idleMs"].get<uint64_t>() >= 200 && step["idleMs"].get<uint64_t>() <= 60000, "actions waitForQuiet.idleMs must be 200..60000");
+        if (step.contains("timeoutMs")) require(safe_uint(step["timeoutMs"], true) && step["timeoutMs"].get<uint64_t>() >= 200 && step["timeoutMs"].get<uint64_t>() <= 300000, "actions timeoutMs must be 200..300000");
+        if (step.contains("failOnTimeout")) require(step["failOnTimeout"].is_boolean(), "actions failOnTimeout must be boolean");
+      } else if (kind == "waitForCookie") {
+        const auto cname = str(step, "cookieName");
+        require(!cname.empty() && cname.size() <= 256 && !has_bad_chars(cname, "="), "actions waitForCookie requires non-empty single-line cookieName without '='");
+        if (step.contains("timeoutMs")) require(safe_uint(step["timeoutMs"], true) && step["timeoutMs"].get<uint64_t>() >= 100 && step["timeoutMs"].get<uint64_t>() <= 300000, "actions timeoutMs must be 100..300000");
+        if (step.contains("fromStart")) require(step["fromStart"].is_boolean(), "actions fromStart must be boolean");
+        if (step.contains("failOnTimeout")) require(step["failOnTimeout"].is_boolean(), "actions failOnTimeout must be boolean");
+        uses_netlog_wait = true;
       }
+    }
+    if (uses_netlog_wait) {
+      if (input.contains("netLog") && input["netLog"] == false) require(false, "actions waitForNetwork/waitForResponse/waitForCookie require netLog=true");
+      if (!enabled(o, "netLog")) { o["netLog"] = true; o["actionsNetLogAuto"] = true; }
     }
     bool has_ui_action = false;
     for (const auto& step : o["actions"]) {
       const auto kind = str(step, "type");
-      if (kind != "sleep" && kind != "waitMs" && kind != "pauseRecording" && kind != "resumeRecording") {
+      if (kind != "sleep" && kind != "waitMs" && kind != "pauseRecording" && kind != "resumeRecording" &&
+          kind != "waitForNetwork" && kind != "waitForResponse" && kind != "waitForQuiet" && kind != "waitForCookie") {
         has_ui_action = true;
         break;
       }
@@ -1346,11 +1408,29 @@ Json launch_config(const Json& o, Store& store) {
     flags += " --trace-env-inventory-properties=" + text(o.at("envInventoryProperties"));
     if (enabled(field(o, "envFilter"), "active")) flags += " --trace-env-filter=" + str(o.at("envFilter"), "token");
   }
+  if (enabled(o, "jitTrace")) {
+    auto jit_dir = store.filename("events");
+    std::error_code ec;
+    fs::create_directories(jit_dir, ec);
+    std::string jit_dir_str = utf8(jit_dir);
+    std::replace(jit_dir_str.begin(), jit_dir_str.end(), '\\', '/');
+    // Direct renderer binary ring streaming (same requirement as V8 --prof/--logfile on Chromium).
+    args.push_back("--no-sandbox");
+    if (!flags.empty()) flags += ' ';
+    flags += "--trace-jit --trace-jit-dir=" + jit_dir_str;
+    if (!enabled(o, "jitTraceWasm")) flags += " --no-trace-jit-wasm";
+    if (!enabled(o, "jitTraceJs")) flags += " --no-trace-jit-js";
+    if (!enabled(o, "jitTraceGuardPage")) flags += " --no-trace-jit-guard-page";
+    if (enabled(o, "jitTraceRingWindow")) flags += " --trace-jit-ring-window";
+    flags += " --trace-jit-chunk-mb=" + text(o.at("jitTraceChunkMb"));
+    flags += " --trace-jit-granularity=" + str(o, "jitTraceGranularity", "insn");
+    if (!str(o, "jitTraceFilter").empty()) flags += " --trace-jit-filter=" + str(o, "jitTraceFilter");
+  }
   if (!flags.empty()) args.push_back("--js-flags=" + flags);
   if (enabled(o, "objectSnapshots")) for (auto [key, flag] : std::vector<std::pair<std::string, std::string>>{{"objectDepth", "depth"}, {"objectNodes", "nodes"}, {"objectProperties", "properties"}}) args.push_back("--v8-trace-object-" + flag + '=' + text(o.at(key)));
   if (enabled(o, "netLog") && !controlled) { args.push_back("--log-net-log=" + utf8(store.filename("native-output/netlog.json"))); args.push_back("--net-log-capture-mode=Everything"); args.push_back("--net-log-duration=" + text(o.at("durationSeconds"))); }
   args.push_back(controlled ? "about:blank" : str(o, "url"));
-  Json launch{{"args", args}, {"config", config}, {"tracing", !categories.empty()}, {"controlled", controlled}, {"httpDrain", http_drain}, {"startupTraceHandoff", startup_handoff}, {"pointerInjection", enabled(o, "pointerInjection")}, {"pointerHumanTrajectory", field(o, "pointerHumanTrajectory", true) == true}, {"pointerHoldMs", o.value("pointerHoldMs", uint64_t(0))}, {"gpuInProcess", enabled(o, "gpuInProcess")}, {"gpuSoftwareComposite", gpu_software_composite}, {"gpuSoftwareCompositeForced", gpu_software_forced}, {"pointerClickX", o.value("pointerClickX", 0.5)}, {"pointerClickY", o.value("pointerClickY", 0.5)}, {"pointerClickDelayMs", o.value("pointerClickDelayMs", 4000ULL)}, {"pointerScreenshotIntervalMs", o.value("pointerScreenshotIntervalMs", 3000ULL)}, {"pointerClickAttempts", o.value("pointerClickAttempts", uint64_t(1))}, {"pointerClickIntervalMs", o.value("pointerClickIntervalMs", uint64_t(6000))}, {"pointerClickAuto", str(o, "pointerClickAuto")}, {"pointerInterstitialReload", enabled(o, "pointerInterstitialReload")}, {"pointerReleaseGraceSeconds", o.value("pointerReleaseGraceSeconds", uint64_t(60))}, {"profileSeed", profile_seed}};
+  Json launch{{"args", args}, {"config", config}, {"tracing", !categories.empty()}, {"controlled", controlled}, {"httpDrain", http_drain}, {"startupTraceHandoff", startup_handoff}, {"pointerInjection", enabled(o, "pointerInjection")}, {"pointerHumanTrajectory", field(o, "pointerHumanTrajectory", true) == true}, {"pointerHoldMs", o.value("pointerHoldMs", uint64_t(0))}, {"gpuInProcess", enabled(o, "gpuInProcess")}, {"gpuSoftwareComposite", gpu_software_composite}, {"gpuSoftwareCompositeForced", gpu_software_forced}, {"gpuFallback", str(o, "gpuFallback", "none")}, {"pointerClickX", o.value("pointerClickX", 0.5)}, {"pointerClickY", o.value("pointerClickY", 0.5)}, {"pointerClickDelayMs", o.value("pointerClickDelayMs", 4000ULL)}, {"pointerScreenshotIntervalMs", o.value("pointerScreenshotIntervalMs", 3000ULL)}, {"pointerClickAttempts", o.value("pointerClickAttempts", uint64_t(1))}, {"pointerClickIntervalMs", o.value("pointerClickIntervalMs", uint64_t(6000))}, {"pointerClickAuto", str(o, "pointerClickAuto")}, {"pointerInterstitialReload", enabled(o, "pointerInterstitialReload")}, {"pointerReleaseGraceSeconds", o.value("pointerReleaseGraceSeconds", uint64_t(60))}, {"profileSeed", profile_seed}};
   if (o.contains("pointerClickClientX")) { launch["pointerClickClientX"] = o.at("pointerClickClientX"); launch["pointerClickClientY"] = o.at("pointerClickClientY"); }
   return launch;
 }

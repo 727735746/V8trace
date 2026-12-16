@@ -11,6 +11,7 @@
 #include "v8trace/pftrace_reader.h"
 #include "v8trace/arsenal.h"
 #include "v8trace/taint.h"
+#include "v8trace/jit_trace.h"
 #include <csignal>
 #include <fstream>
 #include <iostream>
@@ -76,6 +77,8 @@ int worker(const fs::path& assets) {
       if (command.starts_with("causality-") && command != "causality-close") require_professional("HTTP-root causal analysis");
       if (command == "arsenal-vmp-analyze") require_professional("JSVMP multi-dispatcher/IR analysis");
       if (command == "arsenal-taint-slice") require_professional("Backward taint / VMP dataflow slicing");
+      if (command == "arsenal-taint-forward") require_professional("Sound bit-level / multi-source forward taint analysis");
+      if (command == "arsenal-taint-intersect") require_professional("Forward ∩ Backward bidirectional taint intersection");
       if (command == "stop" || command == "shutdown") { cancel = true; send({{"type", "stopping"}, {"id", id}, {"active", active.load()}}); if (command == "shutdown") break; continue; }
       if (command == "case-prompt") { auto result = render_prompt(assets, message); result["type"] = "case-prompt"; result["id"] = id; send(result); continue; }
       if (command == "pause-recording" || command == "resume-recording") { if (!active || !recording) throw std::runtime_error("No controllable capture is active"); recording->request(command == "pause-recording", text(id)); auto status = recording->status(); status.update({{"type", "recording-pending"}, {"id", id}}); send(status); continue; }
@@ -161,6 +164,12 @@ int worker(const fs::path& assets) {
                 result = analyze_vmp(path(str(request, "capture")), options, &cancel);
               } else if (command == "arsenal-taint-slice") {
                 result = analyze_backward_taint(path(str(request, "capture")), options, &cancel);
+              } else if (command == "arsenal-taint-forward") {
+                result = analyze_forward_taint(path(str(request, "capture")), options, &cancel);
+              } else if (command == "arsenal-taint-intersect") {
+                result = analyze_intersect_taint(path(str(request, "capture")), options, &cancel);
+              } else if (command == "arsenal-jit-dump") {
+                result = dump_jit_trace(path(str(request, "capture")), options, &cancel);
               } else if (command == "arsenal-convert-pftrace") {
                 const uint64_t max_bytes = field(options, "maxBytes", 2147483648ULL).get<uint64_t>();
                 result = convert_pftrace_native(path(str(request, "input")), path(str(request, "output")), max_bytes, &cancel);
@@ -325,6 +334,10 @@ int runtime_main(int argc, char** argv) {
   if (command == "export-replay") {
     Json options = Json::object();
     for (auto key : {"requestId", "url", "format", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
+    if (!options.contains("url")) {
+      if (flags.contains("url-pattern")) options["url"] = flags.at("url-pattern");
+      else if (flags.contains("urlPattern")) options["url"] = flags.at("urlPattern");
+    }
     if (flags.contains("client")) options["pythonClient"] = flags.at("client");
     if (flags.contains("limit")) options["limit"] = decimal(str(flags, "limit"));
     send(export_http_replay(path(str(flags, "capture")), options, &interrupted));
@@ -410,29 +423,121 @@ int runtime_main(int argc, char** argv) {
   }
   if (command == "vmp-analyze") {
     require_professional("JSVMP multi-dispatcher/IR analysis");
+    auto src = flags.contains("capture") ? flags.at("capture") : flags.at("input");
     Json options = Json::object();
     for (auto key : {"script", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
-    if (flags.contains("maxIrSteps")) options["maxIrSteps"] = decimal(str(flags, "maxIrSteps"));
-    if (flags.contains("maxRecords")) options["maxRecords"] = decimal(str(flags, "maxRecords"));
-    send(analyze_vmp(path(str(flags, "input")), options, &interrupted));
+    auto set_uint = [&](const char* canonical, const char* kebab) {
+      if (flags.contains(canonical)) options[canonical] = decimal(str(flags, canonical));
+      else if (flags.contains(kebab)) options[canonical] = decimal(str(flags, kebab));
+    };
+    set_uint("maxIrSteps", "max-ir-steps");
+    set_uint("maxRecords", "max-records");
+    send(analyze_vmp(path(text(src)), options, &interrupted));
     return 0;
   }
   if (command == "taint-slice") {
     require_professional("Backward taint / VMP dataflow slicing");
+    auto src = flags.contains("capture") ? flags.at("capture") : flags.at("input");
     Json options = Json::object();
-    for (auto key : {"script", "compareCapture", "sinkKind", "sinkUrl", "sinkRequestId", "sinkHeader", "sinkValue", "sinkFunction", "sinkCallId", "sinkSlot", "vmpProbeFile", "emitCode", "output"}) {
-      if (flags.contains(key)) options[key] = flags.at(key);
-    }
-    for (auto key : {"sinkSeq", "sinkOffset", "sinkByteOffset", "sinkByteLength", "maxSliceSteps", "maxRecords"}) {
-      if (flags.contains(key)) options[key] = decimal(str(flags, key));
-    }
-    for (auto key : {"taintIndexOnLookup", "taintControlOnBranch", "maskVmpDispatcher"}) {
-      if (flags.contains(key)) {
-        auto v = lower(str(flags, key));
-        options[key] = (v == "1" || v == "true" || v == "yes");
+    auto set_str = [&](const char* canonical, const char* kebab) {
+      if (flags.contains(canonical)) options[canonical] = flags.at(canonical);
+      else if (flags.contains(kebab)) options[canonical] = flags.at(kebab);
+    };
+    auto set_uint = [&](const char* canonical, const char* kebab) {
+      if (flags.contains(canonical)) options[canonical] = decimal(str(flags, canonical));
+      else if (flags.contains(kebab)) options[canonical] = decimal(str(flags, kebab));
+    };
+    auto set_bool = [&](const char* canonical, const char* kebab) {
+      if (flags.contains(canonical) || flags.contains(kebab)) {
+        auto v = lower(flags.contains(canonical) ? str(flags, canonical) : str(flags, kebab));
+        options[canonical] = (v == "1" || v == "true" || v == "yes");
       }
+    };
+    if (flags.contains("script")) options["script"] = flags.at("script");
+    if (flags.contains("output")) options["output"] = flags.at("output");
+    set_str("compareCapture", "compare-capture");
+    set_str("sinkKind", "sink-kind");
+    set_str("sinkUrl", "sink-url");
+    set_str("sinkRequestId", "sink-request-id");
+    set_str("sinkHeader", "sink-header");
+    set_str("sinkValue", "sink-value");
+    set_str("sinkFunction", "sink-function");
+    set_str("sinkCallId", "sink-call-id");
+    set_str("sinkSlot", "sink-slot");
+    set_str("vmpProbeFile", "vmp-probe-file");
+    set_str("emitCode", "emit-code");
+    set_uint("sinkSeq", "sink-seq");
+    set_uint("sinkOffset", "sink-offset");
+    set_uint("sinkByteOffset", "sink-byte-offset");
+    set_uint("sinkByteLength", "sink-byte-length");
+    set_uint("maxSliceSteps", "max-slice-steps");
+    set_uint("maxRecords", "max-records");
+    set_bool("taintIndexOnLookup", "taint-index-on-lookup");
+    set_bool("taintControlOnBranch", "taint-control-on-branch");
+    set_bool("maskVmpDispatcher", "mask-vmp-dispatcher");
+    send(analyze_backward_taint(path(text(src)), options, &interrupted));
+    return 0;
+  }
+  if (command == "jit-dump") {
+    auto src = flags.contains("capture") ? flags.at("capture") : flags.at("input");
+    Json options = Json::object();
+    for (auto key : {"filter", "tier", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
+    for (auto key : {"limit", "offset"}) if (flags.contains(key)) options[key] = decimal(str(flags, key));
+    auto res = dump_jit_trace(path(text(src)), options, &interrupted);
+    if (flags.contains("output")) write_file(path(str(flags, "output")), dump(res, 2) + "\n", true);
+    send(res);
+    return 0;
+  }
+  if (command == "jit-compact") {
+    auto src = flags.contains("input") ? flags.at("input") : flags.at("capture");
+    auto dst = flags.contains("output") ? flags.at("output") : src;
+    int lvl = flags.contains("level") ? static_cast<int>(decimal(str(flags, "level"))) : 1;
+    send(compact_jit_trace(path(text(src)), path(text(dst)), lvl));
+    return 0;
+  }
+  if (command == "taint-forward") {
+    require_professional("Sound bit-level / multi-source forward taint analysis");
+    auto src = flags.contains("capture") ? flags.at("capture") : flags.at("input");
+    Json options = Json::object();
+    for (auto key : {"script", "mode", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
+    if (flags.contains("sources")) options["sources"] = parse(str(flags, "sources"));
+    else if (flags.contains("source")) options["sources"] = Json::array({Json{{"kind", "value"}, {"value", str(flags, "source")}}});
+    if (flags.contains("propagateCarry")) { auto v = lower(str(flags, "propagateCarry")); options["propagateCarry"] = (v == "1" || v == "true" || v == "yes"); }
+    if (flags.contains("maxRecords")) options["maxRecords"] = decimal(str(flags, "maxRecords"));
+    if (flags.contains("maxReportEvents")) options["maxReportEvents"] = decimal(str(flags, "maxReportEvents"));
+    auto res = analyze_forward_taint(path(text(src)), options, &interrupted);
+    if (flags.contains("output")) write_file(path(str(flags, "output")), dump(res, 2) + "\n", true);
+    send(res);
+    return 0;
+  }
+  if (command == "taint-intersect") {
+    require_professional("Forward ∩ Backward bidirectional taint intersection");
+    auto src = flags.contains("capture") ? flags.at("capture") : flags.at("input");
+    Json options = Json::object();
+    for (auto key : {"script", "mode", "sinkReg", "sinkMemAddr", "sinkValue", "sinkUrl", "sinkHeader", "output"}) if (flags.contains(key)) options[key] = flags.at(key);
+    if (!options.contains("sinkValue") && flags.contains("target")) options["sinkValue"] = flags.at("target");
+    if (flags.contains("sources")) options["sources"] = parse(str(flags, "sources"));
+    else if (flags.contains("source")) options["sources"] = Json::array({Json{{"kind", "value"}, {"value", str(flags, "source")}}});
+    for (auto key : {"sinkIdx", "sinkMemSize", "maxRecords", "maxReportEvents"}) if (flags.contains(key)) options[key] = decimal(str(flags, key));
+    for (auto key : {"propagateCarry", "maskVmpDispatcher", "useValueIndex"}) {
+      if (flags.contains(key)) { auto v = lower(str(flags, key)); options[key] = (v == "1" || v == "true" || v == "yes"); }
     }
-    send(analyze_backward_taint(path(str(flags, "input")), options, &interrupted));
+    auto res = analyze_intersect_taint(path(text(src)), options, &interrupted);
+    if (flags.contains("output")) write_file(path(str(flags, "output")), dump(res, 2) + "\n", true);
+    send(res);
+    return 0;
+  }
+  if (command == "diff-external") {
+    Json options = Json::object();
+    if (flags.contains("har")) options["harPath"] = flags.at("har");
+    else if (flags.contains("harPath")) options["harPath"] = flags.at("harPath");
+    else if (flags.contains("har-path")) options["harPath"] = flags.at("har-path");
+    if (flags.contains("url")) options["url"] = flags.at("url");
+    else if (flags.contains("url-pattern")) options["url"] = flags.at("url-pattern");
+    else if (flags.contains("urlPattern")) options["url"] = flags.at("urlPattern");
+    if (flags.contains("layer")) options["layer"] = flags.at("layer");
+    if (flags.contains("output")) options["output"] = flags.at("output");
+    send(diff_external_har(path(str(flags, "capture")), options, &interrupted));
     return 0;
   }
   if (command == "inspect") { send(inspect_capture(path(str(flags, "capture")))); return 0; }
@@ -450,13 +555,18 @@ int runtime_main(int argc, char** argv) {
     "v8trace-runtime config-preview --current FILE --incoming FILE --mode merge|replace [--output NEW_JSON]\n"
     "v8trace-runtime query --capture DIR [--script URL_OR_ID] [--function NAME_OR_ID] [--request ID] [--window ID] [--after ID] [--limit 100]\n"
     "v8trace-runtime vmp-discover --trace FILE --output NEW_DIR [--site CANDIDATE_SHA256]\n"
-    "v8trace-runtime vmp-analyze --input DIR_OR_TRACE [--script URL] [--maxIrSteps 500] [--output NEW_JSON]\n"
-    "v8trace-runtime taint-slice --input DIR_OR_TRACE [--compareCapture DIR] [--sinkKind auto|http|crypto|jscall|opcode|wasm|value] [--sinkValue VAL] [--sinkHeader NAME] [--sinkUrl SUBSTR] [--emitCode both|js|python|none] [--vmpProbeFile FILE] [--output NEW_JSON]\n"
+    "v8trace-runtime vmp-analyze --input|--capture DIR_OR_TRACE [--script URL] [--maxIrSteps|--max-ir-steps 500] [--output NEW_JSON]\n"
+    "v8trace-runtime taint-slice --input|--capture DIR_OR_TRACE [--compareCapture|--compare-capture DIR] [--sinkKind|--sink-kind auto|http|crypto|jscall|opcode|wasm|value] [--sinkValue|--sink-value VAL] [--sinkHeader|--sink-header NAME] [--sinkUrl|--sink-url SUBSTR] [--emitCode|--emit-code both|js|python|none] [--vmpProbeFile|--vmp-probe-file FILE] [--output NEW_JSON]\n"
+    "v8trace-runtime taint-forward --input|--capture DIR_OR_TRACE [--mode auto|jit|timeline] [--sources JSON_ARRAY] [--script URL] [--propagateCarry 1|0] [--output NEW_JSON]\n"
+    "v8trace-runtime taint-intersect --input|--capture DIR_OR_TRACE [--mode auto|jit|timeline] [--sources JSON_ARRAY] [--sinkReg REG] [--sinkMemAddr HEX --sinkMemSize N] [--sinkValue VAL] [--output NEW_JSON]\n"
+    "v8trace-runtime jit-dump --input|--capture DIR_OR_V8JT [--limit N] [--offset N] [--filter SUBSTR] [--tier NAME] [--output NEW_JSON]\n"
+    "v8trace-runtime jit-compact --input FILE.v8jt [--output FILE.v8jt] [--level 1..9]\n"
     "v8trace-runtime convert-pftrace --input FILE.pftrace --output NEW_JSON [--maxBytes N]\n"
     "v8trace-runtime deobfuscate --capture DIR [--script URL_OR_ID] [--output NEW_JS]\n"
     "v8trace-runtime diff-env --baseline DIR [--target DIR] [--script URL] [--output NEW_JS]\n"
     "v8trace-runtime diff-captures --left DIR --right DIR [--url SUBSTR] [--output NEW_JSON]\n"
-    "v8trace-runtime export-replay --capture DIR [--requestId ID] [--url SUBSTR] [--format har|python|both] [--client chrome_tls|curl_cffi|requests] [--output NEW_FILE]\n"
+    "v8trace-runtime diff-external --capture DIR --har FILE.har [--url PATTERN] [--layer auto|network|document|all] [--output NEW_JSON]\n"
+    "v8trace-runtime export-replay --capture DIR [--requestId ID] [--url PATTERN] [--format har|python|both] [--client chrome_tls|curl_cffi|requests] [--output NEW_FILE]\n"
     "v8trace-runtime slice-root --capture DIR [--rootId ID] [--url SUBSTR] [--requestId ID] [--output NEW_JSON]\n"
     "v8trace-runtime fingerprint-radar --capture DIR [--script URL] [--output NEW_JSON]\n"
     "v8trace-runtime export-report --capture DIR [--other DIR] [--script URL] [--url SUBSTR] [--sinkValue VAL] [--output NEW_HTML]\n"

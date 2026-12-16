@@ -100,13 +100,19 @@ struct SequenceState {
   std::unordered_map<uint64_t, std::string> annotation_strings;
   uint64_t default_track_uuid = 0;
   uint32_t default_timestamp_clock_id = 0;
+  bool saw_packet_drop = false;
   std::unordered_map<uint32_t, SeqClock> clocks;
 
-  void clear_incremental() {
+  void clear_interned_tables() {
     categories.clear();
     names.clear();
     annotation_names.clear();
     annotation_strings.clear();
+    saw_packet_drop = false;
+  }
+
+  void clear_incremental() {
+    clear_interned_tables();
     default_track_uuid = 0;
     default_timestamp_clock_id = 0;
     clocks.clear();
@@ -123,7 +129,9 @@ struct TrackInfo {
   std::string name;
 };
 
-void parse_interned_pair(std::string_view msg, std::unordered_map<uint64_t, std::string>& table) {
+using InternedPairList = std::vector<std::pair<uint64_t, std::string>>;
+
+void parse_interned_pair(std::string_view msg, InternedPairList& out) {
   auto s = make_slice(msg);
   uint64_t iid = 0;
   std::string val;
@@ -142,10 +150,18 @@ void parse_interned_pair(std::string_view msg, std::unordered_map<uint64_t, std:
       require_pb(s.skip(wire), "Unsupported wire type in interned pair");
     }
   }
-  if (iid != 0) table[iid] = std::move(val);
+  if (iid != 0) out.emplace_back(iid, std::move(val));
 }
 
-void parse_interned_data(std::string_view msg, SequenceState& seq) {
+struct ParsedInternedData {
+  InternedPairList categories;
+  InternedPairList names;
+  InternedPairList annotation_names;
+  InternedPairList annotation_strings;
+};
+
+ParsedInternedData parse_interned_data_entries(std::string_view msg) {
+  ParsedInternedData parsed;
   auto s = make_slice(msg);
   while (!s.eof()) {
     uint64_t tag = 0;
@@ -155,14 +171,29 @@ void parse_interned_data(std::string_view msg, SequenceState& seq) {
     if (wire == 2 && (field == 1 || field == 2 || field == 3 || field == 29)) {
       std::string_view sub;
       require_pb(s.read_bytes(sub), "Corrupt InternedData entry");
-      if (field == 1) parse_interned_pair(sub, seq.categories);
-      else if (field == 2) parse_interned_pair(sub, seq.names);
-      else if (field == 3) parse_interned_pair(sub, seq.annotation_names);
-      else if (field == 29) parse_interned_pair(sub, seq.annotation_strings);
+      if (field == 1) parse_interned_pair(sub, parsed.categories);
+      else if (field == 2) parse_interned_pair(sub, parsed.names);
+      else if (field == 3) parse_interned_pair(sub, parsed.annotation_names);
+      else if (field == 29) parse_interned_pair(sub, parsed.annotation_strings);
     } else {
       require_pb(s.skip(wire), "Unsupported wire type in InternedData");
     }
   }
+  return parsed;
+}
+
+bool interned_conflicts(const InternedPairList& incoming,
+                        const std::unordered_map<uint64_t, std::string>& existing) {
+  for (const auto& [iid, val] : incoming) {
+    auto it = existing.find(iid);
+    if (it != existing.end() && it->second != val) return true;
+  }
+  return false;
+}
+
+void apply_interned_entries(InternedPairList& incoming,
+                            std::unordered_map<uint64_t, std::string>& target) {
+  for (auto& [iid, val] : incoming) target[iid] = std::move(val);
 }
 
 void parse_trace_packet_defaults(std::string_view msg, SequenceState& seq) {
@@ -425,7 +456,11 @@ std::pair<std::string, Json> parse_debug_annotation(std::string_view msg, const 
   }
   if (name.empty() && name_iid != 0) {
     auto it = seq.annotation_names.find(name_iid);
-    if (it != seq.annotation_names.end()) name = it->second;
+    if (it != seq.annotation_names.end()) {
+      name = it->second;
+    } else if (depth == 0) {
+      name = "_iid_" + std::to_string(name_iid);
+    }
   }
   if (has_dict) value = std::move(dict_obj);
   else if (has_array) value = std::move(arr_obj);
@@ -644,6 +679,7 @@ struct DecodeContext {
     bool has_trusted_pid = false;
     int64_t trusted_pid = 0;
     bool cleared = false;
+    bool prev_dropped = false;
     std::string_view clock_snap_sv, interned_sv, defaults_sv, track_desc_sv, track_event_sv, stats_sv, compressed_sv;
 
     while (!s.eof()) {
@@ -674,6 +710,10 @@ struct DecodeContext {
         uint64_t v = 0;
         require_pb(s.read_varint(v), "Corrupt incremental_state_cleared");
         cleared = (v != 0);
+      } else if (field == 42 && wire == 0) {
+        uint64_t v = 0;
+        require_pb(s.read_varint(v), "Corrupt previous_packet_dropped");
+        prev_dropped = (v != 0);
       } else if (field == 13 && wire == 0) {
         uint64_t v = 0;
         require_pb(s.read_varint(v), "Corrupt sequence_flags");
@@ -701,10 +741,36 @@ struct DecodeContext {
     }
 
     auto& seq = sequences[seq_id];
-    if (cleared) seq.clear_incremental();
+    if (prev_dropped) seq.saw_packet_drop = true;
+    ParsedInternedData parsed_interned;
+    const bool has_interned = !interned_sv.empty();
+    if (has_interned) parsed_interned = parse_interned_data_entries(interned_sv);
+    if (cleared) {
+      seq.clear_incremental();
+    } else if (has_interned) {
+      if (interned_conflicts(parsed_interned.categories, seq.categories)) {
+        seq.categories.clear();
+        seq.saw_packet_drop = false;
+      }
+      if (interned_conflicts(parsed_interned.names, seq.names) ||
+          interned_conflicts(parsed_interned.annotation_names, seq.annotation_names)) {
+        seq.names.clear();
+        seq.annotation_names.clear();
+        seq.saw_packet_drop = false;
+      }
+      if (interned_conflicts(parsed_interned.annotation_strings, seq.annotation_strings)) {
+        seq.annotation_strings.clear();
+        seq.saw_packet_drop = false;
+      }
+    }
     if (!defaults_sv.empty()) parse_trace_packet_defaults(defaults_sv, seq);
     if (!clock_snap_sv.empty()) parse_clock_snapshot(clock_snap_sv, seq);
-    if (!interned_sv.empty()) parse_interned_data(interned_sv, seq);
+    if (has_interned) {
+      apply_interned_entries(parsed_interned.categories, seq.categories);
+      apply_interned_entries(parsed_interned.names, seq.names);
+      apply_interned_entries(parsed_interned.annotation_names, seq.annotation_names);
+      apply_interned_entries(parsed_interned.annotation_strings, seq.annotation_strings);
+    }
     if (!track_desc_sv.empty()) parse_track_descriptor(track_desc_sv, tracks);
     if (!stats_sv.empty()) {
       has_stats = true;

@@ -84,18 +84,40 @@ Json fingerprint_radar(const fs::path& capture_dir, const Json& options, const s
       hit_family("aliyun-captcha", "Aliyun Captcha / WAF (阿里云无痕/滑块)", 30, source_label);
   };
 
+  std::unordered_map<std::string, EnvInvDesc> inv_map;
+  std::unordered_map<std::string, std::string> oid_map;
+  load_env_inventory(root, inv_map, oid_map, stop);
+  std::unordered_map<std::string, std::pair<std::string, std::string>> pending_ops;
   uint64_t env_rows = 0, native_rows = 0, http_rows = 0, script_rows = 0;
   env_rows = stream_jsonl_file(root / "events/env.jsonl", stop, [&](const Json& row) {
+    const auto kind = str(row, "kind");
     const auto p = field(row, "payload", Json::object());
-    const auto su = !str(p, "scriptUrl").empty() ? str(p, "scriptUrl") : str(field(p, "source", Json::object()), "scriptUrl");
+    const auto op_id = str(p, "operationId");
+    if (kind == "native-property-exit" || kind == "native-query-exit") {
+      if (!op_id.empty()) {
+        if (auto it = pending_ops.find(op_id); it != pending_ops.end()) {
+          propagate_env_result_oid(it->second.first, it->second.second, p, oid_map);
+          pending_ops.erase(it);
+        }
+      }
+      return true;
+    }
+    const auto src = field(p, "source", Json::object());
+    const auto su = !str(p, "scriptUrl").empty() ? str(p, "scriptUrl")
+                    : (!str(src, "scriptUrl").empty() ? str(src, "scriptUrl") : str(src, "url"));
+    const auto t = env_receiver_name(p, &oid_map), pr = env_property_name(p);
+    if (!op_id.empty() && !pr.empty() && (kind == "native-property-entry" || kind == "native-query-entry")) {
+      pending_ops[op_id] = {t, pr};
+    }
     if (!script_filter.empty() && su.find(script_filter) == std::string::npos) return true;
-    const auto t = env_receiver_name(p), pr = env_property_name(p);
     if (!pr.empty()) classify_probe(t, pr);
     return true;
   });
   native_rows = stream_jsonl_file(root / "events/native.jsonl", stop, [&](const Json& row) {
     const auto p = field(row, "payload", Json::object());
-    const auto su = str(p, "scriptUrl", str(field(p, "source", Json::object()), "scriptUrl"));
+    const auto src = field(p, "source", Json::object());
+    const auto su = !str(p, "scriptUrl").empty() ? str(p, "scriptUrl")
+                    : (!str(src, "scriptUrl").empty() ? str(src, "scriptUrl") : str(src, "url"));
     if (!script_filter.empty() && su.find(script_filter) == std::string::npos) return true;
     const auto fn = str(p, "functionName", str(p, "name"));
     if (!fn.empty()) {

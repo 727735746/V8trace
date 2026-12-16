@@ -211,7 +211,8 @@ void import_state(Trace& trace, Store& store, const Json& options) {
       }
       if (!attempted && !emitted) index.run("INSERT OR IGNORE INTO producers VALUES(?,?,0,0,0)", Json::array({key, session_key(event, record)}));
       auto previous = index.one("SELECT last,events,stats FROM producers WHERE k=?", Json::array({key}));
-      state_require(previous.has_value() && previous->at(2) == 0, "State statistics without producer or duplicate receipt");
+      state_require(previous.has_value(), "State producer emitted final statistics but zero decoded state events arrived (possible native trace packet loss)");
+      state_require(previous->at(2) == 0, "Duplicate state final statistics receipt");
       if (previous->at(0) != emitted || previous->at(1) != emitted || attempted != emitted || record.at("final") != true) store.gap("state-writer-counter-mismatch", {{"producer", key}, {"decoded", *previous}, {"writer", record}});
       index.run("UPDATE producers SET stats=1 WHERE k=?", Json::array({key})); store.append("native-state-producers.jsonl", {{"scope", key}, {"record", record}}); ++final_stats;
     } catch (const std::exception& error) { ++malformed; store.gap("state-invalid-final-statistics", {{"error", error.what()}, {"event", event}}); }

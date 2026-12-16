@@ -52,12 +52,12 @@ namespace V8Trace {
             var codeFrame = new FramedCodePanel { Dock = DockStyle.Fill, Padding = new Padding(8, 6, 8, 6) };
             codeFrame.Controls.Add(mcpConfiguration);
             panel.Controls.Add(codeFrame, 0, 4); tab.Controls.Add(panel);
-            mcpConfiguration.Text = "先选择日志根目录，再启动本地 MCP（Community 39 工具 / Professional 46 工具）。\n\n" +
+            mcpConfiguration.Text = "先选择日志根目录，再启动本地 MCP（Community 41 工具 / Professional 50 工具）。\n\n" +
                 "1) 大文件行检索（6）：open_file -> get_file_status -> search_lines / read_lines / export_lines -> close_file\n" +
-                "2) 目录与直达发现（6）：v8trace_list_captures / v8trace_list_scripts / v8trace_get_script / v8trace_list_requests / v8trace_list_presets / v8trace_convert_pftrace\n" +
+                "2) 目录与直达发现（7）：v8trace_list_captures / v8trace_list_scripts / v8trace_get_script / v8trace_list_requests / v8trace_list_presets / v8trace_convert_pftrace / v8trace_jit_dump\n" +
                 "3) 异步采集与录制控制（5）：v8trace_start_capture / v8trace_job_status / v8trace_cancel_job / v8trace_pause_recording / v8trace_resume_recording\n" +
                 "4) 结构化证据（5）：v8trace_open_capture -> v8trace_capture_status -> v8trace_query（支持 FTS5 text） -> v8trace_read_evidence -> v8trace_close_capture\n" +
-                "5) 逆向武器库、闭环采集与验真（社区 17 / 专业 19，全部支持 capture 直达无需先建 SQLite 索引）：v8trace_run_capture / v8trace_stealth_selfcheck（16 项） / v8trace_verify_replay / v8trace_verify_purecalc / v8trace_decode_payload / v8trace_export_env_bundle / v8trace_triage / v8trace_search_scripts / v8trace_extract_crypto / v8trace_preflight / v8trace_deobfuscate / v8trace_diff_env / v8trace_diff_captures / v8trace_export_replay / v8trace_slice_root / v8trace_fingerprint_radar / v8trace_export_html_report [+ 专业版 v8trace_vmp_analyze / v8trace_taint_slice]\n" +
+                "5) 逆向武器库、闭环采集与验真（社区 18 / 专业 22，全部支持 capture 直达无需先建 SQLite 索引）：v8trace_run_capture / v8trace_stealth_selfcheck（16 项） / v8trace_verify_replay / v8trace_verify_purecalc / v8trace_decode_payload / v8trace_export_env_bundle / v8trace_triage / v8trace_search_scripts / v8trace_extract_crypto / v8trace_preflight / v8trace_deobfuscate / v8trace_diff_env / v8trace_diff_captures / v8trace_diff_external / v8trace_export_replay / v8trace_slice_root / v8trace_fingerprint_radar / v8trace_export_html_report [+ 专业版 v8trace_vmp_analyze / v8trace_taint_slice / v8trace_taint_forward / v8trace_taint_intersect]\n" +
                 "6) HTTP 因果根链（专业 5）：v8trace_causal_roots / root / nodes / checkpoints / v8trace_request_functions\n\n" +
                 "复制配置只生成文本，不修改全局设置；HTTP 预览掩码令牌，剪贴板含完整配置。\n" +
                 "stdio 客户端自启独立进程，不需要先启动本页 HTTP 服务。"; return tab;

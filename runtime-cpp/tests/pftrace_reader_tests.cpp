@@ -283,6 +283,74 @@ int main() {
                    "incremental clock timestamps must accumulate monotonically");
     }
 
+    // Regression test: dropped packet losing SEQ_INCREMENTAL_STATE_CLEARED followed by colliding InternedData iids
+    // must reset stale sequence interning tables before decoding events.
+    {
+      auto intern_pair = [&](uint64_t iid, std::string_view val) {
+        std::string entry;
+        push_u64(entry, 1, iid);
+        push_len(entry, 2, val);
+        return entry;
+      };
+      std::string drop_trace;
+      // Packet 1 (seq=11, cleared=1): old epoch interns names[1]="V8TraceFilter", names[4]="V8TraceDetail", anames[1]="record", anames[17]="dataJson"
+      {
+        std::string interned, pkt;
+        push_len(interned, 1, intern_pair(1, "disabled-by-default-v8.detail"));
+        push_len(interned, 2, intern_pair(1, "V8TraceFilter"));
+        push_len(interned, 2, intern_pair(4, "V8TraceDetail"));
+        push_len(interned, 3, intern_pair(1, "record"));
+        push_len(interned, 3, intern_pair(17, "dataJson"));
+        push_u64(pkt, 8, 1000);
+        push_u64(pkt, 10, 11);
+        push_u64(pkt, 13, 1);
+        push_len(pkt, 12, interned);
+        push_len(drop_trace, 1, pkt);
+      }
+      // Packet 2 (seq=11, previous_packet_dropped=1, cleared=0): clear packet was lost; new epoch interns names[2]="V8TraceFilter", anames[17]="record"
+      {
+        std::string interned, dbg, te, pkt;
+        push_len(interned, 1, intern_pair(2, "disabled-by-default-v8.detail"));
+        push_len(interned, 2, intern_pair(2, "V8TraceFilter"));
+        push_len(interned, 3, intern_pair(17, "record"));
+        push_u64(dbg, 1, 17);
+        push_len(dbg, 6, "{\"protocol\":\"v8trace/detail-filter/1\"}");
+        push_u64(te, 3, 2);
+        push_u64(te, 10, 2);
+        push_u64(te, 9, 3);
+        push_len(te, 4, dbg);
+        push_u64(pkt, 8, 2000);
+        push_u64(pkt, 10, 11);
+        push_u64(pkt, 42, 1);
+        push_len(pkt, 12, interned);
+        push_len(pkt, 11, te);
+        push_len(drop_trace, 1, pkt);
+      }
+      // Packet 3 (seq=11): event referencing old epoch names[4] must NOT resurrect "V8TraceDetail" after reset!
+      {
+        std::string te, pkt;
+        push_u64(te, 3, 2);
+        push_u64(te, 10, 4);
+        push_u64(te, 9, 3);
+        push_u64(pkt, 8, 3000);
+        push_u64(pkt, 10, 11);
+        push_len(pkt, 11, te);
+        push_len(drop_trace, 1, pkt);
+      }
+      const auto drop_pf = temp_dir / "drop_collision.pftrace";
+      const auto drop_dec = temp_dir / "drop_collision.json";
+      write_file(drop_pf, drop_trace, true);
+      convert_pftrace_native(drop_pf, drop_dec, 16 * 1024 * 1024);
+      auto drop_doc = load_json(drop_dec, 1048576);
+      const auto& devs = drop_doc.at("traceEvents");
+      require_test(devs.size() == 2, "drop collision event count mismatch");
+      require_test(str(devs[0], "name") == "V8TraceFilter" &&
+                   str(devs[0].at("args"), "record") == "{\"protocol\":\"v8trace/detail-filter/1\"}",
+                   "collided interned names/anames after dropped clear packet must resolve to new epoch");
+      require_test(str(devs[1], "name").empty(),
+                   "stale epoch name_iid=4 must be invalidated by reset");
+    }
+
     fs::remove_all(temp_dir);
     std::cout << "pftrace_reader_tests PASSED\n";
     return 0;

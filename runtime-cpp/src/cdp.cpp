@@ -104,21 +104,6 @@ bool cdp_owned_source_pause(const Json& event, const Json& session) {
   return str(event, "method") == "Debugger.paused" && str(field(event, "params"), "reason") == "instrumentation" && !str(session, "sourceBreakpoint").empty() && !str(event, "sessionId").empty() && str(event, "sessionId") == str(session, "sessionId");
 }
 namespace {
-bool match_pattern_or_substr(std::string_view text, std::string_view pattern) {
-  if (pattern.empty()) return true;
-  if (pattern.find('*') == std::string_view::npos && pattern.find('?') == std::string_view::npos) {
-    return text.find(pattern) != std::string_view::npos;
-  }
-  size_t ti = 0, pi = 0, star = std::string_view::npos, match = 0;
-  while (ti < text.size()) {
-    if (pi < pattern.size() && (pattern[pi] == '?' || pattern[pi] == text[ti])) { ++ti; ++pi; }
-    else if (pi < pattern.size() && pattern[pi] == '*') { star = pi++; match = ti; }
-    else if (star != std::string_view::npos) { pi = star + 1; ti = ++match; }
-    else return false;
-  }
-  while (pi < pattern.size() && pattern[pi] == '*') ++pi;
-  return pi == pattern.size();
-}
 
 // Lexer-aware stripper for standalone JS `debugger;` statements (ignores strings, comments, templates, identifiers).
 std::pair<std::string, uint64_t> strip_debugger_statements(std::string_view src) {

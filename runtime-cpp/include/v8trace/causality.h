@@ -4,7 +4,7 @@
 namespace v8trace {
 class CausalityEngine {
  public:
-  CausalityEngine(fs::path capture, fs::path index_directory, Sink progress = {}, std::atomic_bool* cancel = nullptr);
+  CausalityEngine(fs::path capture, fs::path index_directory, Sink progress = {}, std::atomic_bool* cancel = nullptr, bool persistent_cache = false);
   ~CausalityEngine();
   CausalityEngine(const CausalityEngine&) = delete;
   CausalityEngine& operator=(const CausalityEngine&) = delete;

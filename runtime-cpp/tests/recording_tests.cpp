@@ -205,7 +205,10 @@ int native_fixture(const fs::path& root, const std::string& mode) {
       if (mode == "http-drain") { std::ofstream out(root / "native-output" / ("netlog-" + std::to_string(window) + ".json"), std::ios::binary | std::ios::app); out << dump(request_event(2)) << ",\n"; if (!out) return 5; }
       publish("draining-http"); continue;
     }
-    if (str(request, "command") == "finish") { if (!paused) close(); publish("finished"); return 0; }
+    if (str(request, "command") == "finish") {
+      if (mode == "draining-stalled") { std::this_thread::sleep_for(std::chrono::seconds(3)); return 0; }
+      if (!paused) close(); publish("finished"); return 0;
+    }
     if (str(request, "command") == "pause" && !paused) close();
     if (str(request, "command") == "resume" && paused) {
       ++window; paused = false;
@@ -217,6 +220,7 @@ int native_fixture(const fs::path& root, const std::string& mode) {
 }
 void native_checks(const fs::path& root, const std::string& mode) {
   Json options{{"durationSeconds", 2}, {"startPaused", true}, {"traceFlushTimeout", 3000}, {"maxBytes", 1048576}, {"categories", Json::array({"http"})}};
+  if (mode == "draining-stalled") { options["traceFlushTimeout"] = 20000; options["traceFlushStallMs"] = 250; }
   if (mode == "protobuf-mismatch") options["browserIdentity"] = {{"nativeTraceExportProtocol", "v8trace/perfetto-file-export/1"}};
   if (mode == "streaming-ack-mismatch") options["browserIdentity"] = {{"nativeTraceExportProtocol", "v8trace/perfetto-file-export/2"}};
   Store store(root / mode, options);
@@ -268,6 +272,10 @@ void native_checks(const fs::path& root, const std::string& mode) {
     check(load_json(store.filename("recording-summary.json")) == result, "trace failure still publishes its exact recording summary");
     if (mode == "empty-trace") check(str(result, "error").find("export is empty") != std::string::npos && fs::file_size(store.filename("native-output/trace-1.json")) == 0, "empty raw export diagnosed explicitly and retained unchanged");
     else check(result.contains("traceMergeError") && read_file(store.filename("native-output/trace-1.json")) == "{\"traceEvents\":[", "malformed raw export and merge error retained unchanged");
+  } else if (mode == "draining-stalled") {
+    check(!str(result, "error").empty() && str(result, "error").find("stalled without draining progress") != std::string::npos
+          && str(control.status(), "state") == "failed" && store.gap_reported("native-draining-stalled"),
+          "draining stall watchdog aborts cleanly before flush timeout");
   } else {
     check(!str(result, "error").empty() && str(control.status(), "state") == "failed", "invalid native acknowledgment fails explicitly");
     check(!result.contains("traceMerge"), "invalid native acknowledgment is never imported");
@@ -485,6 +493,49 @@ void trace_tmp_checks(const fs::path& root) {
     check(!result.adopted_temporary && result.bytes == large_meta.size(), "finalized trace with >64KB Perfetto metadata footer is accepted immediately");
   }
 }
+void conditional_action_checks(const fs::path& root) {
+  auto assets = path(V8TRACE_RECORDING_ASSETS);
+  Json input{
+      {"url", "http://fixture.test/"},
+      {"chromePath", utf8(executable_path())},
+      {"output", utf8(root / "cond-action-opts")},
+      {"transport", "native"},
+      {"headless", true},
+      {"http", true},
+      {"gpuFallback", "software"},
+      {"causalNoiseFilter", "renderer-and-http"},
+      {"diagnosticGapFoldThreshold", 500},
+      {"traceFlushStallMs", 15000},
+      {"actions", Json::array({
+          Json{{"type", "waitForNetwork"}, {"urlPattern", "/api/tl"}, {"timeoutMs", 2000}},
+          Json{{"type", "waitForResponse"}, {"urlPattern", "/api/flights"}, {"statusCodes", Json::array({200})}, {"timeoutMs", 2000}},
+          Json{{"type", "waitForCookie"}, {"cookieName", "kpsdk_ct"}, {"timeoutMs", 2000}},
+          Json{{"type", "waitForQuiet"}, {"idleMs", 200}, {"timeoutMs", 2000}}
+      })}
+  };
+  auto opts = validate_options(input, assets, false);
+  check(opts.at("gpuInProcess") == true && opts.at("gpuSoftwareComposite") == true && str(opts, "gpuFallback") == "software", "gpuFallback=software enables GPU software composite");
+  check(str(opts, "causalNoiseFilter") == "renderer-and-http" && opts.at("diagnosticGapFoldThreshold") == 500 && opts.at("traceFlushStallMs") == 15000, "capture noise/fold/stall options normalized");
+  check(opts.at("netLog") == true && opts.at("actionsNetLogAuto") == true && opts.at("headless") == true, "conditional netLog wait auto-enables netLog without disabling headless");
+  input["netLog"] = false;
+  rejected([&] { validate_options(input, assets, false); }, "explicit netLog=false cannot combine with waitForNetwork actions");
+
+  Store store(root / "cond-action-runner", opts);
+  store.filename("native-output/unused");
+  write_file(store.filename("native-output/netlog-1.json"),
+             "{\"events\":[{\"url\":\"https://example.test/api/tl\"},"
+             "{\"url\":\"https://example.test/api/flights\",\"headers\":[\"HTTP/2 200\",\"set-cookie: kpsdk_ct=abc123; Path=/\"]}]}\n");
+  write_file(store.filename("native-output/trace-1.pftrace"), "1234");
+  Process proc;
+  ActionScriptRunner runner(opts, store, proc, nullptr, nullptr);
+  for (int i = 0; i < 12 && !runner.done(); ++i) {
+    runner.tick();
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  }
+  auto s = runner.summary();
+  check(s.at("enabled") == true && s.at("completed") == true && s.at("executedSteps") == 4 && s.at("failedSteps") == 0,
+        "conditional waitForNetwork/Response/Cookie/Quiet actions all complete successfully");
+}
 int main(int argc, char** argv) {
   if (argc == 4 && std::string(argv[1]) == "--native-fixture") {
     try { return native_fixture(path(argv[2]), argv[3]); }
@@ -492,6 +543,6 @@ int main(int argc, char** argv) {
   }
   auto root = fs::temp_directory_path() / ("v8trace-recording-unit-" + uuid());
   const bool protobuf_converter = fs::is_regular_file(executable_path().parent_path() / "trace-converter.json");
-  try { fs::create_directory(root); state_checks(); clock_checks(); merge_checks(root); option_checks(root); pointer_checks(root); pointer_title_checks(); trace_tmp_checks(root); if (protobuf_converter) protobuf_option_checks(root); fixture_request_checks(root); fixture_publication_checks(root); std::vector<std::string> modes{"normal", "locked-status", "wrong-token", "skipped-window", "outside-file", "http-drain", "http-drain-stalled", "empty-trace", "malformed-trace", "protobuf-mismatch", "streaming-ack-mismatch"}; if (!protobuf_converter) modes.erase(std::remove_if(modes.begin(), modes.end(), [](const std::string& mode) { return mode == "protobuf-mismatch" || mode == "streaming-ack-mismatch"; }), modes.end()); for (const auto& mode : modes) native_checks(root, mode); fs::remove_all(root); std::cout << dump(Json{{"status", "PASS"}, {"checks", checks}, {"nativeIpcFixtureOnly", true}, {"protobufConverter", protobuf_converter}}) << '\n'; return 0; }
+  try { fs::create_directory(root); state_checks(); clock_checks(); merge_checks(root); option_checks(root); pointer_checks(root); pointer_title_checks(); trace_tmp_checks(root); conditional_action_checks(root); if (protobuf_converter) protobuf_option_checks(root); fixture_request_checks(root); fixture_publication_checks(root); std::vector<std::string> modes{"normal", "locked-status", "wrong-token", "skipped-window", "outside-file", "http-drain", "http-drain-stalled", "draining-stalled", "empty-trace", "malformed-trace", "protobuf-mismatch", "streaming-ack-mismatch"}; if (!protobuf_converter) modes.erase(std::remove_if(modes.begin(), modes.end(), [](const std::string& mode) { return mode == "protobuf-mismatch" || mode == "streaming-ack-mismatch"; }), modes.end()); for (const auto& mode : modes) native_checks(root, mode); fs::remove_all(root); std::cout << dump(Json{{"status", "PASS"}, {"checks", checks}, {"nativeIpcFixtureOnly", true}, {"protobufConverter", protobuf_converter}}) << '\n'; return 0; }
   catch (const std::exception& e) { std::cerr << e.what() << "; fixture evidence retained at " << utf8(root) << '\n'; return 1; }
 }

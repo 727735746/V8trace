@@ -250,21 +250,28 @@ def stdio_test(command, root, source, index):
         listing = client.rpc("tools/list")["result"]["tools"]
         names = {tool["name"] for tool in listing}
         basic = {"open_file", "get_file_status", "close_file", "read_lines", "search_lines", "export_lines", "v8trace_open_capture", "v8trace_capture_status", "v8trace_close_capture", "v8trace_query", "v8trace_read_evidence",
-                 "v8trace_deobfuscate", "v8trace_diff_env", "v8trace_diff_captures", "v8trace_export_replay", "v8trace_slice_root", "v8trace_fingerprint_radar", "v8trace_export_html_report",
+                 "v8trace_deobfuscate", "v8trace_diff_env", "v8trace_diff_captures", "v8trace_diff_external", "v8trace_export_replay", "v8trace_slice_root", "v8trace_fingerprint_radar", "v8trace_export_html_report",
                  "v8trace_search_scripts", "v8trace_extract_crypto", "v8trace_triage", "v8trace_preflight",
                  "v8trace_run_capture", "v8trace_stealth_selfcheck", "v8trace_verify_replay", "v8trace_verify_purecalc", "v8trace_decode_payload", "v8trace_export_env_bundle",
-                 "v8trace_list_captures", "v8trace_list_scripts", "v8trace_get_script", "v8trace_list_requests", "v8trace_list_presets", "v8trace_convert_pftrace",
+                 "v8trace_list_captures", "v8trace_list_scripts", "v8trace_get_script", "v8trace_list_requests", "v8trace_list_presets", "v8trace_convert_pftrace", "v8trace_jit_dump",
                  "v8trace_start_capture", "v8trace_job_status", "v8trace_cancel_job", "v8trace_pause_recording", "v8trace_resume_recording"}
-        advanced = {"v8trace_causal_roots", "v8trace_causal_root", "v8trace_causal_nodes", "v8trace_causal_checkpoints", "v8trace_request_functions", "v8trace_vmp_analyze", "v8trace_taint_slice"}
+        advanced = {"v8trace_causal_roots", "v8trace_causal_root", "v8trace_causal_nodes", "v8trace_causal_checkpoints", "v8trace_request_functions", "v8trace_vmp_analyze", "v8trace_taint_slice", "v8trace_taint_forward", "v8trace_taint_intersect"}
         professional = "v8trace_causal_roots" in names
         check(names == basic | (advanced if professional else set()), "Exact compiled edition tool schemas")
-        check(len(names) == (46 if professional else 39), f"Expected 46/39 tools, got {len(names)}")
+        check(len(names) == (50 if professional else 41), f"Expected 50/41 tools, got {len(names)}")
         check(all(tool["inputSchema"]["type"] == "object" for tool in listing), "Object schemas")
         # Zero-index discovery tools + direct capture= bypass BEFORE v8trace_open_capture
         caps = data(client.call("v8trace_list_captures", {}))
         check(caps["protocol"] == "v8trace/captures/1" and any(c["capture"] == "capture" for c in caps["captures"]), "v8trace_list_captures works without open capture")
         reqs = data(client.call("v8trace_list_requests", {"capture": "capture"}))
         check(reqs["protocol"] == "v8trace/requests-list/1", "v8trace_list_requests works directly with capture=")
+        reqs_glob = data(client.call("v8trace_list_requests", {"capture": "capture", "url": "*fixture*"}))
+        check(reqs_glob["protocol"] == "v8trace/requests-list/1", "v8trace_list_requests supports glob pattern")
+        diff_ext = data(client.call("v8trace_diff_external", {
+            "capture": "capture",
+            "har": {"log": {"version": "1.2", "entries": [{"request": {"method": "GET", "url": "https://example.test/api", "headers": [{"name": "x-test", "value": "1"}]}, "response": {"status": 200}}]}}
+        }))
+        check(diff_ext["protocol"] == "v8trace/external-diff/1", "v8trace_diff_external diffs inline HAR directly")
         scrs = data(client.call("v8trace_list_scripts", {"capture": "capture"}))
         check(scrs["protocol"] == "v8trace/scripts-list/1", "v8trace_list_scripts works directly with capture=")
         direct_triage = data(client.call("v8trace_triage", {"capture": "capture"}))
@@ -350,11 +357,29 @@ def stdio_test(command, root, source, index):
             check(taint_res["protocol"] == "v8trace/taint/1", "MCP professional backward taint slicer")
             check(client.call("v8trace_taint_slice", {"vmpProbeFile": str(root / "outside.log")}).get("error", {}).get("code") == -32602, "MCP rejects raw unconfined vmpProbeFile argument")
             check(client.call("v8trace_taint_slice", {"output": str(root / "bypass-taint.json")}).get("error", {}).get("code") == -32602, "MCP rejects raw unconfined taint output argument")
+            fwd_res = data(client.call("v8trace_taint_forward", {}))
+            check(fwd_res["protocol"] == "v8trace/taint-forward/1", "MCP professional forward taint analyzer")
+            int_res = data(client.call("v8trace_taint_intersect", {}))
+            check(int_res["protocol"] == "v8trace/taint-intersect/1", "MCP professional forward-intersect-backward analyzer")
         else:
             check("error" in client.call("v8trace_vmp_analyze", {}), "Community rejects v8trace_vmp_analyze")
             check("error" in client.call("v8trace_taint_slice", {}), "Community rejects v8trace_taint_slice")
+            check("error" in client.call("v8trace_taint_forward", {}), "Community rejects v8trace_taint_forward")
+            check("error" in client.call("v8trace_taint_intersect", {}), "Community rejects v8trace_taint_intersect")
+        data(client.call("v8trace_close_capture"))
+        async_open = data(client.call("v8trace_open_capture", {"capture": "capture", "async": True}))
+        check(async_open["state"] in ("indexing", "ready") and async_open["async"] is True, "MCP async open_capture returns immediately")
+        deadline_open = time.monotonic() + 15
+        while True:
+            st_open = data(client.call("v8trace_capture_status"))
+            if st_open.get("state") == "ready":
+                break
+            check(st_open.get("state") != "failed" and time.monotonic() < deadline_open, "Async open_capture completes ready")
+            time.sleep(0.05)
         data(client.call("v8trace_close_capture"))
         if professional:
+            direct_causal = data(client.call("v8trace_causal_roots", {"capture": "causal-capture"}))
+            check(direct_causal["protocol"] == "v8trace/causality-index/1", "Direct capture= works on v8trace_causal_roots without open_capture")
             causal_tools_test(client.call)
         else:
             check("error" in client.call("v8trace_causal_roots", {}), "Community rejects unadvertised professional MCP tool")
@@ -435,7 +460,7 @@ def http_test(command, root, index):
             check(process.poll() is None and time.monotonic() < deadline, "HTTP startup deadline")
             time.sleep(0.05)
         professional = health["edition"]["id"] == "professional"
-        check(health["runtime"] == "cpp" and health["tools"] == (46 if professional else 39), "Native HTTP edition health")
+        check(health["runtime"] == "cpp" and health["tools"] == (50 if professional else 41), "Native HTTP edition health")
         check(wire(path="/healthz", method="GET", override={"Authorization": "Bearer bad"})[0] == 401, "HTTP authentication")
         check(wire(path="/healthz", method="GET", override={"Host": "evil.test"})[0] == 403, "Host confinement")
         check(wire(path="/healthz", method="GET", override={"Origin": "https://evil.test"})[0] == 403, "Origin confinement")

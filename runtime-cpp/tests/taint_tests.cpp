@@ -1121,6 +1121,64 @@ int main() {
           {"samples", Json::array({Json{{"label", "taint-generated"}, {"input", Json::object()}, {"expected", std::to_string(0x1234562dLL)}}})}});
       require_test(vp_e2e.at("verified") == true && vp_e2e.at("matchedSamples").get<uint64_t>() == 1,
                    "taint-slice generatedCode must execute and pass verify_purecalc directly");
+      const auto& gc = res_e2e.at("generatedCode");
+      require_test(gc.at("purecalcReady") == true && str(gc, "moduleExportsEntry") == "reconstruct_signature" &&
+                   gc.contains("suggestedVerifyPurecalcArgs"),
+                   "taint_codegen must expose purecalcReady, moduleExportsEntry, and suggestedVerifyPurecalcArgs");
+    }
+
+    // 20. Composite literal materialization (arrays/elements, hex bytes, properties/preview instead of fallback 0)
+    {
+      const auto cap_lit = root / "cap-taint-composite-literals";
+      fs::create_directories(cap_lit / "events");
+      write_json(cap_lit / "summary.json", {{"schemaVersion", 1}, {"captureConclusion", "completed"}, {"integrityConclusion", "complete"}});
+      OpcodeEmitter em;
+      em.frame = "0x9A00";
+      em.emit_pair(0, "LdaConstant", Json{{"type", "heap-reference"}, {"hex", "de ad be ef"}}, Json{{"type", "heap-reference"}, {"hex", "deadbeef"}}, Json::array(), Json::array(), Json::array());
+      em.emit_pair(4, "Star0", Json{{"elements", Json::array({1, 2, 3})}}, Json{{"elements", Json::array({1, 2, 3})}},
+                   Json::array(), Json::array({Json{{"name", "r0"}, {"value", Json{{"properties", Json{{"k", "v"}, {"n", 7}}}}}}}));
+      em.emit_pair(8, "LdaConstant", Json{{"properties", Json{{"a", "b"}}}}, Json{{"preview", "hello-preview"}},
+                   Json::array({Json{{"name", "r0"}, {"value", Json{{"elements", Json::array({10, 20})}}}}}), Json::array(), Json::array());
+      write_file(cap_lit / "events/opcode.jsonl", em.out, true);
+      auto res_lit = analyze_backward_taint(cap_lit, {{"sinkKind", "opcode"}, {"sinkOffset", 8}, {"emitCode", "both"}});
+      const auto& gc = res_lit.at("generatedCode");
+      const auto js_lit = str(gc, "javascript");
+      const auto py_lit = str(gc, "python");
+      require_test(js_lit.find("\"hello-preview\"") != std::string::npos && py_lit.find("\"hello-preview\"") != std::string::npos,
+                   "taint_codegen must materialize preview string literals instead of fallback 0");
+      require_test(gc.at("purecalcReady") == true && str(gc, "moduleExportsEntry") == "reconstruct_signature",
+                   "composite literal codegen reports purecalcReady metadata");
+      // Also exercise hex bytes + elements materialization by targeting offset 0 and 4 directly
+      auto res_hex = analyze_backward_taint(cap_lit, {{"sinkKind", "opcode"}, {"sinkOffset", 0}, {"emitCode", "both"}});
+      require_test(str(res_hex.at("generatedCode"), "javascript").find("new Uint8Array([222, 173, 190, 239])") != std::string::npos &&
+                   str(res_hex.at("generatedCode"), "python").find("bytes([222, 173, 190, 239])") != std::string::npos,
+                   "taint_codegen must materialize observed hex buffers into Uint8Array / bytes");
+      auto res_arr = analyze_backward_taint(cap_lit, {{"sinkKind", "opcode"}, {"sinkOffset", 4}, {"emitCode", "both"}});
+      require_test(str(res_arr.at("generatedCode"), "javascript").find("[1, 2, 3]") != std::string::npos &&
+                   str(res_arr.at("generatedCode"), "python").find("[1, 2, 3]") != std::string::npos,
+                   "taint_codegen must materialize array elements instead of fallback 0");
+    }
+
+    // 21. HTTP URL query-parameter fallback when postBody & sinkHeader are empty + causality prefilter
+    {
+      const auto cap_q = root / "cap-http-query-sink";
+      fs::create_directories(cap_q / "catalog");
+      fs::create_directories(cap_q / "events");
+      write_json(cap_q / "summary.json", {{"schemaVersion", 1}, {"captureConclusion", "completed"}, {"integrityConclusion", "complete"}});
+      write_file(cap_q / "catalog/resources.jsonl",
+                 dump(Json{{"requestId", "q-1"}, {"request", {{"method", "POST"}, {"url", "https://api.example/check?sitekey=a5f74b19-test&v=1"}, {"headers", Json::object()}}}, {"response", {{"status", 200}}}}) + "\n",
+                 true);
+      write_file(cap_q / "events/causality.jsonl",
+                 "{\"kind\":\"registered\",\"payload\":{\"id\":1}}\n{\"kind\":\"invocation-end\",\"payload\":{\"id\":2}}\n", true);
+      OpcodeEmitter em;
+      em.frame = "0x9B00";
+      em.emit_pair(0, "LdaConstant", Json{{"type", "string"}, {"value", "a5f74b19-test"}}, Json{{"type", "string"}, {"value", "a5f74b19-test"}}, Json::array(), Json::array(), Json::array());
+      write_file(cap_q / "events/opcode.jsonl", em.out, true);
+      auto res_q = analyze_backward_taint(cap_q, {{"sinkKind", "http"}, {"sinkUrl", "/check"}});
+      require_test(res_q.at("sink").at("matched") == true &&
+                   res_q.at("sink").at("http").at("queryMatched") == true &&
+                   str(res_q.at("sink").at("value"), "value") == "a5f74b19-test",
+                   "taint_ingest must extract longest query parameter token when POST body and sinkHeader are empty");
     }
 
     fs::remove_all(root);

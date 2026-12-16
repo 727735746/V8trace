@@ -25,7 +25,9 @@ struct Store::Journal {
 };
 Store::Store(const fs::path& output, const Json& options, Sink observer) : root(fs::absolute(output)), capture_id(uuid()),
   maximum_bytes_(options.value("maxBytes", 268435456ULL)), maximum_events_(options.value("maxEvents", 100000ULL)),
-  maximum_detail_events_(options.value("maxDetailEvents", options.value("maxEvents", 100000ULL))), observer_(std::move(observer)) {
+  maximum_detail_events_(options.value("maxDetailEvents", options.value("maxEvents", 100000ULL))),
+  gap_fold_threshold_(options.contains("diagnosticGapFoldThreshold") && safe_uint(options["diagnosticGapFoldThreshold"]) ? options["diagnosticGapFoldThreshold"].get<uint64_t>() : 2000ULL),
+  observer_(std::move(observer)) {
   if (!fs::create_directory(root)) { if (fs::exists(root)) throw std::runtime_error("Capture output already exists: " + utf8(root)); throw std::runtime_error("Create capture directory failed"); }
   root = fs::canonical(root);
   diagnostic_options_ = options;
@@ -74,13 +76,23 @@ Json Store::blob_file(const fs::path& file, std::string_view representation) { i
 }
 void Store::json(std::string_view relative, const Json& value) { write_json(filename(relative), value); }
 void Store::gap(std::string_view reason, Json details, bool critical) {
-  Json record{{"gapSeq", gap_records_ + 1}, {"reason", reason}, {"critical", critical}, {"details", std::move(details)}, {"observedAt", now()}};
+  const std::string r(reason);
+  const uint64_t seen = ++reason_gap_counts_[r];
+  ++gap_records_;
+  if (gap_reasons_.insert(r).second) gap_reason_order_.push_back(r);
+  if (critical) ++critical_gaps;
+  if (gap_fold_threshold_ > 0 && seen > gap_fold_threshold_) {
+    ++folded_gap_counts_[r];
+    ++folded_gap_total_;
+    ++omitted_gaps;
+    return;
+  }
+  Json record{{"gapSeq", gap_records_}, {"reason", reason}, {"critical", critical}, {"details", std::move(details)}, {"observedAt", now()}};
   record["diagnostic"] = gap_diagnostic(record, diagnostic_options_);
   auto data = dump(record) + "\n";
   auto length = data.size();
   journal_->writer.append("gaps.jsonl", std::move(data));
-  ++gap_records_; if (gap_reasons_.insert(std::string(reason)).second) gap_reason_order_.push_back(std::string(reason)); diagnostic_bytes_ += length;
-  if (critical) ++critical_gaps;
+  diagnostic_bytes_ += length;
   if (gaps.size() < 200 && length <= 4194304 - journal_->gap_summary_bytes) { journal_->gap_summary_bytes += length; gaps.push_back(std::move(record)); }
   else ++omitted_gaps;
 }
@@ -97,9 +109,27 @@ Json Store::progress(std::string_view phase) const { Json value{{"phase", phase}
 void Store::flush() { journal_->writer.flush(); }
 Json Store::finalize(Json record) {
   record["edition"] = edition_info();
-  accepting = false; journal_->writer.finish(); journal_->handles.clear(); auto stats = journal_->writer.stats();
+  accepting = false;
+  if (!folded_gap_counts_.empty()) {
+    for (const auto& [r, folded] : folded_gap_counts_) {
+      Json summary_row{
+          {"gapSeq", gap_records_},
+          {"reason", r + "-folded-summary"},
+          {"critical", false},
+          {"foldedIntoSummary", true},
+          {"details", {{"foldedReason", r}, {"foldedOccurrences", folded}, {"detailedRowsRetained", gap_fold_threshold_}, {"totalOccurrences", reason_gap_counts_[r]}}},
+          {"observedAt", now()},
+      };
+      summary_row["diagnostic"] = gap_diagnostic(summary_row, diagnostic_options_);
+      auto data = dump(summary_row) + "\n";
+      diagnostic_bytes_ += data.size();
+      journal_->writer.append("gaps.jsonl", std::move(data));
+    }
+  }
+  journal_->writer.finish(); journal_->handles.clear(); auto stats = journal_->writer.stats();
   Json writer{{"protocol", "v8trace/journal-writer/1"}, {"boundary", "host-after-value-serialization"}, {"policy", "bounded-blocking-no-drop"}, {"capacityBytes", stats.capacity_bytes}, {"batchBytes", stats.batch_bytes}, {"maximumPendingRows", stats.maximum_pending_rows}, {"enqueuedRows", stats.enqueued_rows}, {"writtenRows", stats.written_rows}, {"enqueuedBytes", stats.enqueued_bytes}, {"writtenBytes", stats.written_bytes}, {"writeBatches", stats.write_batches}, {"flushes", stats.flushes}, {"backpressureWaits", stats.backpressure_waits}, {"oversizedRows", stats.oversized_rows}, {"highWaterBytes", stats.high_water_bytes}, {"highWaterRows", stats.high_water_rows}, {"pendingBytes", stats.pending_bytes}, {"drained", stats.enqueued_rows == stats.written_rows && stats.pending_bytes == 0}, {"durability", "stream-flush-not-power-loss-fsync"}};
-  Json gap_journal{{"protocol", "v8trace/gaps/1"}, {"path", "gaps.jsonl"}, {"records", gap_records_}, {"bytes", diagnostic_bytes_}, {"sha256", file_sha256(filename("gaps.jsonl"))}, {"summaryLimit", 200}, {"summaryByteBudget", 4194304}, {"summaryBytes", journal_->gap_summary_bytes}, {"outsideCaptureBudget", true}, {"drained", writer.at("drained")}};
+  Json gap_journal{{"protocol", "v8trace/gaps/1"}, {"path", "gaps.jsonl"}, {"records", gap_records_}, {"bytes", diagnostic_bytes_}, {"sha256", file_sha256(filename("gaps.jsonl"))}, {"summaryLimit", 200}, {"summaryByteBudget", 4194304}, {"summaryBytes", journal_->gap_summary_bytes}, {"foldThreshold", gap_fold_threshold_}, {"foldedRecords", folded_gap_total_}, {"outsideCaptureBudget", true}, {"drained", writer.at("drained")}};
+  if (!folded_gap_counts_.empty()) gap_journal["foldedReasons"] = folded_gap_counts_;
   const auto conclusion = str(record, "captureConclusion"); Json conclusion_reasons = Json::array();
   if (critical_gaps > 0 && (conclusion == "collected" || conclusion == "completed" || conclusion == "imported")) {
     conclusion_reasons.push_back("criticalGaps=" + std::to_string(critical_gaps));

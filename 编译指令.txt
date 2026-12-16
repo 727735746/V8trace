@@ -1,4 +1,4 @@
-社区版软件与定制 Chromium 编译指令（UTF-8 中文，作者 Alcohol，v2.10.0）
+社区版软件与定制 Chromium 编译指令（UTF-8 中文，作者 Alcohol，v2.11.0）
 
 一、Windows x64（VS C++ / Windows SDK / Python 3.10+ / PowerShell 7 / depot_tools）
 先准备 native/community-source.json 固定的完整 Chromium/V8/Perfetto 源码及依赖，再执行：
